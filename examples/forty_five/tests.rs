@@ -242,3 +242,74 @@ fn cuda_forty_five_graph_ppo_parity() {
     check_ppo("cuda", "tiny", false, true);
     check_ppo("cuda", "tiny-separate", false, true);
 }
+
+#[test]
+fn auxiliary_match_value_uses_real_rows_and_preserves_hand_predictions() {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/forty_five/fixtures/tiny");
+    let reference: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(directory.join("ppo.json")).unwrap()).unwrap();
+    let mut batch: forty_five::ppo::Batch =
+        serde_json::from_value(reference["batch"].clone()).unwrap();
+    let mut settings: forty_five::ppo::Settings =
+        serde_json::from_value(reference["settings"].clone()).unwrap();
+    settings.match_value_coef = 0.2;
+    settings.pad_microbatches = true;
+    let mut worker = Worker {
+        model: Model::load(&directory).unwrap(),
+        backend: "cpu".into(),
+        predictions: HashMap::new(),
+        trainer: None,
+    };
+    let original = worker.infer(&batch.observations).unwrap();
+    worker.predictions.clear();
+    worker.model.config.use_match_value = true;
+    let width = worker.model.config.token_dim / 2;
+    worker
+        .model
+        .parameters
+        .insert(
+            "match_value.weight".into(),
+            vec![0.; width],
+            vec![1, width],
+            "value".into(),
+        )
+        .unwrap();
+    worker
+        .model
+        .parameters
+        .insert("match_value.bias".into(), vec![0.], vec![1], "value".into())
+        .unwrap();
+    worker.model.validate().unwrap();
+    let n = batch.actions.len();
+    let new = worker.infer(&batch.observations).unwrap();
+    assert_eq!(original["logits"], new["logits"]);
+    assert_eq!(original["values"], new["values"]);
+    assert_eq!(new["match_values"], serde_json::json!(vec![0.5; n]));
+    let mut trainer = forty_five::ppo::Trainer::new(&settings, "cpu".into()).unwrap();
+    assert!(
+        trainer
+            .step(&worker.model, &batch, &settings, false)
+            .is_err()
+    );
+    batch.match_targets = Some(vec![1.1; n]);
+    assert!(
+        trainer
+            .step(&worker.model, &batch, &settings, false)
+            .is_err()
+    );
+    let mut targets = vec![1.; n];
+    targets[n - 1] = 0.5;
+    batch.match_targets = Some(targets);
+    let result = trainer
+        .step(&worker.model, &batch, &settings, true)
+        .unwrap();
+    let expected = 0.25 * (n - 1) as f64 / n as f64;
+    assert!((result["metrics"]["match_value_loss"].as_f64().unwrap() - expected).abs() < 1e-6);
+    assert!(result["gradients"]["match_value.bias"][0].as_f64().unwrap() < 0.);
+    assert!(
+        worker.infer(&batch.observations).unwrap()["match_values"][0]
+            .as_f64()
+            .unwrap()
+            > 0.5
+    );
+}

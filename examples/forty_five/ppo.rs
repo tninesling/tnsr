@@ -1,4 +1,5 @@
 //! F32 PPO objective and CPU/resident CUDA optimizer orchestration matching forty-five.
+mod checkpoint;
 use super::{Model, Observations, Tensor};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,9 @@ pub struct Batch {
     pub old_log_probs: Vec<f32>,
     pub old_values: Vec<f32>,
     pub returns: Vec<f32>,
+    /// Probability that the acting team wins. Never used in the PPO ratio.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_targets: Option<Vec<f32>>,
     /// Normalize once over the entire rollout, before hand/minibatch selection.
     pub advantages: Vec<f32>,
     pub anchor: Option<Anchor>,
@@ -36,9 +40,15 @@ pub struct Settings {
     pub value_learning_rate: f32,
     pub entropy_coef: f32,
     pub value_coef: f32,
+    pub match_value_coef: f32,
     pub clip_eps: f32,
     pub max_grad_norm: f32,
     pub anchor_kl_coef: f32,
+    /// Average anchor KL over all bidding rows in this optimizer step.
+    /// Keep the original per-microbatch weighting for historical checkpoints.
+    pub global_bid_mean: bool,
+    /// Reuse the full-size graph for short training tails. Losses ignore padded rows.
+    pub pad_microbatches: bool,
     pub microbatch: usize,
     pub scheduler_updates: usize,
     pub min_learning_rate: f32,
@@ -61,9 +71,12 @@ impl Default for Settings {
             value_learning_rate: 2e-4,
             entropy_coef: 0.005,
             value_coef: 0.5,
+            match_value_coef: 0.,
             clip_eps: 0.2,
             max_grad_norm: 0.5,
             anchor_kl_coef: 0.,
+            global_bid_mean: false,
+            pad_microbatches: false,
             microbatch: 1024,
             scheduler_updates: 1000,
             min_learning_rate: 1e-6,
@@ -88,6 +101,7 @@ impl Settings {
                 self.value_learning_rate,
                 self.entropy_coef,
                 self.value_coef,
+                self.match_value_coef,
                 self.max_grad_norm,
                 self.anchor_kl_coef,
                 self.min_learning_rate
@@ -115,6 +129,22 @@ impl Settings {
         Ok(())
     }
 }
+/// Slice all feeds identically. Repeat a legal row so the padded forward and
+/// backward passes stay finite even before applying the loss masks.
+struct Chunk {
+    start: usize,
+    end: usize,
+    width: usize,
+}
+
+impl Chunk {
+    fn rows<T: Clone>(&self, all: &[T]) -> Vec<T> {
+        let mut rows = all[self.start..self.end].to_vec();
+        rows.resize_with(self.width, || all[self.end - 1].clone());
+        rows
+    }
+}
+
 impl Batch {
     fn validate(&self, model: &Model, settings: &Settings) -> Result<()> {
         self.observations.inputs(&model.config)?;
@@ -132,6 +162,17 @@ impl Batch {
             ensure!(
                 data.len() == n && data.iter().all(|x| x.is_finite()),
                 "invalid PPO scalar input"
+            );
+        }
+        ensure!(
+            self.match_targets.is_some() == model.config.use_match_value
+                && (model.config.use_match_value || settings.match_value_coef == 0.),
+            "match probability head and targets must be enabled together"
+        );
+        if let Some(targets) = &self.match_targets {
+            ensure!(
+                targets.len() == n && targets.iter().all(|x| (0.0..=1.0).contains(x)),
+                "expected one match probability in [0,1] per decision"
             );
         }
         for (mask, &action) in self.action_masks.iter().zip(&self.actions) {
@@ -177,22 +218,23 @@ impl Batch {
         }
         Ok(())
     }
-    fn slice(&self, start: usize, end: usize) -> Self {
+    fn slice(&self, chunk: &Chunk) -> Self {
         Self {
             observations: Observations {
-                token_ids: self.observations.token_ids[start..end].to_vec(),
-                token_type_ids: self.observations.token_type_ids[start..end].to_vec(),
-                phase_ids: self.observations.phase_ids[start..end].to_vec(),
+                token_ids: chunk.rows(&self.observations.token_ids),
+                token_type_ids: chunk.rows(&self.observations.token_type_ids),
+                phase_ids: chunk.rows(&self.observations.phase_ids),
             },
-            action_masks: self.action_masks[start..end].to_vec(),
-            actions: self.actions[start..end].to_vec(),
-            old_log_probs: self.old_log_probs[start..end].to_vec(),
-            old_values: self.old_values[start..end].to_vec(),
-            returns: self.returns[start..end].to_vec(),
-            advantages: self.advantages[start..end].to_vec(),
+            action_masks: chunk.rows(&self.action_masks),
+            actions: chunk.rows(&self.actions),
+            old_log_probs: chunk.rows(&self.old_log_probs),
+            old_values: chunk.rows(&self.old_values),
+            returns: chunk.rows(&self.returns),
+            match_targets: self.match_targets.as_ref().map(|v| chunk.rows(v)),
+            advantages: chunk.rows(&self.advantages),
             anchor: self.anchor.as_ref().map(|a| Anchor {
-                probabilities: a.probabilities[start..end].to_vec(),
-                log_probabilities: a.log_probabilities[start..end].to_vec(),
+                probabilities: chunk.rows(&a.probabilities),
+                log_probabilities: chunk.rows(&a.log_probabilities),
             }),
         }
     }
@@ -214,6 +256,7 @@ fn build(
     split_k: bool,
     mixed_bf16: bool,
     packed_ffn_rows: Option<usize>,
+    padded: bool,
 ) -> Result<(TensorGraph<f32, WithGrad>, NodeIndex, usize)> {
     let (logits, values) = if mixed_bf16 {
         model.forward_mixed(n)?
@@ -233,32 +276,59 @@ fn build(
         .indexed_cross_entropy_indices(IndexTensor::input("actions", vec![n])))
     .reshape(vec![n, 1]);
     let probabilities = nn::softmax(logits, 1);
-    let entropy = (-(probabilities * logs.clone()).reduce_sum(1)).mean_all();
+    // Use one mask and one true denominator for every transition-based term.
+    // The bidding KL has its own, narrower population.
+    let row_mask = Tensor::input("row_mask", vec![n, 1]);
+    let row_recip = Tensor::input("row_recip", vec![]);
+    let row_mean = |rows: Tensor| {
+        if padded {
+            rows.mask(row_mask.clone()).reduce_sum(0) * row_recip.clone()
+        } else {
+            rows.mean_all()
+        }
+    };
+    let entropy = row_mean(-(probabilities * logs.clone()).reduce_sum(1));
     let log_ratio = selected - Tensor::input("old_log_probs", vec![n, 1]);
     let ratios = log_ratio.clone().exp();
     let advantages = Tensor::input("advantages", vec![n, 1]);
-    let policy = -nn::minimum(
+    let policy = -row_mean(nn::minimum(
         ratios.clone() * advantages.clone(),
         nn::clamp(ratios.clone(), 1. - clip, 1. + clip) * advantages,
-    )
-    .mean_all();
+    ));
+    let (values, match_loss) = if model.config.use_match_value {
+        let delta = values.clone().narrow(1, 1, 1) - Tensor::input("match_targets", vec![n, 1]);
+        (
+            values.narrow(1, 0, 1),
+            Some(row_mean(delta.clone() * delta)),
+        )
+    } else {
+        (values, None)
+    };
     let old_values = Tensor::input("old_values", vec![n, 1]);
     let returns = Tensor::input("returns", vec![n, 1]);
     let difference = values.clone() - returns.clone();
     let clipped = old_values.clone() + nn::clamp(values - old_values, -clip, clip) - returns;
-    let value = nn::maximum(difference.clone() * difference, clipped.clone() * clipped).mean_all();
+    let value = row_mean(nn::maximum(
+        difference.clone() * difference,
+        clipped.clone() * clipped,
+    ));
     let anchor = (Tensor::input("anchor_probs", vec![n, 46])
         * (Tensor::input("anchor_logs", vec![n, 46]) - logs))
         .reduce_sum(1)
         .mask(Tensor::input("bidding", vec![n, 1]))
         .reduce_sum(0)
         * Tensor::input("bid_recip", vec![]);
-    let approx_kl = ((ratios.clone() - 1.) - log_ratio).mean_all();
+    let approx_kl = row_mean((ratios.clone() - 1.) - log_ratio);
     let clip_fraction =
-        ((ratios.clone() - 1.).gt(clip) + (Tensor::from(1.) - ratios).gt(clip)).mean_all();
+        row_mean((ratios.clone() - 1.).gt(clip) + (Tensor::from(1.) - ratios).gt(clip));
     let loss = policy.clone() + value.clone() * Tensor::input("value_coef", vec![])
         - entropy.clone() * Tensor::input("entropy_coef", vec![])
         + anchor.clone() * Tensor::input("anchor_coef", vec![]);
+    let loss = if let Some(extra) = &match_loss {
+        loss + extra.clone() * Tensor::input("match_value_coef", vec![])
+    } else {
+        loss
+    };
     let weighted = loss.clone() * Tensor::input("gradient_weight", vec![]);
     let parts: Vec<_> = [
         loss,
@@ -268,9 +338,10 @@ fn build(
         anchor,
         approx_kl,
         clip_fraction,
-        weighted,
     ]
     .into_iter()
+    .chain(match_loss)
+    .chain([weighted])
     .map(|x| x.reshape(vec![1]))
     .collect();
     let graph: TensorGraph<f32> = Tensor::concat(&parts, 0).into();
@@ -281,7 +352,7 @@ fn build(
         .context("empty PPO graph")?;
     let loss_node = *graph
         .inputs(output)
-        .get(7)
+        .last()
         .context("missing weighted PPO objective")?;
     let mut graph = graph.with_gradients(loss_node);
     let split_count = if split_k {
@@ -291,7 +362,14 @@ fn build(
     };
     Ok((graph, output, split_count))
 }
-fn inputs(batch: &Batch, model: &Model, settings: &Settings, weight: f32) -> Result<super::Inputs> {
+fn inputs(
+    batch: &Batch,
+    model: &Model,
+    settings: &Settings,
+    weight: f32,
+    total_bids: Option<usize>,
+    real_rows: usize,
+) -> Result<super::Inputs> {
     let mut inputs = batch.observations.inputs(&model.config)?;
     if settings.mixed_bf16
         && let Some(mask) = inputs.floats.get_mut("key_mask")
@@ -303,6 +381,14 @@ fn inputs(batch: &Batch, model: &Model, settings: &Settings, weight: f32) -> Res
         }
     }
     let n = batch.actions.len();
+    if settings.pad_microbatches {
+        let mut mask = vec![0.; n];
+        mask[..real_rows].fill(1.);
+        inputs.floats.insert("row_mask".into(), mask);
+        inputs
+            .floats
+            .insert("row_recip".into(), vec![(real_rows as f32).recip()]);
+    }
     let mut valid = Vec::with_capacity(n * 46);
     let mut offsets = Vec::with_capacity(n * 46);
     inputs.indices.insert(
@@ -320,13 +406,19 @@ fn inputs(batch: &Batch, model: &Model, settings: &Settings, weight: f32) -> Res
             offsets.push(if legal { 0. } else { f32::NEG_INFINITY });
         }
     }
-    let bidding: Vec<f32> = batch
+    let mut bidding: Vec<f32> = batch
         .observations
         .phase_ids
         .iter()
         .map(|&phase| if phase == 1 { 1. } else { 0. })
         .collect();
-    let bid_count = bidding.iter().sum::<f32>();
+    bidding[real_rows..].fill(0.);
+    // Both loss and metrics multiply by weight outside this reduction.
+    // Cancel that factor for the bid term only when using the global mean.
+    let bid_count = match total_bids {
+        Some(count) => count as f32 * weight,
+        None => bidding.iter().sum::<f32>(),
+    };
     let (probs, logs) = batch
         .anchor
         .as_ref()
@@ -362,6 +454,14 @@ fn inputs(batch: &Batch, model: &Model, settings: &Settings, weight: f32) -> Res
     ] {
         inputs.floats.insert(name.into(), data);
     }
+    if let Some(targets) = &batch.match_targets {
+        inputs
+            .floats
+            .insert("match_targets".into(), targets.clone());
+        inputs
+            .floats
+            .insert("match_value_coef".into(), vec![settings.match_value_coef]);
+    }
     Ok(inputs)
 }
 
@@ -371,35 +471,13 @@ pub struct Trainer {
     initial: Settings,
     backend: String,
     steps: usize,
+    schedule_update: Option<usize>,
     compiled: HashMap<(usize, u32, usize), Compiled>,
     profile: bool,
     #[cfg(feature = "cuda")]
     resident: Option<tnsr::ptx::resident::ResidentAdam>,
 }
 impl Trainer {
-    /// Opt-in diagnostic download, excluded from update timing.
-    pub fn optimizer_state(&self, model: &Model) -> Result<serde_json::Value> {
-        #[cfg(feature = "cuda")]
-        if let Some(owner) = &self.resident {
-            let moments = owner.moments()?;
-            let named: serde_json::Map<String, serde_json::Value> = model
-                .parameters
-                .iter()
-                .map(|(name, entry)| {
-                    let state = moments
-                        .get(&entry.parameter.id())
-                        .context("missing named Adam state")?;
-                    Ok((
-                        name.into(),
-                        serde_json::json!({"first":state.first,"second":state.second}),
-                    ))
-                })
-                .collect::<Result<_>>()?;
-            return Ok(serde_json::json!({"step":self.steps,"moments":named}));
-        }
-        let _ = model;
-        anyhow::bail!("optimizer diagnostics require resident CUDA Adam")
-    }
     pub fn new(settings: &Settings, backend: String) -> Result<Self> {
         settings.validate()?;
         ensure!(
@@ -419,9 +497,37 @@ impl Trainer {
             initial: settings.clone(),
             backend,
             steps: 0,
+            schedule_update: None,
             compiled: HashMap::new(),
             profile: std::env::var("TNSR_PROFILE_PPO").as_deref() == Ok("1"),
         })
+    }
+    #[cfg(feature = "cuda")]
+    fn resident_optimizer(&self, model: &Model) -> Result<tnsr::ptx::resident::ResidentAdam> {
+        let settings = &self.initial;
+        use tnsr::ptx::resident::{AdamGroup, ResidentAdam};
+        let parameters = model
+            .parameters
+            .iter()
+            .map(|(_, entry)| {
+                (
+                    entry.parameter.clone(),
+                    usize::from(entry.group != "policy"),
+                )
+            })
+            .collect();
+        let constructor = if settings.cuda_graphs {
+            ResidentAdam::new_with_graph_replay
+        } else {
+            ResidentAdam::new
+        };
+        constructor(
+            parameters,
+            vec![
+                AdamGroup::new(settings.learning_rate),
+                AdamGroup::new(settings.value_learning_rate),
+            ],
+        )
     }
     pub fn step(
         &mut self,
@@ -444,6 +550,8 @@ impl Trainer {
                 && settings.value_learning_rate == self.initial.value_learning_rate
                 && settings.scheduler_updates == self.initial.scheduler_updates
                 && settings.min_learning_rate == self.initial.min_learning_rate
+                && settings.global_bid_mean == self.initial.global_bid_mean
+                && settings.pad_microbatches == self.initial.pad_microbatches
                 && settings.tree_reductions == self.initial.tree_reductions
                 && settings.cuda_graphs == self.initial.cuda_graphs
                 && settings.tf32x3 == self.initial.tf32x3
@@ -456,29 +564,7 @@ impl Trainer {
         {
             let started = Instant::now();
             if self.backend == "cuda" && self.resident.is_none() {
-                use tnsr::ptx::resident::{AdamGroup, ResidentAdam};
-                let parameters = model
-                    .parameters
-                    .iter()
-                    .map(|(_, entry)| {
-                        (
-                            entry.parameter.clone(),
-                            usize::from(entry.group != "policy"),
-                        )
-                    })
-                    .collect();
-                let constructor = if settings.cuda_graphs {
-                    ResidentAdam::new_with_graph_replay
-                } else {
-                    ResidentAdam::new
-                };
-                self.resident = Some(constructor(
-                    parameters,
-                    vec![
-                        AdamGroup::new(settings.learning_rate),
-                        AdamGroup::new(settings.value_learning_rate),
-                    ],
-                )?);
+                self.resident = Some(self.resident_optimizer(model)?);
             }
             if let Some(resident) = &mut self.resident {
                 resident.begin_step()?;
@@ -490,14 +576,34 @@ impl Trainer {
         #[cfg(not(feature = "cuda"))]
         let using_resident = false;
         let n = batch.actions.len();
+        let total_bids = settings.global_bid_mean.then(|| {
+            batch
+                .observations
+                .phase_ids
+                .iter()
+                .filter(|&&phase| phase == 1)
+                .count()
+        });
         let mut accumulated: HashMap<usize, Vec<f32>> = HashMap::new();
-        let mut metrics = [0f64; 7];
+        let mut metrics = vec![0f64; 7 + usize::from(model.config.use_match_value)];
         let mut update_graph = None;
+        let mut new_shapes = 0;
+        let mut padded_rows = 0;
         for start in (0..n).step_by(settings.microbatch) {
             let end = (start + settings.microbatch).min(n);
-            let micro = batch.slice(start, end);
-            let size = end - start;
-            let weight = size as f32 / n as f32;
+            let real_rows = end - start;
+            let size = if settings.pad_microbatches {
+                settings.microbatch
+            } else {
+                real_rows
+            };
+            padded_rows += size - real_rows;
+            let micro = batch.slice(&Chunk {
+                start,
+                end,
+                width: size,
+            });
+            let weight = real_rows as f32 / n as f32;
             let started = Instant::now();
             let packed_indices = if settings.packed_ffn {
                 Some(micro.observations.packed_ffn_indices(&model.config)?)
@@ -507,6 +613,7 @@ impl Trainer {
             let packed_rows = packed_indices.as_ref().map(|(rows, _)| rows.len());
             let key = (size, settings.clip_eps.to_bits(), packed_rows.unwrap_or(0));
             if !self.compiled.contains_key(&key) {
+                new_shapes += 1;
                 let (graph, output, split_k_contractions) = build(
                     model,
                     size,
@@ -514,6 +621,7 @@ impl Trainer {
                     self.backend == "cuda" && settings.tf32x3 && settings.tree_reductions,
                     settings.mixed_bf16,
                     packed_rows,
+                    settings.pad_microbatches,
                 )?;
                 #[cfg(feature = "cuda")]
                 let mixed = if settings.mixed_bf16 {
@@ -573,7 +681,7 @@ impl Trainer {
                 .get_mut(&key)
                 .context("PPO compilation cache missing")?;
             let started = Instant::now();
-            let mut feeds = inputs(&micro, model, settings, weight)?;
+            let mut feeds = inputs(&micro, model, settings, weight, total_bids, real_rows)?;
             if let Some((rows, restore)) = packed_indices {
                 feeds.indices.insert("ffn_rows".into(), rows);
                 feeds.indices.insert("ffn_restore".into(), restore);
@@ -689,7 +797,7 @@ impl Trainer {
                 .get_value(compiled.output)
                 .context("PPO metrics output was not retained")?;
             ensure!(
-                values.len() == 8 && values.iter().all(|x| x.is_finite()),
+                values.len() == metrics.len() + 1 && values.iter().all(|x| x.is_finite()),
                 "PPO produced nonfinite losses"
             );
             for (target, &value) in metrics.iter_mut().zip(&values) {
@@ -758,6 +866,8 @@ impl Trainer {
             self.cpu_update(model, accumulated, update_graph, settings, return_gradients)?
         };
         self.steps += 1;
+        // Persist runtime coefficients in addition to the immutable optimizer settings.
+        self.initial.clone_from(settings);
         timing[6] += started.elapsed().as_secs_f64();
         let keys = [
             "loss",
@@ -767,6 +877,7 @@ impl Trainer {
             "bid_anchor_kl",
             "approx_kl",
             "clip_fraction",
+            "match_value_loss",
         ];
         let metrics: serde_json::Map<_, _> = keys
             .into_iter()
@@ -774,6 +885,8 @@ impl Trainer {
             .map(|(key, value)| (key.into(), serde_json::json!(value)))
             .collect();
         let mut result = serde_json::json!({"metrics":metrics,"gradient_norm_before_clip":norm,"gradient_scale":scale,"optimizer_steps":self.steps,"compiled_shapes":self.compiled.len(),"split_k_contractions":self.compiled.values().map(|compiled|compiled.split_k_contractions).sum::<usize>()});
+        result["new_shapes"] = serde_json::json!(new_shapes);
+        result["padded_rows"] = serde_json::json!(padded_rows);
         result["matmul_precision"] = serde_json::json!(if settings.mixed_bf16 {
             "mixed_bf16"
         } else if settings.tf32x3 {
@@ -874,8 +987,11 @@ impl Trainer {
         settings: &Settings,
         return_gradients: bool,
     ) -> Result<(f64, f32, serde_json::Map<String, serde_json::Value>)> {
-        let norm = accumulated
-            .values()
+        // Parameter IDs and hash iteration order can change on a cold restart.
+        let norm = model
+            .parameters
+            .iter()
+            .filter_map(|(_, entry)| accumulated.get(&entry.parameter.id()))
             .flatten()
             .map(|&x| f64::from(x).powi(2))
             .sum::<f64>()
@@ -950,8 +1066,12 @@ impl Trainer {
             resident.set_learning_rate(0, policy)?;
             resident.set_learning_rate(1, value)?;
         }
+        self.schedule_update = Some(update);
         Ok(
             serde_json::json!({"policy_learning_rate":policy,"value_learning_rate":value,"schedule_update":update}),
         )
     }
 }
+
+#[cfg(test)]
+mod padding_tests;

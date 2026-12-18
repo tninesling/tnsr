@@ -23,6 +23,9 @@ pub struct Config {
     pub num_phases: usize,
     pub use_phase_heads: bool,
     pub use_card_conditioned_actions: bool,
+    /// Optional training-only probability head on the shared value features.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_match_value: bool,
     pub use_separate_critic: bool,
     pub use_privileged_critic: bool,
     pub use_rope: bool,
@@ -177,6 +180,9 @@ impl Model {
             ("value_trunk.5", d / 2, 1),
         ] {
             linear_specs(&mut specs, name, input, output, "value");
+        }
+        if c.use_match_value {
+            linear_specs(&mut specs, "match_value", d / 2, 1, "value");
         }
         if c.use_phase_heads {
             linear_specs(&mut specs, "bid_head", d, 5, "policy");
@@ -517,7 +523,14 @@ impl Model {
         } else {
             logits
         };
-        Ok((logits, self.linear("value_trunk.5", features, d / 2, 1)?))
+        let hand = self.linear("value_trunk.5", features.clone(), d / 2, 1)?;
+        let values = if c.use_match_value {
+            let score = self.linear("match_value", features, d / 2, 1)?;
+            Tensor::concat(&[hand, nn::sigmoid(score)], 1)
+        } else {
+            hand
+        };
+        Ok((logits, values))
     }
     fn card_heads(
         &self,
@@ -716,6 +729,7 @@ mod packed_ffn_tests {
             use_privileged_critic: false,
             use_rope: false,
             use_swiglu: true,
+            use_match_value: false,
         }
     }
 

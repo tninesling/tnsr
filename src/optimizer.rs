@@ -217,6 +217,58 @@ impl<D: num_traits::Float> Adam<D> {
     pub fn timestep(&self) -> usize {
         self.t
     }
+
+    /// Read a parameter's first and second moments at an optimizer boundary.
+    pub fn moments(&self, id: usize) -> Option<(&[D], &[D])> {
+        self.state
+            .get(&id)
+            .map(|s| (s.m.as_slice(), s.v.as_slice()))
+    }
+
+    /// Install matching moments on a fresh optimizer. The caller restores the
+    /// hyperparameters and maps durable parameter names to the new graph IDs.
+    pub fn restore_moments<'a>(
+        &mut self,
+        timestep: usize,
+        parameters: impl IntoIterator<Item = (&'a crate::tensor::Parameter<D>, Vec<D>, Vec<D>)>,
+    ) -> anyhow::Result<()>
+    where
+        D: crate::tensor::DType + 'a,
+    {
+        anyhow::ensure!(
+            self.t == 0 && self.state.is_empty(),
+            "restore requires fresh Adam"
+        );
+        anyhow::ensure!(
+            timestep > 0 && i32::try_from(timestep).is_ok(),
+            "invalid Adam timestep"
+        );
+        let mut state = HashMap::new();
+        for (parameter, m, v) in parameters {
+            let id = parameter.id();
+            let len = parameter
+                .shape()
+                .iter()
+                .try_fold(1usize, |n, &d| n.checked_mul(d));
+            anyhow::ensure!(
+                len == Some(m.len()) && v.len() == m.len(),
+                "Adam moment length mismatch for {id}"
+            );
+            anyhow::ensure!(
+                m.iter().all(|x| x.is_finite())
+                    && v.iter().all(|x| x.is_finite() && *x >= D::zero()),
+                "invalid Adam moments for {id}"
+            );
+            anyhow::ensure!(
+                state.insert(id, AdamParamState { m, v }).is_none(),
+                "duplicate Adam parameter {id}"
+            );
+        }
+        anyhow::ensure!(!state.is_empty(), "missing Adam state");
+        self.state = state;
+        self.t = timestep;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -294,6 +346,32 @@ mod tests {
         assert_eq!(opt.timestep(), 1);
         opt.step(&graph, &grads);
         assert_eq!(opt.timestep(), 2);
+    }
+
+    #[test]
+    fn adam_restore_validates_every_moment_before_installing_any() {
+        let a = Parameter::new(vec![1.], vec![1]);
+        let b = Parameter::new(vec![2.], vec![1]);
+        let mut opt = Adam::<f32>::new(0.001);
+        for (m, v) in [
+            (vec![1.], vec![]),
+            (vec![f32::NAN], vec![0.]),
+            (vec![1.], vec![-0.2]),
+        ] {
+            assert!(
+                opt.restore_moments(7, [(&a, vec![1.], vec![0.]), (&b, m, v)])
+                    .is_err()
+            );
+            assert_eq!(opt.timestep(), 0);
+            assert!(opt.moments(a.id()).is_none());
+        }
+        let state = || (&a, vec![0.4], vec![0.2]);
+        assert!(opt.restore_moments(0, [state()]).is_err());
+        assert!(opt.restore_moments(4, [state(), state()]).is_err());
+        opt.restore_moments(7, [state()]).unwrap();
+        assert_eq!(opt.timestep(), 7);
+        assert_eq!(opt.moments(a.id()), Some((&[0.4][..], &[0.2][..])));
+        assert!(opt.restore_moments(8, [state()]).is_err());
     }
 
     #[test]

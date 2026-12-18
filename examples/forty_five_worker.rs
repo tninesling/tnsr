@@ -32,6 +32,12 @@ enum Request {
     Save {
         directory: String,
     },
+    Checkpoint {
+        directory: String,
+    },
+    Resume {
+        directory: String,
+    },
     Train {
         batch: Box<forty_five::ppo::Batch>,
         settings: forty_five::ppo::Settings,
@@ -67,16 +73,22 @@ impl Worker {
             .get_mut(&n)
             .context("prediction cache entry missing")?;
         let output = runtime.execute_with_indices(graph, inputs.floats, inputs.indices)?;
+        let width = 47 + usize::from(self.model.config.use_match_value);
         ensure!(
-            output.len() == n * 47 && output.iter().all(|x| x.is_finite()),
+            output.len() == n * width && output.iter().all(|x| x.is_finite()),
             "invalid model output"
         );
         let logits: Vec<_> = output
-            .chunks_exact(47)
+            .chunks_exact(width)
             .map(|row| row[..46].to_vec())
             .collect();
-        let values: Vec<_> = output.chunks_exact(47).map(|row| row[46]).collect();
-        Ok(serde_json::json!({"logits":logits,"values":values}))
+        let values: Vec<_> = output.chunks_exact(width).map(|row| row[46]).collect();
+        let mut result = serde_json::json!({"logits":logits,"values":values});
+        if self.model.config.use_match_value {
+            let wins: Vec<_> = output.chunks_exact(width).map(|row| row[47]).collect();
+            result["match_values"] = serde_json::json!(wins);
+        }
+        Ok(result)
     }
 }
 fn run() -> Result<()> {
@@ -99,6 +111,25 @@ fn run() -> Result<()> {
                     .context("PPO trainer has not initialized")?
                     .optimizer_state(&worker.model),
                 Request::Infer { batch } => worker.infer(&batch),
+                Request::Checkpoint { directory } => worker
+                    .trainer
+                    .as_ref()
+                    .context("PPO trainer has not initialized")?
+                    .checkpoint(&worker.model, Path::new(&directory)),
+                Request::Resume { directory } => {
+                    ensure!(worker.trainer.is_none(), "resume requires a fresh worker");
+                    let path = Path::new(&directory);
+                    ensure!(
+                        path.canonicalize()? == Path::new(&args[1]).canonicalize()?,
+                        "resume requires the worker's startup checkpoint"
+                    );
+                    let (model, trainer) = forty_five::ppo::Trainer::resume(path, &worker.backend)?;
+                    let status = trainer.checkpoint_status();
+                    worker.predictions.clear();
+                    worker.model = model;
+                    worker.trainer = Some(trainer);
+                    Ok(status)
+                }
                 Request::Train {
                     batch,
                     settings,

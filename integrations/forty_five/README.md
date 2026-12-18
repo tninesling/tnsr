@@ -11,6 +11,42 @@ Build from the tnsr checkout:
 cargo build --release --example forty_five_worker --features cuda
 ```
 
+## Export a mobile policy without PyTorch
+
+[export_policy.py](export_policy.py) builds a fresh ONNX graph from a native
+parameter archive using NumPy and ONNX. It reads learned positions, SwiGLU layers,
+the policy pool and card-conditioned phase heads. The graph contains only the
+actor, even with a separate critic or an auxiliary value head. It needs no model
+template or game checkout. The regression tests additionally use ONNX Runtime.
+
+```sh
+python integrations/forty_five/export_policy.py /path/to/archive /tmp/policy.onnx
+python integrations/forty_five/test_export_policy.py
+```
+
+The output path must be new. The three int64 inputs are `token_ids` and
+`token_type_ids` shaped `[batch, token_max_tokens]`, and `phase_ids` shaped
+`[batch]`. The single output is `logits` shaped `[batch, 46]`. Clients still
+apply the legal action mask. Android and web Practice expect 64 positions.
+Use the encoder matching the checkpoint. The v8.4 model uses 579 token IDs.
+The v10 exact-score model uses 638, with positions 4 and 5 containing IDs
+`579 + (score + 145) / 5` for the acting team and opponents respectively.
+Supplying old bucket IDs to this model silently loses score detail.
+The ONNX metadata records `token_vocab_size`.
+
+The exporter folds linear transposes into constant MatMul weights so the
+Practice quantizer can use per-channel signed INT8. With a Forty-Five checkout
+you can run `python "$GAME/android/practice/quantize.py" /tmp/policy.onnx /tmp/policy-int8.onnx`.
+Validate FP32 logits against the native worker and compare masked choices on
+representative hands before shipping. Dynamic quantization can change the
+winning action. The fixture tests check shared and separate critics, all-padding
+input, vocabulary expansion, and an actual CPU INT8 inference pass.
+
+Related work includes [tnsr#75](https://github.com/tninesling/tnsr/issues/75)
+and [tnsr#78](https://github.com/tninesling/tnsr/issues/78).
+
+## Import a training model
+
 Use the existing forty-five Python environment (PyTorch, NumPy, ONNX, ONNX Runtime,
 and the built Rust game extension). Export an existing `.pt` checkpoint, or the
 original `models/v8.4.onnx`:
@@ -52,6 +88,71 @@ Weights keep PyTorch's `[out, in]` layout; graph transposes make them usable by
 `tnsr::nn::linear`. Saved archives contain weights/model config, not implicit
 optimizer or RNG resumption state. `export.load_archive` restores them into the
 original PyTorch architecture for the existing serving/export pipeline.
+
+## Restarting PPO
+
+The worker implements the Forty-Five trainer portion of
+[#47](https://github.com/tninesling/tnsr/issues/47). At a completed rollout
+boundary, use `checkpoint` after the last successful Adam step and any
+`schedule` request. It publishes a fresh directory by rename. The root is a
+regular inference archive. The `optimizer/` archive contains both Adam moments
+under stable tensor names, the common policy/value step count, scheduler
+position, backend and PPO settings. Its metadata uses version 1.
+`checkpoint.sha256` binds both manifests and both tensor files.
+
+```python
+saved = worker.request("checkpoint", directory=str(path))
+worker.close()
+with Worker(executable, path, backend) as restarted:
+    state = restarted.request("resume", directory=str(path))
+    assert state["optimizer_steps"] == saved["optimizer_steps"]
+    result = restarted.request("train", batch=next_batch, settings=state["settings"])
+```
+
+Call `resume` before the first training request on a fresh worker using
+the same archive and backend. Loading the directory for inference alone
+leaves Adam uninitialized. The ordinary `save` operation remains weights-only.
+The worker rebuilds execution graphs on demand. The rollout owner must
+separately retain simulator state, sampling RNGs, frozen opponent identity,
+and the next rollout or batch position. This worker has no pending gradient
+accumulation between completed training requests.
+
+## PPO batches and graph reuse
+
+The worker accepts two opt-in settings. Use both with whole-hand minibatches
+that distribute the final hands evenly. The rollout owner controls hand grouping.
+
+* `global_bid_mean=true` divides the frozen bidding penalty by the number
+  of actual bid decisions across the entire optimizer step. A batch with no
+  bids contributes zero. The default retains historical per-chunk means.
+* `pad_microbatches=true` repeats a legal row at the end of a short chunk
+  and masks all padded rows out of the objective, metrics and gradients.
+  With a fixed clip epsilon and microbatch width the dense path can reuse
+  one graph. Packed FFNs can still require multiple token capacities.
+  Each train response reports `padded_rows`, `new_shapes` and `compiled_shapes`.
+
+These changes contribute to [#88](https://github.com/tninesling/tnsr/issues/88)
+and build on the parity checks in [#77](https://github.com/tninesling/tnsr/issues/77)
+and fixed-shape execution in [#93](https://github.com/tninesling/tnsr/issues/93).
+Fewer shapes in the CPU fixtures do not establish a CUDA throughput gain.
+
+## Optional second critic output
+
+A model with `use_match_value=true` adds a sigmoid projection from the last
+hidden value layer, sharing its features with the original hand value. Add
+`match_value.weight` of shape `[1, token_dim / 2]` and `match_value.bias`
+of shape `[1]` in group `value`. Zero initialization starts at 50% and keeps
+the original actor and hand predictions. Inference returns `match_values`
+alongside `logits` and `values`. The mobile policy export omits both critics.
+
+Supply one actor-relative `match_targets` probability per decision and set
+`match_value_coef` to weight its mean squared error (`match_value_loss`).
+Use actual wins, draws and losses for completed matches and an explicit
+continuation estimate for unfinished ones. The original clipped value loss
+and PPO advantages still target hand performance. The auxiliary loss also
+backpropagates through shared features. Legacy archives use the original
+single value and require no new inputs. See the earlier
+[rollout integration](https://github.com/tninesling/tnsr/issues/78).
 
 ## PPO parity
 

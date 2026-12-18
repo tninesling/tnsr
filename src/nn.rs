@@ -1,7 +1,11 @@
 mod activations;
 mod kv_cache;
+mod rotary;
+mod rotary_decoder;
 pub use activations::{clamp, gelu, maximum, minimum, sigmoid, silu};
 pub use kv_cache::{GptAttentionPrecision, GptDecoder, GptDecoderOptions, GptPrefillMode};
+pub use rotary::{RotaryEmbedding, rms_norm};
+pub use rotary_decoder::{RotaryDecoder, RotaryDecoderConfig};
 
 use std::collections::HashMap;
 
@@ -625,8 +629,60 @@ impl Gpt {
         &self.config
     }
 
+    /// Stable archive names and shared handles for every trainable tensor.
+    /// The tied language-model head is included only as `token_embedding`.
+    pub fn named_parameters(&self) -> Vec<(String, Parameter<f32>)> {
+        let mut parameters = vec![
+            ("token_embedding".into(), self.token_embedding.clone()),
+            ("position_embedding".into(), self.position_embedding.clone()),
+            ("final_norm.weight".into(), self.final_norm_weight.clone()),
+            ("final_norm.bias".into(), self.final_norm_bias.clone()),
+        ];
+        for (index, block) in self.blocks.iter().enumerate() {
+            let attention = &block.attention;
+            for (name, parameter) in [
+                ("attention.query.weight", &attention.query_weight),
+                ("attention.query.bias", &attention.query_bias),
+                ("attention.key.weight", &attention.key_weight),
+                ("attention.key.bias", &attention.key_bias),
+                ("attention.value.weight", &attention.value_weight),
+                ("attention.value.bias", &attention.value_bias),
+                ("attention.output.weight", &attention.output_weight),
+                ("attention.output.bias", &attention.output_bias),
+                ("attention_norm.weight", &block.attention_norm_weight),
+                ("attention_norm.bias", &block.attention_norm_bias),
+                ("feed_forward_norm.weight", &block.feed_forward_norm_weight),
+                ("feed_forward_norm.bias", &block.feed_forward_norm_bias),
+                (
+                    "feed_forward.input.weight",
+                    &block.feed_forward_input_weight,
+                ),
+                ("feed_forward.input.bias", &block.feed_forward_input_bias),
+                (
+                    "feed_forward.output.weight",
+                    &block.feed_forward_output_weight,
+                ),
+                ("feed_forward.output.bias", &block.feed_forward_output_bias),
+            ] {
+                parameters.push((format!("blocks.{index}.{name}"), parameter.clone()));
+            }
+        }
+        parameters
+    }
+
     /// Build logits shaped `[batch, sequence, vocabulary]` from token IDs.
     pub fn forward(&self, token_ids: impl Into<TensorExpr<f32>>) -> TensorExpr<f32> {
+        self.forward_with_logits_from(token_ids, 0)
+    }
+
+    /// Attend to the full sequence but only produce logits for positions
+    /// `start..sequence`. For completion training, include the last prompt
+    /// position because it predicts the first response token.
+    pub fn forward_with_logits_from(
+        &self,
+        token_ids: impl Into<TensorExpr<f32>>,
+        start: usize,
+    ) -> TensorExpr<f32> {
         let token_ids = token_ids.into();
         let shape = token_ids.shape().clone();
         assert_eq!(
@@ -644,6 +700,10 @@ impl Gpt {
             self.config.max_sequence_length
         );
 
+        assert!(
+            start < sequence,
+            "GPT logit start must be within the sequence"
+        );
         let token_embeddings = embedding(self.token_embedding.clone(), token_ids);
         let positions = Constant::new(
             (0..sequence).map(|position| position as f32).collect(),
@@ -655,6 +715,9 @@ impl Gpt {
         let mut hidden = token_embeddings + position_embeddings;
         for block in &self.blocks {
             hidden = block.forward(hidden, true);
+        }
+        if start > 0 {
+            hidden = hidden.narrow(1, start, sequence - start);
         }
         hidden = layer_norm(
             hidden,
@@ -884,6 +947,47 @@ mod tests {
         assert_eq!(out.len(), 1);
         let expected = (3.0f32).ln();
         assert!((out[0] - expected).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gpt_suffix_matches_full_logits_and_all_parameter_gradients() {
+        let model = Gpt::new(GptConfig {
+            vocab_size: 5,
+            max_sequence_length: 4,
+            embed_dim: 4,
+            num_heads: 2,
+            feed_forward_dim: 8,
+            num_layers: 2,
+            layer_norm_epsilon: 1e-5,
+        });
+        let tokens = TensorExpr::constant(vec![1., 0., 2., 3., 3., 2., 0., 4.], vec![2, 4]);
+        let full = model.forward(tokens.clone()).narrow(1, 2, 2);
+        let suffix = model.forward_with_logits_from(tokens, 2);
+        let run = |logits: TensorExpr<f32>| {
+            let mut exec = SimpleExecutor::new();
+            let values = exec
+                .execute(&TensorGraph::from(logits.clone()), HashMap::new())
+                .unwrap();
+            let labels = TensorExpr::constant(vec![3., 1., 0., 2.], vec![2, 2]);
+            let graph: TensorGraph<f32> = cross_entropy_indexed_logits(logits, labels).into();
+            let node = *graph.toposort().last().unwrap();
+            let graph = graph.with_gradients(node);
+            exec.execute(&graph, HashMap::new()).unwrap();
+            (values, exec.get_gradients(&graph))
+        };
+        let (expected, gradients) = run(full);
+        let (actual, partial) = run(suffix);
+        assert_approx_eq(&expected, &actual);
+        let named = model.named_parameters();
+        assert_eq!(named.len(), gradients.len());
+        assert_eq!(named.len(), partial.len());
+        let mut names = std::collections::HashSet::new();
+        let mut ids = std::collections::HashSet::new();
+        for (name, parameter) in named {
+            assert!(names.insert(name));
+            assert!(ids.insert(parameter.id()));
+            assert_approx_eq(&gradients[&parameter.id()], &partial[&parameter.id()]);
+        }
     }
 
     #[test]

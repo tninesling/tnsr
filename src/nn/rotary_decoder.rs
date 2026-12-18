@@ -1,0 +1,253 @@
+//! Bias-free pre-norm decoder with tied embeddings and dense causal attention.
+use super::{RotaryEmbedding, rms_norm, silu, softmax};
+use crate::{
+    parameters::NamedParameters,
+    tensor::{IndexTensor, Shape, TensorExpr, ValueDType},
+};
+use anyhow::{Context, Result, ensure};
+use rand::{Rng, SeedableRng, rngs::StdRng};
+use serde::{Deserialize, Serialize};
+
+type Tensor = TensorExpr<f32>;
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct RotaryDecoderConfig {
+    pub vocab: usize,
+    pub layers: usize,
+    pub width: usize,
+    pub heads: usize,
+    pub hidden: usize,
+    pub max_sequence: usize,
+    pub theta: f32,
+    pub epsilon: f32,
+}
+
+impl RotaryDecoderConfig {
+    /// The context ceiling describes positions. Dense training memory depends on actual input length.
+    pub const RUST_126M: Self = Self {
+        vocab: 16_384,
+        layers: 16,
+        width: 768,
+        heads: 12,
+        hidden: 2048,
+        max_sequence: 8192,
+        theta: 10_000.,
+        epsilon: 1e-5,
+    };
+
+    fn specs(self) -> Result<Vec<(String, Shape)>> {
+        let w = self.width;
+        ensure!(
+            self.heads > 0
+                && w > 0
+                && w.is_multiple_of(self.heads)
+                && (w / self.heads).is_multiple_of(2),
+            "need an even number of features per head"
+        );
+        ensure!(
+            self.layers > 0
+                && self.hidden > 0
+                && self.max_sequence > 0
+                && self.vocab > 1
+                && u32::try_from(self.vocab).is_ok(),
+            "invalid decoder dimensions"
+        );
+        ensure!(
+            self.theta > 1.
+                && self.theta.is_finite()
+                && self.epsilon > 0.
+                && self.epsilon.is_finite(),
+            "invalid RoPE or RMSNorm settings"
+        );
+        let packed = w.checked_mul(3).context("QKV width overflow")?;
+        let mut specs = vec![
+            ("token.weight".into(), vec![self.vocab, w]),
+            ("final_norm.weight".into(), vec![w]),
+        ];
+        specs.try_reserve(self.layers.checked_mul(7).context("layer count overflow")?)?;
+        for i in 0..self.layers {
+            for (name, shape) in [
+                ("attn_norm", vec![w]),
+                ("qkv", vec![packed, w]),
+                ("out", vec![w, w]),
+                ("ffn_norm", vec![w]),
+                ("gate", vec![self.hidden, w]),
+                ("up", vec![self.hidden, w]),
+                ("down", vec![w, self.hidden]),
+            ] {
+                specs.push((format!("layer.{i}.{name}.weight"), shape));
+            }
+        }
+        Ok(specs)
+    }
+
+    pub fn parameter_count(self) -> Result<usize> {
+        self.specs()?
+            .iter()
+            .try_fold(0usize, |sum, (_, shape)| {
+                let size = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d))?;
+                sum.checked_add(size)
+            })
+            .context("decoder parameter count overflow")
+    }
+}
+
+pub struct RotaryDecoder {
+    config: RotaryDecoderConfig,
+    parameters: NamedParameters,
+}
+
+impl RotaryDecoder {
+    /// Seeded Xavier matrices and unit RMSNorm scales.
+    pub fn new(config: RotaryDecoderConfig, seed: u64) -> Result<Self> {
+        config
+            .parameter_count()?
+            .checked_mul(size_of::<f32>())
+            .context("parameter byte count overflow")?;
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut parameters = NamedParameters::default();
+        for (name, shape) in config.specs()? {
+            let values = if shape.len() == 1 {
+                vec![1.; shape[0]]
+            } else {
+                let limit = (6. / (shape[0] + shape[1]) as f32).sqrt();
+                (0..shape[0] * shape[1])
+                    .map(|_| rng.random_range(-limit..limit))
+                    .collect()
+            };
+            parameters.insert(name, values, shape, "train".into())?;
+        }
+        Ok(Self { config, parameters })
+    }
+
+    /// Bind an existing named archive without allocating a second set of weights.
+    /// A shared vocabulary has exactly one entry, token.weight.
+    pub fn from_parameters(
+        config: RotaryDecoderConfig,
+        parameters: NamedParameters,
+    ) -> Result<Self> {
+        let specs = config.specs()?;
+        ensure!(
+            specs.len() == parameters.iter().count(),
+            "unexpected number of decoder tensors"
+        );
+        for (name, shape) in specs {
+            parameters.get(&name, &shape)?;
+        }
+        Ok(Self { config, parameters })
+    }
+
+    pub fn config(&self) -> RotaryDecoderConfig {
+        self.config
+    }
+
+    pub fn parameters(&self) -> &NamedParameters {
+        &self.parameters
+    }
+
+    /// Map [batch, sequence] token IDs to [batch, sequence, vocab] FP32 logits.
+    /// BF16 rounds matrix operands and outputs. Residuals, norms, rotations and softmax stay FP32.
+    pub fn forward(&self, tokens: IndexTensor, precision: ValueDType) -> Result<Tensor> {
+        let c = self.config;
+        let &[b, s] = tokens.shape().as_slice() else {
+            anyhow::bail!("expected [batch, sequence] tokens")
+        };
+        ensure!(
+            b > 0 && s > 0 && s <= c.max_sequence,
+            "invalid decoder input shape [{b}, {s}]"
+        );
+        let (w, h, d) = (c.width, c.heads, c.width / c.heads);
+        let rows = b.checked_mul(s).context("row count overflow")?;
+        let widest = h
+            .checked_mul(s)
+            .context("score width overflow")?
+            .max(c.vocab)
+            .max(3 * w)
+            .max(c.hidden);
+        rows.checked_mul(widest)
+            .and_then(|n| n.checked_mul(size_of::<f32>()))
+            .context("decoder activation size overflow")?;
+        let embedding = Tensor::from(self.parameters.get("token.weight", &[c.vocab, w])?);
+        let mut x = embedding.clone().embedding_indices(tokens);
+        let rope = RotaryEmbedding::new(s, d, 0, c.theta)?;
+        let mask = Tensor::constant(
+            (0..s)
+                .flat_map(|row| {
+                    (0..s).map(move |col| if col > row { f32::NEG_INFINITY } else { 0. })
+                })
+                .collect(),
+            vec![1, 1, s, s],
+        );
+        let narrow = |x: Tensor| {
+            if precision == ValueDType::BF16 {
+                x.cast(ValueDType::BF16)
+            } else {
+                x
+            }
+        };
+        let promote = |x: Tensor| {
+            if precision == ValueDType::BF16 {
+                x.cast(ValueDType::F32)
+            } else {
+                x
+            }
+        };
+        let project = |x: Tensor, weight: Tensor| {
+            let output = weight.shape()[0];
+            narrow(x.reshape(vec![rows, weight.shape()[1]]))
+                .matmul(narrow(weight.transpose()))
+                .reshape(vec![b, s, output])
+        };
+        let norm = |x, name: &str| rms_norm(x, self.parameters.get(name, &[w])?, c.epsilon);
+        for i in 0..c.layers {
+            let name = |part: &str| format!("layer.{i}.{part}.weight");
+            let linear = |x, part: &str, input, output| -> Result<Tensor> {
+                Ok(project(
+                    x,
+                    self.parameters.get(&name(part), &[output, input])?.into(),
+                ))
+            };
+            let a = norm(x.clone(), &name("attn_norm"))?;
+            let packed = linear(a, "qkv", w, 3 * w)?;
+            let split = |offset| {
+                packed
+                    .clone()
+                    .narrow(2, offset, w)
+                    .reshape(vec![b, s, h, d])
+                    .permute(vec![0, 2, 1, 3])
+            };
+            let q = narrow(rope.apply(promote(split(0)))?);
+            let k = narrow(rope.apply(promote(split(w)))?);
+            let scores =
+                promote(q.matmul(k.transpose())) * (d as f32).sqrt().recip() + mask.clone();
+            let context = narrow(softmax(scores, 3))
+                .matmul(split(2 * w))
+                .permute(vec![0, 2, 1, 3])
+                .reshape(vec![b, s, w]);
+            x = x + promote(linear(context, "out", w, w)?);
+            let f = norm(x.clone(), &name("ffn_norm"))?;
+            let gate = narrow(silu(promote(linear(f.clone(), "gate", w, c.hidden)?)));
+            let up = linear(f, "up", w, c.hidden)?;
+            x = x + promote(linear(gate * up, "down", c.hidden, w)?);
+        }
+        Ok(promote(project(norm(x, "final_norm.weight")?, embedding)))
+    }
+
+    /// Mean cross entropy. Caller provides already shifted targets, with no padding.
+    pub fn loss(
+        &self,
+        tokens: IndexTensor,
+        targets: IndexTensor,
+        precision: ValueDType,
+    ) -> Result<Tensor> {
+        ensure!(
+            tokens.shape() == targets.shape(),
+            "target shape must match tokens"
+        );
+        let logits = self.forward(tokens, precision)?;
+        Ok(logits.indexed_cross_entropy_indices(targets).mean_all())
+    }
+}
+
+#[cfg(test)]
+mod tests;

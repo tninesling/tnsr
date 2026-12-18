@@ -69,6 +69,10 @@ name = "matmul_profile"
 required-features = ["cuda"]
 
 [[example]]
+name = "coding_agent"
+test = true
+
+[[example]]
 name = "forty_five_worker"
 test = true
 

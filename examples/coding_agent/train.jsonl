@@ -1,0 +1,24 @@
+{"task": "at most", "prefix": "let ok = a ", "before": ">=", "suffix": " b;", "after": "<="}
+{"task": "at most", "prefix": "let ok = value ", "before": ">=", "suffix": " max;", "after": "<="}
+{"task": "at most", "prefix": "let ok = i ", "before": "==", "suffix": " j;", "after": "<="}
+{"task": "at most", "prefix": "let ready = start ", "before": "==", "suffix": " end;", "after": "<="}
+{"task": "at most", "prefix": "let ok = m ", "before": "!=", "suffix": " n;", "after": "<="}
+{"task": "at most", "prefix": "let pass = left ", "before": "!=", "suffix": " right;", "after": "<="}
+{"task": "at least", "prefix": "let ok = a ", "before": "<=", "suffix": " b;", "after": ">="}
+{"task": "at least", "prefix": "let ok = value ", "before": "<=", "suffix": " max;", "after": ">="}
+{"task": "at least", "prefix": "let ok = i ", "before": "==", "suffix": " j;", "after": ">="}
+{"task": "at least", "prefix": "let ready = start ", "before": "==", "suffix": " end;", "after": ">="}
+{"task": "at least", "prefix": "let ok = m ", "before": "!=", "suffix": " n;", "after": ">="}
+{"task": "at least", "prefix": "let pass = left ", "before": "!=", "suffix": " right;", "after": ">="}
+{"task": "equal", "prefix": "let ok = a ", "before": "<=", "suffix": " b;", "after": "=="}
+{"task": "equal", "prefix": "let ok = value ", "before": "<=", "suffix": " max;", "after": "=="}
+{"task": "equal", "prefix": "let ok = i ", "before": ">=", "suffix": " j;", "after": "=="}
+{"task": "equal", "prefix": "let ready = start ", "before": ">=", "suffix": " end;", "after": "=="}
+{"task": "equal", "prefix": "let ok = m ", "before": "!=", "suffix": " n;", "after": "=="}
+{"task": "equal", "prefix": "let pass = left ", "before": "!=", "suffix": " right;", "after": "=="}
+{"task": "different", "prefix": "let ok = a ", "before": "<=", "suffix": " b;", "after": "!="}
+{"task": "different", "prefix": "let ok = value ", "before": "<=", "suffix": " max;", "after": "!="}
+{"task": "different", "prefix": "let ok = i ", "before": ">=", "suffix": " j;", "after": "!="}
+{"task": "different", "prefix": "let ready = start ", "before": ">=", "suffix": " end;", "after": "!="}
+{"task": "different", "prefix": "let ok = m ", "before": "==", "suffix": " n;", "after": "!="}
+{"task": "different", "prefix": "let pass = left ", "before": "==", "suffix": " right;", "after": "!="}

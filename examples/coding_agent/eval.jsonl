@@ -1,0 +1,12 @@
+{"task": "at most", "prefix": "let ok = x ", "before": ">=", "suffix": " y;", "after": "<="}
+{"task": "at most", "prefix": "let ok = x ", "before": "==", "suffix": " y;", "after": "<="}
+{"task": "at most", "prefix": "let ok = x ", "before": "!=", "suffix": " y;", "after": "<="}
+{"task": "at least", "prefix": "let ok = x ", "before": "<=", "suffix": " y;", "after": ">="}
+{"task": "at least", "prefix": "let ok = x ", "before": "==", "suffix": " y;", "after": ">="}
+{"task": "at least", "prefix": "let ok = x ", "before": "!=", "suffix": " y;", "after": ">="}
+{"task": "equal", "prefix": "let ok = x ", "before": "<=", "suffix": " y;", "after": "=="}
+{"task": "equal", "prefix": "let ok = x ", "before": ">=", "suffix": " y;", "after": "=="}
+{"task": "equal", "prefix": "let ok = x ", "before": "!=", "suffix": " y;", "after": "=="}
+{"task": "different", "prefix": "let ok = x ", "before": "<=", "suffix": " y;", "after": "!="}
+{"task": "different", "prefix": "let ok = x ", "before": ">=", "suffix": " y;", "after": "!="}
+{"task": "different", "prefix": "let ok = x ", "before": "==", "suffix": " y;", "after": "!="}

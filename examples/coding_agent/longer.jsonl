@@ -1,0 +1,12 @@
+{"task": "at most", "prefix": "let valid = count ", "before": ">=", "suffix": " limit;", "after": "<="}
+{"task": "at most", "prefix": "let valid = count ", "before": "==", "suffix": " limit;", "after": "<="}
+{"task": "at most", "prefix": "let valid = count ", "before": "!=", "suffix": " limit;", "after": "<="}
+{"task": "at least", "prefix": "let valid = count ", "before": "<=", "suffix": " limit;", "after": ">="}
+{"task": "at least", "prefix": "let valid = count ", "before": "==", "suffix": " limit;", "after": ">="}
+{"task": "at least", "prefix": "let valid = count ", "before": "!=", "suffix": " limit;", "after": ">="}
+{"task": "equal", "prefix": "let valid = count ", "before": "<=", "suffix": " limit;", "after": "=="}
+{"task": "equal", "prefix": "let valid = count ", "before": ">=", "suffix": " limit;", "after": "=="}
+{"task": "equal", "prefix": "let valid = count ", "before": "!=", "suffix": " limit;", "after": "=="}
+{"task": "different", "prefix": "let valid = count ", "before": "<=", "suffix": " limit;", "after": "!="}
+{"task": "different", "prefix": "let valid = count ", "before": ">=", "suffix": " limit;", "after": "!="}
+{"task": "different", "prefix": "let valid = count ", "before": "==", "suffix": " limit;", "after": "!="}

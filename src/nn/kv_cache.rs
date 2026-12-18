@@ -193,7 +193,11 @@ impl GptDecoder {
                 )
             })
             .collect();
-        let parameters = model_parameters(&model);
+        let parameters: Vec<_> = model
+            .named_parameters()
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect();
         let revisions = parameters
             .iter()
             .map(Parameter::revision)
@@ -387,35 +391,4 @@ impl GptDecoder {
         self.failed = false;
         Ok(logits)
     }
-}
-
-fn model_parameters(model: &Gpt) -> Vec<Parameter<f32>> {
-    let mut result = vec![
-        model.token_embedding.clone(),
-        model.position_embedding.clone(),
-        model.final_norm_weight.clone(),
-        model.final_norm_bias.clone(),
-    ];
-    for b in &model.blocks {
-        let a = &b.attention;
-        result.extend([
-            a.query_weight.clone(),
-            a.query_bias.clone(),
-            a.key_weight.clone(),
-            a.key_bias.clone(),
-            a.value_weight.clone(),
-            a.value_bias.clone(),
-            a.output_weight.clone(),
-            a.output_bias.clone(),
-            b.attention_norm_weight.clone(),
-            b.attention_norm_bias.clone(),
-            b.feed_forward_norm_weight.clone(),
-            b.feed_forward_norm_bias.clone(),
-            b.feed_forward_input_weight.clone(),
-            b.feed_forward_input_bias.clone(),
-            b.feed_forward_output_weight.clone(),
-            b.feed_forward_output_bias.clone(),
-        ]);
-    }
-    result
 }

@@ -96,6 +96,26 @@ changing model weights; appending beyond capacity returns an error.
 the retained context when learned positions restart. See
 [KV cache measurements and API](docs/kv-cache.md).
 
+### Training a coding agent
+
+For longer GPU runs, [Rust span pretraining](examples/coding_agent/infill/README.md)
+trains a 25.5M-parameter GPT to reconstruct missing code. It uses GPU-resident
+Adam, validation on separate files and resumable checkpoints.
+
+The [coding agent example](examples/coding_agent/README.md) trains a small
+GPT to replace a marked span of Rust, inspect the revised code and stop.
+It includes JSONL datasets, checkpoint loading, cached decoding and an
+exact-match evaluation. Run from the repository root with a fresh output path.
+
+```bash
+cargo run --release --features cuda --example coding_agent -- train --output target/my-agent
+cargo run --release --features cuda --example coding_agent -- eval target/my-agent --data examples/coding_agent/test.jsonl
+```
+
+Omit `--features cuda` for CPU. The example uses `Gpt::named_parameters`
+for portable checkpoints and `Gpt::forward_with_logits_from` to skip the
+output projection on prompt positions that never contribute to the loss.
+
 ## Tile representation
 
 For GPU hardware targets, we take advantage of tiling to improve memory access patterns. Tiling breaks down large tensor operations into smaller blocks (tiles) that fit into the faster shared memory of the GPU. This allows threads within a block to cooperate and share data, reducing the number of global memory accesses. It also allows coalesced memory accesses, which improves bandwidth utilization. The smallest primitive is a register tile, which corresponds to the size of a warp. The 16x16 register tile comes directly from the [ThunderKittens] project, which provides high-performance C++ templates for CUDA kernels.

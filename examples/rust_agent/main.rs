@@ -28,10 +28,13 @@ struct Cli {
 enum Command {
     /// Verify every row and digest offline, without constructing a model.
     Inspect { dataset: PathBuf },
-    /// Greedy, full-prefix CPU reference. JSONL on stdin and stdout.
+    /// Greedy CPU generation. JSONL on stdin and stdout.
     Generate {
         checkpoint: PathBuf,
         tokenizer: PathBuf,
+        /// Use the incremental FP32 CPU path with per-request KV caching.
+        #[arg(long)]
+        cached: bool,
     },
     #[cfg(feature = "cuda")]
     /// Run a specified number of updates and save a resumable checkpoint.
@@ -89,7 +92,8 @@ fn main() -> Result<()> {
         Command::Generate {
             checkpoint,
             tokenizer,
-        } => generate::serve(&checkpoint, &tokenizer),
+            cached,
+        } => generate::serve(&checkpoint, &tokenizer, cached),
         #[cfg(feature = "cuda")]
         Command::Train(options) => train::run(options),
     }

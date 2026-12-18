@@ -1,3 +1,5 @@
+mod cached;
+mod linear;
 use super::{dataset, load};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -21,7 +23,25 @@ struct Request {
     stop_ids: Vec<u32>,
 }
 
-fn generate(model: &RotaryDecoder, sequence: usize, request: Request) -> Result<serde_json::Value> {
+enum Backend {
+    Reference(RotaryDecoder),
+    Cached(Box<cached::Decoder>),
+}
+
+fn reference(model: &RotaryDecoder, ids: &[u32]) -> Result<Vec<f32>> {
+    let input = IndexTensor::constant(ids.to_owned(), vec![1, ids.len()])?;
+    let logits = model
+        .forward(input, ValueDType::F32)?
+        .narrow(1, ids.len() - 1, 1);
+    SimpleExecutor::new().execute(&logits.into(), HashMap::new())
+}
+
+fn generate(
+    backend: &mut Backend,
+    vocab: usize,
+    sequence: usize,
+    request: Request,
+) -> Result<serde_json::Value> {
     let mut ids = request.prompt_ids;
     let n = ids.len();
     ensure!(
@@ -36,15 +56,19 @@ fn generate(model: &RotaryDecoder, sequence: usize, request: Request) -> Result<
     ensure!(
         ids.iter()
             .chain(&request.stop_ids)
-            .all(|&i| (i as usize) < model.config().vocab),
+            .all(|&i| (i as usize) < vocab),
         "out of range ID"
     );
-    for _ in 0..request.max_new_tokens {
-        let input = IndexTensor::constant(ids.clone(), vec![1, ids.len()])?;
-        let logits = model
-            .forward(input, ValueDType::F32)?
-            .narrow(1, ids.len() - 1, 1);
-        let values = SimpleExecutor::new().execute(&logits.into(), HashMap::new())?;
+    if let Backend::Cached(decoder) = backend {
+        decoder.reset();
+    }
+    for i in 0..request.max_new_tokens {
+        let values = match backend {
+            Backend::Reference(model) => reference(model, &ids)?,
+            Backend::Cached(decoder) => {
+                decoder.append(if i == 0 { &ids } else { &ids[ids.len() - 1..] })?
+            }
+        };
         ensure!(values.iter().all(|x| x.is_finite()), "nonfinite logits");
         let token = values
             .iter()
@@ -62,12 +86,25 @@ fn generate(model: &RotaryDecoder, sequence: usize, request: Request) -> Result<
     Ok(serde_json::json!({"version":1,"id":request.id,"generated_ids":&ids[n..]}))
 }
 
-pub fn serve(checkpoint: &Path, tokenizer: &Path) -> Result<()> {
+pub fn serve(checkpoint: &Path, tokenizer: &Path, cached: bool) -> Result<()> {
     let (state, model) = load(checkpoint)?;
     dataset::check_tokenizer(tokenizer, &state.tokenizer_sha256, model.config().vocab)?;
+    let vocab = model.config().vocab;
+    let mut backend = if cached {
+        let packed = cached::Decoder::new(&model)?;
+        drop(model);
+        Backend::Cached(Box::new(packed))
+    } else {
+        Backend::Reference(model)
+    };
     let mut output = io::stdout().lock();
     for line in io::stdin().lock().lines() {
-        let reply = generate(&model, state.sequence, serde_json::from_str(&line?)?)?;
+        let reply = generate(
+            &mut backend,
+            vocab,
+            state.sequence,
+            serde_json::from_str(&line?)?,
+        )?;
         writeln!(output, "{reply}")?;
         output.flush()?;
     }
@@ -96,13 +133,58 @@ fn greedy_stop_and_budget() -> Result<()> {
         max_new_tokens: 1,
         stop_ids,
     };
-    let reply = generate(&model, 3, req(vec![]))?;
+    let mut backend = Backend::Reference(model);
+    let reply = generate(&mut backend, 269, 3, req(vec![]))?;
     let ids: Vec<u32> = serde_json::from_value(reply["generated_ids"].clone())?;
     assert_eq!(ids.len(), 1);
     assert_eq!(
-        generate(&model, 3, req(ids))?["generated_ids"],
+        generate(&mut backend, 269, 3, req(ids))?["generated_ids"],
         serde_json::json!([])
     );
-    assert!(generate(&model, 2, req(vec![])).is_err());
+    assert!(generate(&mut backend, 269, 2, req(vec![])).is_err());
+    Ok(())
+}
+
+#[test]
+fn cached_prefill_and_decode_match_graph_after_reset() -> Result<()> {
+    use tnsr::nn::RotaryDecoderConfig;
+    for (width, heads) in [(12, 3), (64, 1), (128, 2)] {
+        let model = RotaryDecoder::new(
+            RotaryDecoderConfig {
+                vocab: 269,
+                width,
+                heads,
+                layers: 2,
+                hidden: 2 * width + 3,
+                max_sequence: 9,
+                ..RotaryDecoderConfig::RUST_126M
+            },
+            42,
+        )?;
+        let ids = [257, 261, 268, 261, 262, 263, 88, 42, 258];
+        let expected = (1..=ids.len())
+            .map(|n| reference(&model, &ids[..n]))
+            .collect::<Result<Vec<_>>>()?;
+        let mut decoder = cached::Decoder::new(&model)?;
+        for prefill in [1, 4, 6, ids.len()] {
+            decoder.reset();
+            let mut start = 0;
+            for n in prefill..=ids.len() {
+                let got = decoder.append(&ids[start..n])?;
+                assert_eq!(got.len(), model.config().vocab);
+                for (a, b) in got.iter().zip(&expected[n - 1]) {
+                    assert!(
+                        (a - b).abs() < 1e-5,
+                        "{width} prefix={n} cached={a} graph={b}"
+                    );
+                }
+                start = n;
+            }
+            assert!(decoder.append(&[0]).is_err());
+        }
+        decoder.reset();
+        assert!(decoder.append(&[]).is_err());
+        assert!(decoder.append(&[269]).is_err());
+    }
     Ok(())
 }

@@ -34,7 +34,7 @@ def compare(root, profile):
                           row["infill_loss"], sep=",")
 
 
-def evaluate(root, binary, profile, model, seed, step, suite):
+def evaluate(root, binary, profile, model, seed, step, suite, cached_decoder=None):
     spec = verify(root, binary)
     require(any(meta["model"] == model and meta["seed"] == seed and step > 0
                 and any(row["step"] == step for row in cell["observations"])
@@ -48,10 +48,17 @@ def evaluate(root, binary, profile, model, seed, step, suite):
         command += ["--tasks", str(root / "router-dev.jsonl")]
     else:
         command += ["--sandbox", "--retries", "2", "--distances", *map(str, spec["distances"])]
-    command += ["--generator", str(binary), "generate", str(checkpoint), str(tokenizer)]
+    decoder = cached_decoder or binary
+    command += ["--generator", str(decoder), "generate", str(checkpoint), str(tokenizer)]
+    if cached_decoder:
+        command.append("--cached")
     result = json.loads(subprocess.check_output(command))
     require(result["suite_sha256"] == spec[f"{suite}_dev"]["sha256"], "suite changed")
-    write(folder / f"{suite}-step-{step}.json", result)
+    backend = "cached" if cached_decoder else "reference"
+    result.update(backend=backend, decoder_sha256=digest(decoder),
+                  study_sha256=digest(root / "study.json"), model=model, seed=seed, step=step)
+    suffix = "-cached" if cached_decoder else ""
+    write(folder / f"{suite}-step-{step}{suffix}.json", result)
     print(json.dumps(result["summary"], indent=2))
 
 
@@ -70,6 +77,8 @@ def main():
             mode.add_argument("--seed", type=int, default=42)
         if name == "evaluate":
             mode.add_argument("--step", type=int, required=True)
+            mode.add_argument("--cached-decoder", type=Path,
+                              help="separate CPU evaluation binary with incremental generation")
             mode.add_argument("--suite", choices=("router", "rust"), required=True)
     a = cli.parse_args()
     if a.mode == "freeze":
@@ -77,7 +86,7 @@ def main():
     elif a.mode == "run":
         train(a.root, a.binary, a.profile, a.model, a.seed)
     elif a.mode == "evaluate":
-        evaluate(a.root, a.binary, a.profile, a.model, a.seed, a.step, a.suite)
+        evaluate(a.root, a.binary, a.profile, a.model, a.seed, a.step, a.suite, a.cached_decoder)
     else:
         compare(a.root, a.profile)
 

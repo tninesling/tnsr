@@ -32,6 +32,13 @@ pub struct Options {
     rows_per_update: usize,
     #[arg(long, default_value_t = 42)]
     seed: u64,
+    /// Peak learning rate for both AdamW parameter groups.
+    #[arg(long, default_value_t = DEFAULT_PEAK)]
+    peak_lr: f32,
+    /// Warmup and cosine horizon in supervised targets, defaults to the training split.
+    /// A longer horizon lets a pilot prefix follow the full run's schedule.
+    #[arg(long)]
+    schedule_targets: Option<u64>,
     /// Use the 16-layer design. The default is a one-layer smoke model.
     #[arg(long)]
     full: bool,
@@ -70,14 +77,42 @@ pub struct Options {
 }
 
 const FIM_PREFIX: u32 = 261;
-const PEAK: f32 = 3e-4;
-fn rate(tokens: u64, total: u64) -> f32 {
-    let warmup = total.div_ceil(100);
-    if tokens <= warmup {
-        return PEAK * tokens as f32 / warmup as f32;
+const DEFAULT_PEAK: f32 = 3e-4;
+
+struct Schedule {
+    peak: f32,
+    total: u64,
+}
+
+impl Schedule {
+    fn new(peak: f32, schedule_targets: Option<u64>, train_targets: u64) -> Result<Self> {
+        ensure!(
+            peak.is_finite() && peak > 0.,
+            "--peak-lr must be finite and positive"
+        );
+        let total = schedule_targets.unwrap_or(train_targets);
+        ensure!(
+            total > 0 && total >= train_targets,
+            "--schedule-targets must be positive and at least the training target count ({train_targets})"
+        );
+        Ok(Self { peak, total })
     }
-    let progress = (tokens - warmup) as f64 / (total - warmup) as f64;
-    PEAK * (0.55 + 0.45 * (std::f64::consts::PI * progress).cos() as f32)
+
+    fn metadata(&self) -> serde_json::Value {
+        json!({
+            "name":"cosine", "peak":self.peak, "total":self.total,
+            "warmup":self.total.div_ceil(100), "floor_ratio":0.1,
+        })
+    }
+
+    fn rate(&self, tokens: u64) -> f32 {
+        let warmup = self.total.div_ceil(100);
+        if tokens <= warmup {
+            return self.peak * tokens as f32 / warmup as f32;
+        }
+        let progress = (tokens - warmup) as f64 / (self.total - warmup) as f64;
+        self.peak * (0.55 + 0.45 * (std::f64::consts::PI * progress).cos() as f32)
+    }
 }
 
 pub fn run(args: Options) -> Result<()> {
@@ -120,11 +155,7 @@ pub fn run(args: Options) -> Result<()> {
             ..RotaryDecoderConfig::RUST_126M
         }
     };
-    let total = data.train_targets();
-    let schedule = json!({
-        "name":"cosine", "peak":PEAK, "total":total,
-        "warmup":total.div_ceil(100), "floor_ratio":0.1,
-    });
+    let schedule = Schedule::new(args.peak_lr, args.schedule_targets, data.train_targets())?;
     let optimizer = json!({
         "name":"AdamW", "beta1":0.9, "beta2":0.95, "epsilon":1e-8, "clip":1.0,
         "groups":{"matrix":0.1,"vector":0.0},
@@ -139,7 +170,7 @@ pub fn run(args: Options) -> Result<()> {
                 && st.seed == args.seed
                 && st.rows_per_update == args.rows_per_update
                 && st.optimizer == optimizer
-                && st.schedule == schedule
+                && st.schedule == schedule.metadata()
                 && to_value(model.config())? == to_value(config)?
                 && st.step.checked_mul(st.rows_per_update) == Some(st.next_row)
                 && st.next_row <= data.rows("train"),
@@ -183,7 +214,7 @@ pub fn run(args: Options) -> Result<()> {
                 padded_positions: 0,
                 next_row: 0,
                 rows_per_update: args.rows_per_update,
-                schedule,
+                schedule: schedule.metadata(),
                 optimizer,
             },
             model,
@@ -261,7 +292,7 @@ pub fn run(args: Options) -> Result<()> {
             .map(|weight_decay| AdamGroup {
                 weight_decay,
                 beta2: 0.95,
-                ..AdamGroup::new(PEAK)
+                ..AdamGroup::new(schedule.peak)
             })
             .to_vec(),
     )?;
@@ -361,7 +392,7 @@ pub fn run(args: Options) -> Result<()> {
             .collect::<Result<_>>()?;
         ensure!(batch.len() == args.rows_per_update, "short batch");
         let n = batch.iter().map(Row::targets).sum();
-        let lr = rate(state.valid_tokens + n, total);
+        let lr = schedule.rate(state.valid_tokens + n);
         adam.set_learning_rate(0, lr)?;
         adam.set_learning_rate(1, lr)?;
         let metrics = accumulate(&mut adam, &mut exec, &batch, n)?;
@@ -404,7 +435,8 @@ pub fn run(args: Options) -> Result<()> {
 #[cfg(test)]
 #[test]
 fn token_schedule_matches_one_percent_warmup_and_cosine_floor() {
+    let schedule = Schedule::new(DEFAULT_PEAK, None, 1000).unwrap();
     for (tokens, fraction) in [(5, 0.5), (10, 1.), (505, 0.55), (1000, 0.1)] {
-        assert!((rate(tokens, 1000) / PEAK - fraction).abs() < 1e-6);
+        assert!((schedule.rate(tokens) / DEFAULT_PEAK - fraction).abs() < 1e-6);
     }
 }

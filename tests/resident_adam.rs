@@ -639,3 +639,103 @@ fn host_mutations_import_between_steps_and_conflict_during_accumulation() {
     );
     assert_eq!(p.values().unwrap(), [7.0]);
 }
+
+#[test]
+fn restored_adam_continues_with_matching_weights_and_moments() -> anyhow::Result<()> {
+    let w = Parameter::new(vec![0.2, -0.3, 0.4, 0.1], vec![2, 2]);
+    let b = Parameter::new(vec![0.1, -0.1], vec![2]);
+    let parameters = vec![(w.clone(), 0), (b.clone(), 0)];
+    let groups = vec![AdamGroup::new(0.01)];
+    let Some(mut original) = owner(parameters.clone(), groups.clone()) else {
+        return Ok(());
+    };
+    let update = |adam: &mut ResidentAdam| -> anyhow::Result<()> {
+        let mut exec = adam.executor()?;
+        adam.begin_step()?;
+        adam.accumulate(
+            &mut exec,
+            &graph(&w, &b, 1, 1.),
+            HashMap::from([("x".into(), vec![0.5, -0.25])]),
+        )?;
+        adam.step(1.)?;
+        Ok(())
+    };
+    update(&mut original)?;
+    let mut moments = original.moments()?;
+    let weights = (w.values()?, b.values()?);
+    update(&mut original)?;
+    let expected = (w.values()?, b.values()?);
+    w.set_values(weights.0)?;
+    b.set_values(weights.1)?;
+    let mut resumed = ResidentAdam::new(parameters, groups)?;
+    let valid = moments[&b.id()].second[0];
+    moments.get_mut(&b.id()).unwrap().second[0] = -1.;
+    assert!(resumed.restore_moments(1, &moments).is_err());
+    moments.get_mut(&b.id()).unwrap().second[0] = valid;
+    resumed.restore_moments(1, &moments)?;
+    assert!(resumed.restore_moments(1, &moments).is_err());
+    update(&mut resumed)?;
+    close(&w.values()?, &expected.0, 1e-6);
+    close(&b.values()?, &expected.1, 1e-6);
+    assert_eq!(resumed.moments()?, original.moments()?);
+    Ok(())
+}
+
+#[test]
+fn adamw_excludes_decay_from_clipping_and_moments() -> anyhow::Result<()> {
+    let a = Parameter::new(vec![2.], vec![1]);
+    let b = Parameter::new(vec![-3.], vec![1]);
+    let c = Parameter::new(vec![4.], vec![1]);
+    let mut group = AdamGroup::new(0.1);
+    group.weight_decay = 0.25;
+    let mut owner = match ResidentAdam::new_adamw_with_graph_replay(
+        vec![(a.clone(), 0), (b.clone(), 0), (c.clone(), 1)],
+        vec![group, AdamGroup::new(0.1)],
+    ) {
+        Err(e)
+            if std::env::var("TNSR_REQUIRE_CUDA").as_deref() != Ok("1")
+                && e.to_string()
+                    .starts_with("initialize resident training CUDA device") =>
+        {
+            return Ok(());
+        }
+        result => result?,
+    };
+    assert!(
+        owner
+            .set_experimental_borrowed_bf16_adam_source(true)
+            .is_err()
+    );
+    let loss = a.clone() * 3. + b.clone() * 4. + c.clone() * 0.;
+    let mut graph = TensorGraph::new();
+    let out = graph.add_expr(&loss, false);
+    let graph = graph.with_gradients(out);
+    let mut exec = owner.executor()?;
+    // Exercise small batched tensors and standalone dispatch on consecutive steps.
+    for (i, size) in [8, 1].into_iter().enumerate() {
+        owner.set_update_batch_size(size)?;
+        let old_a = a.values()?[0];
+        let old_b = b.values()?[0];
+        owner.begin_step()?;
+        owner.accumulate(&mut exec, &graph, HashMap::new())?;
+        let update = owner.step(1.)?;
+        assert!((update.gradient_norm - 5.).abs() < 1e-6);
+        let moments = owner.moments()?;
+        let step = i32::try_from(i + 1)?;
+        for (p, old, g) in [(&a, old_a, 0.6f32), (&b, old_b, 0.8f32)] {
+            close(&p.values()?, &[old * 0.975 - 0.1], 2e-6);
+            close(
+                &moments[&p.id()].first,
+                &[g * (1. - 0.9f32.powi(step))],
+                1e-6,
+            );
+            close(
+                &moments[&p.id()].second,
+                &[g * g * (1. - 0.999f32.powi(step))],
+                1e-6,
+            );
+        }
+        close(&c.values()?, &[4.], 1e-6);
+    }
+    Ok(())
+}

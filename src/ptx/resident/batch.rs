@@ -61,10 +61,11 @@ impl Updates {
                     .map(|&(_, len, _)| len)
                     .max()
                     .context("empty resident update batch")?;
-                ir.push(kernels::adam_batch(
+                ir.push(kernels::adam_batch_with_decay(
                     &descriptors,
                     owner.padded_len,
                     owner.staging.health.len(),
+                    owner.decoupled_decay,
                 )?);
                 covered.extend(chunk.iter().copied());
                 batches.push(Batch {

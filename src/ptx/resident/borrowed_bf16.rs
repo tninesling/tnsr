@@ -82,6 +82,10 @@ impl ResidentAdam {
             enabled || !self.vector_bf16_first_adam.enabled,
             "disable vector BF16-first Adam before disabling borrowed source"
         );
+        ensure!(
+            !enabled || !self.decoupled_decay,
+            "borrowed BF16 source does not support AdamW"
+        );
         self.borrowed_bf16.enabled = enabled;
         self.borrowed_bf16
             .reset_status(if enabled { "not_used" } else { "disabled" });

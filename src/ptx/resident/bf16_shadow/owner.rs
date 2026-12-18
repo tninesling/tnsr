@@ -458,6 +458,10 @@ impl ResidentAdam {
             options.physical_order_casts && options.direct_master_bindings,
             "BF16 master shadows require physical_order_casts and direct_master_bindings"
         );
+        ensure!(
+            !self.decoupled_decay,
+            "BF16 master shadows do not support AdamW"
+        );
         let declarations = shadow_declarations(graph)?;
         let mut state = State {
             enabled: true,

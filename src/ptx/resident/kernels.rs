@@ -243,6 +243,10 @@ fn when(lhs: Expr, rhs: Expr, stmts: Vec<Stmt>) -> Stmt {
 }
 
 pub(super) fn adam(len: usize) -> Result<TileIR> {
+    adam_with_decay(len, false)
+}
+
+pub(super) fn adam_with_decay(len: usize, decoupled: bool) -> Result<TileIR> {
     ensure!(len > 0, "Adam parameter must be nonempty");
     let mut b = TileIRBuilder::new();
     b.start_kernel("resident_adam");
@@ -262,7 +266,15 @@ pub(super) fn adam(len: usize) -> Result<TileIR> {
             rhs: Expr::Const(extent),
         },
         |b| {
-            adam_body(b, "weight", "next_weight", linear(), len, len, health);
+            adam_body(
+                b,
+                ("weight", "next_weight"),
+                linear(),
+                len,
+                len,
+                health,
+                decoupled,
+            );
         },
     );
     let mut ir = b.finish();
@@ -341,10 +353,20 @@ pub(super) fn adam_bf16_first(len: usize) -> Result<TileIR> {
 
 /// Bounded horizontal fusion. Each grid-Y lane owns one independent parameter;
 /// descriptors carry separate element and compact-health offsets.
+#[cfg(test)]
 pub(super) fn adam_batch(
     parameters: &[(usize, usize, usize)],
     flat_len: usize,
     health_len: usize,
+) -> Result<TileIR> {
+    adam_batch_with_decay(parameters, flat_len, health_len, false)
+}
+
+pub(super) fn adam_batch_with_decay(
+    parameters: &[(usize, usize, usize)],
+    flat_len: usize,
+    health_len: usize,
+    decoupled: bool,
 ) -> Result<TileIR> {
     ensure!(
         (2..=16).contains(&parameters.len()),
@@ -420,12 +442,12 @@ pub(super) fn adam_batch(
                             |b| {
                                 adam_body(
                                     b,
-                                    &format!("weight_{i}"),
-                                    &format!("next_weight_{i}"),
+                                    (&format!("weight_{i}"), &format!("next_weight_{i}")),
                                     linear() + Expr::Const(offset),
                                     len,
                                     flat_len,
                                     health,
+                                    decoupled,
                                 );
                             },
                         );
@@ -476,12 +498,12 @@ fn store_at(b: &mut TileIRBuilder, name: &str, value: TileVar, index: Expr, len:
 
 fn adam_body(
     b: &mut TileIRBuilder,
-    weight_name: &str,
-    next_name: &str,
+    (weight_name, next_name): (&str, &str),
     flat: Expr,
     len: usize,
     flat_len: usize,
     health: TileVar,
+    decoupled: bool,
 ) {
     let w = load(b, weight_name, linear(), len);
     let g = load(b, "gradient", flat.clone(), flat_len);
@@ -495,8 +517,18 @@ fn adam_body(
     b.mul(scaled, g, c[9]);
     let decay = reg(b);
     b.mul(decay, w, c[8]);
-    let g = reg(b);
-    b.add(g, scaled, decay);
+    // Select the equation when building Tile IR, with no runtime branch.
+    let (g, base) = if decoupled {
+        let shrink = reg(b);
+        b.mul(shrink, decay, c[0]);
+        let base = reg(b);
+        b.sub(base, w, shrink);
+        (scaled, base)
+    } else {
+        let g = reg(b);
+        b.add(g, scaled, decay);
+        (g, w)
+    };
     let m_old = reg(b);
     b.mul(m_old, m, c[1]);
     let m_new = reg(b);
@@ -524,7 +556,7 @@ fn adam_body(
     let delta = reg(b);
     b.div(delta, step, denom);
     let next = reg(b);
-    b.sub(next, w, delta);
+    b.sub(next, base, delta);
     store(b, next_name, next, len);
     store_at(b, "next_moment", m, flat.clone(), flat_len);
     store_at(b, "next_variance", v, flat.clone(), flat_len);

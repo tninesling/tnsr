@@ -77,6 +77,7 @@ pub struct ResidentAdam {
     stream_gate: Arc<Mutex<()>>,
     readback_stream: Arc<CudaStream>,
     replay: bool,
+    decoupled_decay: bool,
     parameters: Vec<ResidentParameter>,
     groups: Vec<AdamGroup>,
     gradients: Arc<CudaSlice<f32>>,
@@ -150,10 +151,29 @@ impl ResidentAdam {
         Self::initialize(parameters, groups, true)
     }
 
+    /// Resident AdamW with graph replay. Each group's weight_decay acts on
+    /// weights directly, outside clipping and both moment calculations.
+    /// Experimental BF16 gradient borrowing and master shadows require Adam.
+    pub fn new_adamw_with_graph_replay(
+        parameters: Vec<(Parameter<f32>, usize)>,
+        groups: Vec<AdamGroup>,
+    ) -> Result<Self> {
+        Self::initialize_with_decay(parameters, groups, true, true)
+    }
+
     fn initialize(
         parameters: Vec<(Parameter<f32>, usize)>,
         groups: Vec<AdamGroup>,
         replay: bool,
+    ) -> Result<Self> {
+        Self::initialize_with_decay(parameters, groups, replay, false)
+    }
+
+    fn initialize_with_decay(
+        parameters: Vec<(Parameter<f32>, usize)>,
+        groups: Vec<AdamGroup>,
+        replay: bool,
+        decoupled_decay: bool,
     ) -> Result<Self> {
         ensure!(
             !parameters.is_empty() && !groups.is_empty(),
@@ -243,7 +263,7 @@ impl ResidentAdam {
             health_offset = health_end;
             if let std::collections::hash_map::Entry::Vacant(entry) = update_ids.entry(len) {
                 let index = ir.len();
-                ir.push(kernels::adam(len)?);
+                ir.push(kernels::adam_with_decay(len, decoupled_decay)?);
                 entry.insert(index);
             }
         }
@@ -278,6 +298,7 @@ impl ResidentAdam {
             stream_gate,
             readback_stream,
             replay,
+            decoupled_decay,
             parameters: resident,
             groups,
             gradients,
@@ -1039,6 +1060,53 @@ impl ResidentAdam {
                 )
             })
             .collect())
+    }
+
+    /// Restore the bias-correction step and moments on a fresh owner. Callers
+    /// must first load matching weights and map archive names to the new IDs.
+    /// The last step's gradients are not part of the checkpoint.
+    pub fn restore_moments(
+        &mut self,
+        timestep: usize,
+        moments: &HashMap<usize, AdamMoments>,
+    ) -> Result<()> {
+        ensure!(
+            !self.active && self.timestep == 0,
+            "restore requires a fresh Adam owner"
+        );
+        ensure!(
+            timestep > 0 && i32::try_from(timestep).is_ok(),
+            "invalid Adam timestep"
+        );
+        ensure!(
+            moments.len() == self.parameters.len(),
+            "Adam parameter count mismatch"
+        );
+        let mut first = vec![0.0; self.padded_len];
+        let mut second = vec![0.0; self.padded_len];
+        for p in &self.parameters {
+            let state = moments.get(&p.id).context("missing Adam parameter state")?;
+            ensure!(
+                state.first.len() == p.range.len() && state.second.len() == p.range.len(),
+                "Adam moment length mismatch for parameter {}",
+                p.id
+            );
+            ensure!(
+                state.first.iter().all(|x| x.is_finite())
+                    && state.second.iter().all(|x| x.is_finite() && *x >= 0.0),
+                "invalid Adam moments for parameter {}",
+                p.id
+            );
+            first[p.range.clone()].copy_from_slice(&state.first);
+            second[p.range.clone()].copy_from_slice(&state.second);
+        }
+        // Publish only after both transfers succeed.
+        let first = self.stream.memcpy_stod(&first)?;
+        let second = self.stream.memcpy_stod(&second)?;
+        self.moment = first;
+        self.variance = second;
+        self.timestep = timestep;
+        Ok(())
     }
 
     /// Explicit diagnostic moment readback, keyed by shared parameter identity.

@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "repository": "apollographql/router",
+  "train_revision": "6fb9d0cc21e79d3cab8d4fa7f00b6d853917b54d",
+  "dev_end": "a909a28067a737ff613e19bbff8fa7c94c5ae536",
+  "test_end": "4033990bb29b4625272905fb1fc8db3c713145d8"
+}

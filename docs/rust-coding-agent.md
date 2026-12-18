@@ -7,6 +7,9 @@
 the data pipeline and the agent are still development work. No production
 run is scheduled.
 
+See the [versioned interfaces](../integrations/rust_agent/README.md) for the
+shared split, tokenizer, training records, checkpoints and evaluation protocol.
+
 ## What success means
 
 Given a failing Rust test or a concrete change request, retrieve relevant

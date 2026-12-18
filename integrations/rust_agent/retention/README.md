@@ -1,5 +1,7 @@
 # Rust retention pilot
 
+[Results and benchmark comparison](../../../docs/rust-agent-retention.md)
+
 This experiment tests the transition from a [pretrained 32M model](../../../docs/rust-agent-workday.md) to Rust instruction tuning. Everything runs locally. GPU jobs run sequentially. A CPU watcher scores atomically published checkpoints while the trainer continues. The source data directory is read-only to the experiment. Use fresh, dedicated output directories.
 
 ## Pilot protocol

@@ -55,6 +55,12 @@ pub struct Options {
     /// Fixed validation prefix, independent of the training cursor.
     #[arg(long, default_value_t = 4)]
     validation_rows: usize,
+    /// Report each consecutive group separately, indexed from zero.
+    #[arg(long)]
+    validation_group_rows: Option<usize>,
+    /// Sleep this percentage of the preceding update time between updates.
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=100))]
+    cooldown_percent: u8,
     /// Evaluate the same validation prefix before the first requested update.
     #[arg(long)]
     validate_initial: bool,
@@ -217,6 +223,13 @@ pub fn run(args: Options) -> Result<()> {
         !args.validate_initial || !validation.is_empty(),
         "no validation rows"
     );
+    let group_size = args
+        .validation_group_rows
+        .unwrap_or(validation.len().max(1));
+    ensure!(
+        group_size > 0 && validation.len().is_multiple_of(group_size),
+        "validation groups must be nonempty and evenly divide the validation rows"
+    );
     let mut report = args.metrics.map(fs::File::create_new).transpose()?;
     let input = |name| IndexTensor::input(name, vec![1, s]);
     let loss = model.weighted_loss(
@@ -278,7 +291,7 @@ pub fn run(args: Options) -> Result<()> {
         let mut metrics = Metrics::default();
         for row in batch {
             for (tokens, targets, weights) in row.segments(total) {
-                let infill = tokens[1] == FIM_PREFIX;
+                let infill = tokens.contains(&FIM_PREFIX);
                 let targets_in_segment = weights.iter().filter(|&&x| x > 0.).count() as u64;
                 adam.accumulate_mixed(
                     exec,
@@ -316,20 +329,23 @@ pub fn run(args: Options) -> Result<()> {
         if !validation.is_empty() && (checkpoint || (state.step == first && args.validate_initial))
         {
             // The following begin_step discards all validation gradients.
-            let started = Instant::now();
-            let count = validation.iter().map(Row::targets).sum();
-            let val = accumulate(&mut adam, &mut exec, &validation, count)?;
-            println!(
-                "validation_targets={count} loss={:.8} step={}",
-                val.loss(),
-                state.step
-            );
-            if let Some(out) = &mut report {
-                writeln!(
-                    out,
-                    "{}",
-                    val.record("validation", state.step, started.elapsed().as_secs_f64())
-                )?;
+            for (group, rows) in validation.chunks(group_size).enumerate() {
+                let started = Instant::now();
+                let count = rows.iter().map(Row::targets).sum();
+                let val = accumulate(&mut adam, &mut exec, rows, count)?;
+                println!(
+                    "validation_targets={count} loss={:.8} step={}",
+                    val.loss(),
+                    state.step
+                );
+                if let Some(out) = &mut report {
+                    let mut record =
+                        val.record("validation", state.step, started.elapsed().as_secs_f64());
+                    if args.validation_group_rows.is_some() {
+                        record["group"] = json!(group);
+                    }
+                    writeln!(out, "{record}")?;
+                }
             }
         }
         if done {
@@ -351,10 +367,14 @@ pub fn run(args: Options) -> Result<()> {
         let metrics = accumulate(&mut adam, &mut exec, &batch, n)?;
         let loss = metrics.loss();
         let update = adam.step(1.)?;
-        if timed {
+        if timed || args.cooldown_percent > 0 {
             exec.synchronize()?;
         }
-        let elapsed = started.elapsed().as_secs_f64();
+        let duration = started.elapsed();
+        let elapsed = duration.as_secs_f64();
+        if args.cooldown_percent > 0 {
+            std::thread::sleep(duration.mul_f64(f64::from(args.cooldown_percent) / 100.0));
+        }
         if let Some(seconds) = &mut state.training_seconds {
             *seconds += elapsed;
         }

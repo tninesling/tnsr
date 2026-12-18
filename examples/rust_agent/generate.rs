@@ -1,7 +1,14 @@
 mod cached;
 mod linear;
+mod score;
 use super::{dataset, load};
 use anyhow::{Context, Result, ensure};
+use rand::{
+    SeedableRng,
+    distr::{Distribution, weighted::WeightedIndex},
+    rngs::StdRng,
+};
+pub use score::score_next;
 use serde::Deserialize;
 use std::{
     collections::HashMap,
@@ -21,6 +28,33 @@ struct Request {
     prompt_ids: Vec<u32>,
     max_new_tokens: usize,
     stop_ids: Vec<u32>,
+    sampling: Option<Sampling>,
+}
+
+#[derive(Deserialize)]
+struct Sampling {
+    temperature: f64,
+    seed: u64,
+}
+
+fn choose(values: &[f32], sampler: Option<&mut (f64, StdRng)>) -> Result<usize> {
+    let (greedy, &peak) = values
+        .iter()
+        .enumerate()
+        .rev()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .context("empty logits")?;
+    let Some((temperature, rng)) = sampler else {
+        return Ok(greedy);
+    };
+    ensure!(
+        temperature.is_finite() && *temperature > 0.,
+        "invalid temperature"
+    );
+    let weights = values
+        .iter()
+        .map(|&logit| ((f64::from(logit) - f64::from(peak)) / *temperature).exp());
+    Ok(WeightedIndex::new(weights)?.sample(rng))
 }
 
 enum Backend {
@@ -62,6 +96,9 @@ fn generate(
     if let Backend::Cached(decoder) = backend {
         decoder.reset();
     }
+    let mut sampler = request
+        .sampling
+        .map(|options| (options.temperature, StdRng::seed_from_u64(options.seed)));
     for i in 0..request.max_new_tokens {
         let values = match backend {
             Backend::Reference(model) => reference(model, &ids)?,
@@ -70,14 +107,7 @@ fn generate(
             }
         };
         ensure!(values.iter().all(|x| x.is_finite()), "nonfinite logits");
-        let token = values
-            .iter()
-            .enumerate()
-            .rev()
-            .max_by(|a, b| a.1.total_cmp(b.1))
-            .context("empty logits")?
-            .0;
-        let token = u32::try_from(token)?;
+        let token = u32::try_from(choose(&values, sampler.as_mut())?)?;
         if request.stop_ids.contains(&token) {
             break;
         }
@@ -132,6 +162,7 @@ fn greedy_stop_and_budget() -> Result<()> {
         prompt_ids: vec![257, 268],
         max_new_tokens: 1,
         stop_ids,
+        sampling: None,
     };
     let mut backend = Backend::Reference(model);
     let reply = generate(&mut backend, 269, 3, req(vec![]))?;
@@ -186,5 +217,22 @@ fn cached_prefill_and_decode_match_graph_after_reset() -> Result<()> {
         assert!(decoder.append(&[]).is_err());
         assert!(decoder.append(&[269]).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn sampling_repeats_with_seed_and_rejects_zero_temperature() -> Result<()> {
+    let logits = [4., 4., -1000.];
+    assert_eq!(choose(&logits, None)?, 0);
+    let sample = |temperature| {
+        let mut sampler = (temperature, StdRng::seed_from_u64(5));
+        (0..32)
+            .map(|_| choose(&logits, Some(&mut sampler)))
+            .collect::<Result<Vec<_>>>()
+    };
+    let draws = sample(1.)?;
+    assert_eq!(draws, sample(1.)?);
+    assert!(draws.contains(&1) && draws.contains(&0) && !draws.contains(&2));
+    assert!(sample(0.).is_err());
     Ok(())
 }

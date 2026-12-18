@@ -28,7 +28,12 @@ struct Cli {
 enum Command {
     /// Verify every row and digest offline, without constructing a model.
     Inspect { dataset: PathBuf },
-    /// Greedy CPU generation. JSONL on stdin and stdout.
+    /// Score candidate next tokens for each JSONL prompt using the cached CPU decoder.
+    ScoreNext {
+        checkpoint: PathBuf,
+        tokenizer: PathBuf,
+    },
+    /// CPU generation, greedy unless the request specifies sampling. JSONL on stdin and stdout.
     Generate {
         checkpoint: PathBuf,
         tokenizer: PathBuf,
@@ -89,6 +94,10 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Command::ScoreNext {
+            checkpoint,
+            tokenizer,
+        } => generate::score_next(&checkpoint, &tokenizer),
         Command::Generate {
             checkpoint,
             tokenizer,

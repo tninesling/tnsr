@@ -24,8 +24,8 @@ def config(path):
         key = arm["name"]
         require(re.fullmatch("[A-Za-z0-9_-]+",key) and key not in seen, "invalid arm")
         seen.add(key)
-        require(0 < arm["peak_lr"] < 1 and 0 <= arm["replay_percent"] < 100, "invalid arm settings")
-    require(set(recipe["development"]) <= {"dev","wide","tree_dev"}, "development only")
+        require(0 < arm["peak_lr"] < 1 and arm["replay_percent"] in (0,10,30), "invalid arm settings")
+    require(recipe["development"]==["dev","wide","tree_dev"], "use all three development splits")
     return recipe
 
 
@@ -36,6 +36,10 @@ def prepare(day, root, steps, pct):
     if not folder.exists():
         from .mix import prepare as build
         build(day, folder, steps, pct)
+    meta = load(folder/"dataset.json")
+    require(meta["sft_dataset_sha256"]==digest(day/"sft-diverse"/"dataset.json") and
+            meta["steps"]==steps and meta["replay"]["requested_percent"]==pct,
+            "stale replay dataset; use a fresh output directory")
     return folder
 
 

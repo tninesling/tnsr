@@ -459,7 +459,7 @@ mod tests {
         let Command::Train(args) = cli.command else {
             panic!("expected train")
         };
-        args
+        *args
     }
 
     #[test]

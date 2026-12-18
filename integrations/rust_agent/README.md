@@ -106,3 +106,50 @@ Only compiler and public test diagnostics may enter a repair prompt. Report
 all denominators, failures, timeouts, token counts and wall time. Execute
 generated code only in an isolated runner. Never run arbitrary repository
 commands from a task file.
+
+## Running the local checks
+
+Build a small dataset with the [offline corpus tool](corpus/README.md).
+The [evaluation harness](evaluation/README.md) has separate commands to
+test scoring, freeze Router tasks, and evaluate a generator. Use an output
+directory outside the Git worktrees for durable local artifacts.
+
+```sh
+cargo run --release --example rust_agent -- inspect data/pilot
+cargo build --release --features cuda --example rust_agent
+python3 -m integrations.rust_agent.qualify target/release/examples/rust_agent
+python3 -m unittest discover -s integrations/rust_agent -t .
+```
+
+The CUDA qualification uses a temporary synthetic dataset and one-layer
+network. Two updates use a different target count in each batch. It resumes
+from update one in a fresh process and compares the second loss, norm,
+validation loss, cursor, weights and optimizer state. Weights and metadata
+must match byte for byte. The allowed absolute difference for FP32 Adam
+moments is 1e-9. The check also exercises greedy decoding and rejects a
+different seed and a changed shard. All synthetic checkpoints are discarded.
+
+### Bounded training example
+
+```sh
+target/release/examples/rust_agent train data/pilot data/run --steps 2 --rows-per-update 2 --interval 1
+target/release/examples/rust_agent train data/pilot data/run --steps 1 --rows-per-update 2 --resume data/run/step-2
+target/release/examples/rust_agent generate data/run/step-3 data/pilot/tokenizer.json
+```
+
+These commands are opt-in. The default model has one layer and width 64.
+Pass `--full` to select the 16-layer architecture with the dataset vocabulary.
+Use a sequence length divisible by 64, up to 8,192. The trainer uses the
+BF16 streaming path. Rows per update are fixed. Each independent segment
+takes one microbatch, so highly packed rows can incur substantial padding.
+The schedule uses the total supervised tokens in a single pass. Requests
+that exceed the remaining complete batches fail. There is no reshuffling,
+cycling or automatic change of sequence length. Resume requires the same
+configuration, split, dataset and tokenizer.
+
+At each checkpoint the trainer reports loss on the first four validation
+rows if available. Set `--validation-rows` to change the prefix. For now
+validation reuses the training graph and discards its gradients before the
+next update. This costs a backward pass. Generation reads JSONL and
+recomputes the entire prefix in FP32 on CPU. This is a reference for short
+checks. Set the evaluator's context to the checkpoint sequence length.

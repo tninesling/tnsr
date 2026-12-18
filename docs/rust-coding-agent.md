@@ -3,9 +3,9 @@
 **Decision record, 2026-12-17.** Build a 126M decoder in `tnsr` for one
 16 GB RTX 4080. Target 8,192 tokens of native context. Start experiments at
 1,024. The full network has passed short synthetic CUDA updates through
-8,192 tokens using streaming attention and fused SwiGLU. Sustained runs,
-the data pipeline and the agent are still development work. No production
-run is scheduled.
+8,192 tokens using streaming attention and fused SwiGLU. The offline corpus,
+bounded trainer and evaluation harness are ready for pilot checks. Sustained
+training and agent quality are still untested. No production run is scheduled.
 
 See the [versioned interfaces](../integrations/rust_agent/README.md) for the
 shared split, tokenizer, training records, checkpoints and evaluation protocol.
@@ -109,7 +109,10 @@ boundaries and can change the training trajectory.
 
 A second 8K probe after caching the shared mask check reached 9,679 tokens/s
 on update two, with identical displayed losses and peak memory. Setup
-including compilation took 9.02 seconds on that run.
+including compilation took 9.02 seconds on that run. With the compact
+position mask, the 8K probe reached 9,496 tokens/s on update two, with
+the same displayed losses and peak pool usage. Each mask now needs two
+position vectors and one scalar on the host (64 KiB plus four bytes at 8K).
 [CUDA tests](../src/ptx/mixed/attention_training_online/streaming/tests.rs)
 compare O, dQ, dK and dV with an independent FP64 reference at 192 tokens
 and analytic prefix means and gradient sums at 8,192. The latter uses
@@ -138,8 +141,8 @@ saved attention tensor per layer costs `16 × 12 × sequence² × bytes`.
 | 16,384 | 96 GiB | 192 GiB |
 
 The dense baseline keeps both FP32 probabilities for backward and
-BF16 operands, plus temporary tensors. The decoder also shares one dense
-causal mask across blocks. Extrapolating the last three pool measurements
+BF16 operands, plus temporary tensors. The dense path materializes one shared
+causal mask on the device. Extrapolating the last three pool measurements
 with a quadratic gives about 15,180 MiB at 2,048. Only 15,311 MiB was free
 before probing, so the dense 2K case remains untested. At 8K the FP32 logits alone
 take 512 MiB. Inference is a separate problem. A BF16 K/V cache at 8K
@@ -172,21 +175,21 @@ would occupy 384 MiB per sequence for this model.
    to the expected number of pairs with compact softmax gradients and
    resident mixed execution. The default is zero. A count mismatch or
    unsupported layout fails construction. The current path handles D64,
-   full 64-token tiles through 8,192, a literal causal mask and no dropout.
-   It skips the GPU mask when all uses are closed. The host graph still
-   constructs a shared mask (256 MiB at 8K). Replace it with an implicit
-   causal bound, add tail and offset support, and validate more layouts
+   full 64-token tiles through 8,192, self-attention and no dropout.
+   The planner recognizes literal masks and exact position comparisons.
+   It skips the GPU mask when all uses are closed. Add tail and offset
+   support and validate more layouts
    before generalizing. See [FlashAttention](https://arxiv.org/abs/2205.14135)
    for the algorithm. Measure sustained step time and device headroom
    with accumulation and real batches. Reserve block checkpointing and
    chunked vocabulary projection for additional memory pressure.
-4. **Before a long run.** Add the tokenizer, packed data loader, per-token loss
-   masks, learning-rate schedule, periodic validation and atomic resume.
-   Save named parameters, both moments, optimizer type and step, group
-   assignments, model and tokenizer versions, corpus manifest hashes, RNG,
-   sampler cursor, context stage and total valid tokens at update boundaries.
-   Compare the next batch, loss and update after restart to uninterrupted
-   execution. Run a small real-data overfit test and a held-out pilot first.
+4. **Before a long run.** The [bounded trainer](../examples/rust_agent/)
+   supports the shared tokenizer and packed records, target-weighted
+   accumulation, token scheduling, validation and atomic restart. The
+   [qualification check](../integrations/rust_agent/qualify.py) compares
+   uninterrupted and resumed synthetic updates. A small real-data overfit
+   test and held-out pilot are still needed. Measure padding overhead and
+   establish sustained throughput before scheduling longer stages.
 5. **Serving.** Implement incremental RoPE decoding and a device KV cache.
    Test prefill plus token-by-token decoding against full forward at multiple
    offsets. Use retrieval to keep the current file, related definitions,

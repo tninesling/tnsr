@@ -1,0 +1,264 @@
+use super::{
+    State,
+    checkpoint::{restore, save},
+    dataset::{Dataset, Row, split_hash},
+    load,
+};
+use anyhow::{Result, ensure};
+use clap::Args;
+use serde_json::{json, to_value};
+use std::{collections::HashMap, fs, path::PathBuf};
+use tnsr::{
+    graph::{GradientOptions, TensorGraph},
+    nn::{RotaryDecoder, RotaryDecoderConfig},
+    ptx::{
+        mixed::MixedOptions,
+        resident::{AdamGroup, ResidentAdam},
+    },
+    tensor::{IndexTensor, TensorExpr, ValueDType},
+    tile::MatMulPrecision,
+};
+
+#[derive(Args)]
+pub struct Options {
+    dataset: PathBuf,
+    output: PathBuf,
+    /// Additional updates. This command never loops over the corpus.
+    #[arg(long)]
+    steps: usize,
+    #[arg(long, default_value_t = 1)]
+    rows_per_update: usize,
+    #[arg(long, default_value_t = 42)]
+    seed: u64,
+    /// Use the 16-layer design. The default is a one-layer smoke model.
+    #[arg(long)]
+    full: bool,
+    #[arg(long)]
+    resume: Option<PathBuf>,
+    /// Also validate and checkpoint every N updates. Always save the last one.
+    #[arg(long)]
+    interval: Option<usize>,
+    /// Fixed validation prefix, independent of the training cursor.
+    #[arg(long, default_value_t = 4)]
+    validation_rows: usize,
+}
+
+const PEAK: f32 = 3e-4;
+fn rate(tokens: u64, total: u64) -> f32 {
+    let warmup = total.div_ceil(100);
+    if tokens <= warmup {
+        return PEAK * tokens as f32 / warmup as f32;
+    }
+    let progress = (tokens - warmup) as f64 / (total - warmup) as f64;
+    PEAK * (0.55 + 0.45 * (std::f64::consts::PI * progress).cos() as f32)
+}
+
+pub fn run(args: Options) -> Result<()> {
+    let data = Dataset::open(&args.dataset)?;
+    let s = data.sequence;
+    ensure!(
+        s.is_multiple_of(64)
+            && args.steps > 0
+            && args.rows_per_update > 0
+            && args.interval != Some(0),
+        "need sequence multiple of 64 and positive update limits"
+    );
+    let config = if args.full {
+        RotaryDecoderConfig {
+            vocab: data.vocab_size,
+            ..RotaryDecoderConfig::RUST_126M
+        }
+    } else {
+        RotaryDecoderConfig {
+            vocab: data.vocab_size,
+            width: 64,
+            heads: 1,
+            layers: 1,
+            hidden: 128,
+            max_sequence: s,
+            ..RotaryDecoderConfig::RUST_126M
+        }
+    };
+    let total = data.train_targets();
+    let schedule = json!({
+        "name":"cosine", "peak":PEAK, "total":total,
+        "warmup":total.div_ceil(100), "floor_ratio":0.1,
+    });
+    let optimizer = json!({
+        "name":"AdamW", "beta1":0.9, "beta2":0.95, "epsilon":1e-8, "clip":1.0,
+        "groups":{"matrix":0.1,"vector":0.0},
+    });
+    let mut rows = data.iter("train");
+    let (mut state, model) = if let Some(path) = &args.resume {
+        let (st, model) = load(path)?;
+        ensure!(
+            st.dataset_sha256 == data.digest
+                && st.tokenizer_sha256 == data.tokenizer_sha256
+                && st.sequence == s
+                && st.seed == args.seed
+                && st.rows_per_update == args.rows_per_update
+                && st.optimizer == optimizer
+                && st.schedule == schedule
+                && to_value(model.config())? == to_value(config)?
+                && st.step.checked_mul(st.rows_per_update) == Some(st.next_row)
+                && st.next_row <= data.rows("train"),
+            "resume configuration or data mismatch"
+        );
+        let mut valid = 0;
+        let mut padded = 0;
+        for row in rows.by_ref().take(st.next_row) {
+            let row = row?;
+            valid += row.targets();
+            padded += row.padding();
+        }
+        ensure!(
+            st.valid_tokens == valid && st.padded_positions == padded,
+            "cursor counters disagree"
+        );
+        (st, model)
+    } else {
+        (
+            State {
+                version: 1,
+                tokenizer_sha256: data.tokenizer_sha256.clone(),
+                dataset_sha256: data.digest.clone(),
+                split_sha256: split_hash(),
+                sequence: s,
+                seed: args.seed,
+                step: 0,
+                valid_tokens: 0,
+                padded_positions: 0,
+                next_row: 0,
+                rows_per_update: args.rows_per_update,
+                schedule,
+                optimizer,
+            },
+            RotaryDecoder::new(config, args.seed)?,
+        )
+    };
+    ensure!(
+        args.steps <= (data.rows("train") - state.next_row) / args.rows_per_update,
+        "requested updates exceed remaining rows"
+    );
+    let last = state.step + args.steps;
+    fs::create_dir_all(&args.output)?;
+    ensure!(
+        !args.output.join(format!("step-{last}")).try_exists()?,
+        "checkpoint already exists"
+    );
+    let validation: Vec<_> = data
+        .iter("validation")
+        .take(args.validation_rows)
+        .collect::<Result<_>>()?;
+    let input = |name| IndexTensor::input(name, vec![1, s]);
+    let loss = model.weighted_loss(
+        input("tokens"),
+        input("targets"),
+        TensorExpr::input("weights", vec![1, s]),
+        ValueDType::BF16,
+    )?;
+    let mut graph = TensorGraph::new();
+    let output = graph.add_expr(&loss, false);
+    let graph = graph.with_gradients_with_options(
+        output,
+        GradientOptions {
+            compact_softmax: true,
+        },
+    );
+    let mut adam = ResidentAdam::new_adamw_with_graph_replay(
+        model
+            .parameters()
+            .iter()
+            .map(|(_, p)| {
+                (
+                    p.parameter.clone(),
+                    usize::from(p.parameter.shape().len() == 1),
+                )
+            })
+            .collect(),
+        [0.1, 0.]
+            .map(|weight_decay| AdamGroup {
+                weight_decay,
+                beta2: 0.95,
+                ..AdamGroup::new(PEAK)
+            })
+            .to_vec(),
+    )?;
+    adam.set_update_batch_size(8)?;
+    if let Some(path) = &args.resume {
+        restore(path, state.step, &model, &mut adam)?;
+    }
+    adam.begin_step()?;
+    let mut exec = adam.mixed_executor_with_options(
+        &graph,
+        MatMulPrecision::Tf32x3,
+        MixedOptions {
+            streaming_attention_layers: config.layers,
+            swiglu_pair_fusion: true,
+            incremental_allocation_reuse: true,
+            direct_master_bindings: true,
+            ..Default::default()
+        },
+    )?;
+    let mut accumulate = |adam: &mut ResidentAdam, batch: &[Row], total: u64| -> Result<f32> {
+        ensure!(total > 0, "no supervised targets");
+        adam.begin_step()?;
+        let mut value = 0.;
+        for row in batch {
+            for (tokens, targets, weights) in row.segments(total) {
+                adam.accumulate_mixed(
+                    &mut exec,
+                    &graph,
+                    HashMap::from([("weights".into(), weights)]),
+                    HashMap::from([("tokens".into(), tokens), ("targets".into(), targets)]),
+                )?;
+                value += exec.read(output)?[0];
+            }
+        }
+        ensure!(value.is_finite(), "nonfinite loss");
+        Ok(value)
+    };
+    while state.step < last {
+        let batch: Vec<_> = rows
+            .by_ref()
+            .take(args.rows_per_update)
+            .collect::<Result<_>>()?;
+        ensure!(batch.len() == args.rows_per_update, "short batch");
+        let n = batch.iter().map(Row::targets).sum();
+        let lr = rate(state.valid_tokens + n, total);
+        adam.set_learning_rate(0, lr)?;
+        adam.set_learning_rate(1, lr)?;
+        let loss = accumulate(&mut adam, &batch, n)?;
+        let update = adam.step(1.)?;
+        state.step += 1;
+        ensure!(
+            state.step == update.timestep && update.gradient_norm.is_finite(),
+            "invalid update"
+        );
+        state.valid_tokens += n;
+        state.padded_positions += batch.iter().map(Row::padding).sum::<u64>();
+        state.next_row += batch.len();
+        println!(
+            "step={} valid_tokens={} loss={loss:.8} lr={lr:.8} grad_norm={:.8}",
+            state.step, state.valid_tokens, update.gradient_norm
+        );
+        if state.step == last || args.interval.is_some_and(|k| state.step.is_multiple_of(k)) {
+            save(&args.output, &state, &model, &adam)?;
+            if !validation.is_empty() {
+                // Discard validation gradients with the next begin_step. Never publish an update.
+                let count = validation.iter().map(Row::targets).sum();
+                let val = accumulate(&mut adam, &validation, count)?;
+                println!("validation_targets={count} loss={val:.8}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn token_schedule_matches_one_percent_warmup_and_cosine_floor() {
+    for (tokens, fraction) in [(5, 0.5), (10, 1.), (505, 0.55), (1000, 0.1)] {
+        assert!((rate(tokens, 1000) / PEAK - fraction).abs() < 1e-6);
+    }
+}

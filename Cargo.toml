@@ -59,6 +59,7 @@ clap = { version = "4.3.7", features = ["derive"] }
 criterion = "0.7.0"
 flate2 = "1.1.5"
 mnist = "0.6.0"
+ring = "0.17.14"
 reqwest = { version = "0.12.24", default-features = false, features = ["blocking", "rustls-tls"] }
 rstest = "0.26.1"
 stats_alloc = "0.1.10"
@@ -116,3 +117,7 @@ test = true
 [[example]]
 name = "rotary_decoder_probe"
 required-features = ["cuda"]
+
+[[example]]
+name = "rust_agent"
+test = true

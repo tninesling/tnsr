@@ -43,7 +43,7 @@ enum Command {
     },
     #[cfg(feature = "cuda")]
     /// Run a specified number of updates and save a resumable checkpoint.
-    Train(train::Options),
+    Train(Box<train::Options>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -104,6 +104,6 @@ fn main() -> Result<()> {
             cached,
         } => generate::serve(&checkpoint, &tokenizer, cached),
         #[cfg(feature = "cuda")]
-        Command::Train(options) => train::run(options),
+        Command::Train(options) => train::run(*options),
     }
 }

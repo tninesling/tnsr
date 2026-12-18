@@ -1,0 +1,43 @@
+{
+  "base": "foundation/step-96000",
+  "milestones": [
+    100,
+    250,
+    500,
+    1000
+  ],
+  "schedule_targets": 5383677,
+  "cooldown_percent": 10,
+  "development": [
+    "dev",
+    "wide",
+    "tree_dev"
+  ],
+  "limits": {
+    "agreement": 0.9,
+    "development": 0.9,
+    "loss_ratio": 1.15
+  },
+  "arms": [
+    {
+      "name": "A",
+      "peak_lr": 0.00003,
+      "replay_percent": 0
+    },
+    {
+      "name": "B",
+      "peak_lr": 0.00003,
+      "replay_percent": 10
+    },
+    {
+      "name": "C",
+      "peak_lr": 0.00001,
+      "replay_percent": 10
+    },
+    {
+      "name": "D",
+      "peak_lr": 0.00003,
+      "replay_percent": 30
+    }
+  ]
+}

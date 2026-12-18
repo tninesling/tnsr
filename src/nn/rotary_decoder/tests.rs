@@ -77,6 +77,77 @@ fn shape_and_parameter_contract() -> Result<()> {
 }
 
 #[test]
+fn weighted_loss_rejects_broadcast_and_transposed_inputs() -> Result<()> {
+    let model = RotaryDecoder::new(TINY, 42)?;
+    for (target, weight) in [(vec![4, 2], vec![2, 4]), (vec![2, 4], vec![1, 4])] {
+        assert!(
+            model
+                .weighted_loss(
+                    IndexTensor::input("x", vec![2, 4]),
+                    IndexTensor::input("y", target),
+                    Tensor::input("weights", weight),
+                    ValueDType::F32,
+                )
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn weighted_loss_masks_labels_and_accumulates_by_supervised_count() -> Result<()> {
+    let model = RotaryDecoder::new(TINY, 42)?;
+    let x = [1, 2, 1, 5, 3, 5, 4, 7];
+    let y = [2, 1, 5, 3, 5, 4, 7, 8];
+    // One supervised target in the first row, three in the second.
+    let weights = [0., 0., 0., 0.25, 0.25, 0., 0.25, 0.25];
+    let evaluate = |rows: std::ops::Range<usize>, targets: &[u32]| -> Result<_> {
+        let shape = vec![rows.len() / 4, 4];
+        let loss = model.weighted_loss(
+            IndexTensor::constant(x[rows.clone()].to_vec(), shape.clone())?,
+            IndexTensor::constant(targets[rows.clone()].to_vec(), shape.clone())?,
+            Tensor::constant(weights[rows].to_vec(), shape),
+            ValueDType::F32,
+        )?;
+        assert_eq!(loss.shape(), &[1]);
+        let mut graph = TensorGraph::new();
+        let out = graph.add_expr(&loss, false);
+        let graph = graph.with_gradients_with_options(
+            out,
+            GradientOptions {
+                compact_softmax: true,
+            },
+        );
+        let mut cpu = SimpleExecutor::new();
+        cpu.execute(&graph, HashMap::new())?;
+        Ok((cpu.get_value(out).unwrap()[0], cpu.get_gradients(&graph)))
+    };
+    let (loss, gradients) = evaluate(0..8, &y)?;
+    let (changed, changed_gradients) = evaluate(0..8, &[8, 8, 8, 3, 5, 8, 7, 8])?;
+    assert_eq!(loss, changed);
+    assert_eq!(gradients, changed_gradients);
+    let losses = run(model
+        .forward(
+            IndexTensor::constant(x.to_vec(), vec![2, 4])?,
+            ValueDType::F32,
+        )?
+        .indexed_cross_entropy_indices(IndexTensor::constant(y.to_vec(), vec![2, 4])?));
+    let expected = (losses[3] + losses[4] + losses[6] + losses[7]) / 4.;
+    assert!((loss - expected).abs() < 1e-6);
+    let (first, a) = evaluate(0..4, &y)?;
+    let (second, b) = evaluate(4..8, &y)?;
+    assert!((loss - first - second).abs() < 1e-6);
+    for (name, entry) in model.parameters().iter() {
+        let id = entry.parameter.id();
+        assert!(gradients[&id].iter().any(|&g| g != 0.), "{name}");
+        for (i, &g) in gradients[&id].iter().enumerate() {
+            assert!((g - a[&id][i] - b[&id][i]).abs() < 1e-6, "{name} at {i}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn future_tokens_and_other_batch_rows_cannot_change_prefix() -> Result<()> {
     let model = RotaryDecoder::new(TINY, 42)?;
     let logits = |ids| -> Result<_> {

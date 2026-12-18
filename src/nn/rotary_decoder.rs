@@ -233,6 +233,26 @@ impl RotaryDecoder {
         Ok(promote(project(norm(x, "final_norm.weight")?, embedding)))
     }
 
+    /// Sum indexed cross entropy times per-target weights, all shaped [batch, sequence].
+    /// Use zero for masked positions (which still need valid target IDs). To accumulate
+    /// a mean across microbatches, divide each mask by the update's total target count.
+    pub fn weighted_loss(
+        &self,
+        tokens: IndexTensor,
+        targets: IndexTensor,
+        weights: Tensor,
+        precision: ValueDType,
+    ) -> Result<Tensor> {
+        ensure!(
+            tokens.shape() == targets.shape() && tokens.shape() == weights.shape(),
+            "target and weight shapes must match tokens"
+        );
+        let logits = self.forward(tokens, precision)?;
+        let losses = logits.indexed_cross_entropy_indices(targets) * weights;
+        let rows = losses.shape().iter().product();
+        Ok(losses.reshape(vec![rows]).reduce_sum(0))
+    }
+
     /// Mean cross entropy. Caller provides already shifted targets, with no padding.
     pub fn loss(
         &self,

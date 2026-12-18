@@ -166,3 +166,10 @@ step, split, elapsed seconds, processed positions, mean loss, and the
 target count and mean loss for each objective. An absent objective has
 zero targets and null loss. Training loss precedes the numbered update.
 Validation loss follows the indicated number of completed updates.
+
+## Scaling study
+
+The [study runner](scaling/README.md) freezes the data, dev suites, trainer
+and hardware measurements, then collects checkpoints at equal update
+counts and elapsed training-time thresholds. The [experiment record](../../docs/rust-agent-scaling.md)
+includes measured memory, throughput and calibration results.

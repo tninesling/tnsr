@@ -75,6 +75,16 @@ class CorpusTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(balanced_batches(rows, 1, 42))
 
+    def test_frozen_validation_wins_over_new_training_duplicate(self):
+        old = Collector(1024, 100, 42)
+        old.add("crates", "held", "held.rs", b"fn same() {}")
+        new = Collector(2048, 100, 42)
+        new.reserve_validation(old)
+        new.add("router", sources.ROUTER, "new.rs", b"fn  same() {}")
+        self.assertTrue(new.full("crates", "validation"))
+        self.assertFalse(new.fits("cs", "validation", 10))
+        self.assertEqual(new.excluded["router/duplicate"], 1)
+
     def test_reachable_and_aliases(self):
         lock = {"package": [
             dict(name="apollo-router", version="1", dependencies=["foo 2", "bar"]),
@@ -169,7 +179,7 @@ class CorpusTests(unittest.TestCase):
                           if Collector(1000, 50, 42).split(str(i)) == "validation")
             text = base / "held.txt"
             manifest = base / "files.json"
-            args = Namespace(balance_rows=None, router=repo, cache=base, text_manifest=manifest, weight=[],
+            args = Namespace(freeze_from=None, balance_rows=None, router=repo, cache=base, text_manifest=manifest, weight=[],
                              validation_percent=50, max_bytes=1000, fit_bytes=1000,
                              vocab_size=300, sequence=16, fim_percent=30, seed=42)
 
@@ -191,6 +201,15 @@ class CorpusTests(unittest.TestCase):
 
             first = build("first", "aaaaa")
             self.assertEqual(first, build("repeat", "aaaaa"))
+            args.freeze_from = base / "first"
+            args.max_bytes = 2000
+            frozen = build("frozen", "aaaaa")
+            self.assertEqual(first["tokenizer_sha256"], frozen["tokenizer_sha256"])
+            self.assertEqual(first["shards"][1], frozen["shards"][1])
+            with self.assertRaisesRegex(ValueError, "frozen validation"):
+                build("rejected", "bbbbbbb")
+            args.freeze_from = None
+            args.max_bytes = 1000
             changed = build("changed", "bbbbbbb")
             self.assertEqual(first["tokenizer_sha256"], changed["tokenizer_sha256"])
             self.assertEqual(first["shards"][0], changed["shards"][0])

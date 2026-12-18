@@ -6,6 +6,8 @@ mod generate;
 #[cfg(feature = "cuda")]
 mod metrics;
 #[cfg(feature = "cuda")]
+mod preset;
+#[cfg(feature = "cuda")]
 mod train;
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
@@ -45,6 +47,8 @@ struct State {
     sequence: usize,
     seed: u64,
     step: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    training_seconds: Option<f64>,
     valid_tokens: u64,
     padded_positions: u64,
     next_row: usize,

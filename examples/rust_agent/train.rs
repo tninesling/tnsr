@@ -4,6 +4,7 @@ use super::{
     dataset::{Dataset, Row, split_hash},
     load,
     metrics::Metrics,
+    preset::Preset,
 };
 use anyhow::{Result, ensure};
 use clap::Args;
@@ -34,11 +35,20 @@ pub struct Options {
     /// Use the 16-layer design. The default is a one-layer smoke model.
     #[arg(long)]
     full: bool,
+    /// Study preset with the shared 16,384-token vocabulary.
+    #[arg(long, value_enum, conflicts_with = "full")]
+    model: Option<Preset>,
     #[arg(long)]
     resume: Option<PathBuf>,
     /// Also validate and checkpoint every N updates. Always save the last one.
     #[arg(long)]
     interval: Option<usize>,
+    /// Absolute update numbers for equal-token comparisons.
+    #[arg(long, value_delimiter = ',')]
+    checkpoint_steps: Vec<usize>,
+    /// Cumulative training time milestones. Stop after crossing the last one.
+    #[arg(long, value_delimiter = ',')]
+    checkpoint_seconds: Vec<u32>,
     /// Fixed validation prefix, independent of the training cursor.
     #[arg(long, default_value_t = 4)]
     validation_rows: usize,
@@ -62,6 +72,13 @@ fn rate(tokens: u64, total: u64) -> f32 {
 }
 
 pub fn run(args: Options) -> Result<()> {
+    let timed = !args.checkpoint_seconds.is_empty();
+    ensure!(
+        args.checkpoint_seconds.iter().all(|&v| v > 0)
+            && args.checkpoint_seconds.windows(2).all(|w| w[0] < w[1])
+            && !args.checkpoint_steps.contains(&0),
+        "invalid checkpoint milestones"
+    );
     let data = Dataset::open(&args.dataset)?;
     let s = data.sequence;
     ensure!(
@@ -71,7 +88,14 @@ pub fn run(args: Options) -> Result<()> {
             && args.interval != Some(0),
         "need sequence multiple of 64 and positive update limits"
     );
-    let config = if args.full {
+    let config = if let Some(preset) = args.model {
+        let config = preset.config();
+        ensure!(
+            data.vocab_size == config.vocab,
+            "study requires 16384-token vocabulary"
+        );
+        config
+    } else if args.full {
         RotaryDecoderConfig {
             vocab: data.vocab_size,
             ..RotaryDecoderConfig::RUST_126M
@@ -134,6 +158,7 @@ pub fn run(args: Options) -> Result<()> {
                 sequence: s,
                 seed: args.seed,
                 step: 0,
+                training_seconds: timed.then_some(0.0),
                 valid_tokens: 0,
                 padded_positions: 0,
                 next_row: 0,
@@ -147,6 +172,22 @@ pub fn run(args: Options) -> Result<()> {
     ensure!(
         args.steps <= (data.rows("train") - state.next_row) / args.rows_per_update,
         "requested updates exceed remaining rows"
+    );
+    ensure!(
+        timed == state.training_seconds.is_some(),
+        "cannot switch time accounting during resume"
+    );
+    let resumed_at = state.training_seconds.unwrap_or_default();
+    let mut deadlines = args
+        .checkpoint_seconds
+        .iter()
+        .copied()
+        .map(f64::from)
+        .filter(|&t| t > resumed_at)
+        .peekable();
+    ensure!(
+        !timed || deadlines.peek().is_some(),
+        "training time budget exhausted"
     );
     let last = state.step + args.steps;
     fs::create_dir_all(&args.output)?;
@@ -213,7 +254,11 @@ pub fn run(args: Options) -> Result<()> {
             ..Default::default()
         },
     )?;
-    let mut accumulate = |adam: &mut ResidentAdam, batch: &[Row], total: u64| -> Result<Metrics> {
+    let accumulate = |adam: &mut ResidentAdam,
+                      exec: &mut tnsr::ptx::mixed::MixedExecutor,
+                      batch: &[Row],
+                      total: u64|
+     -> Result<Metrics> {
         ensure!(total > 0, "no supervised targets");
         adam.begin_step()?;
         let mut metrics = Metrics::default();
@@ -222,7 +267,7 @@ pub fn run(args: Options) -> Result<()> {
                 let infill = tokens[1] == FIM_PREFIX;
                 let targets_in_segment = weights.iter().filter(|&&x| x > 0.).count() as u64;
                 adam.accumulate_mixed(
-                    &mut exec,
+                    exec,
                     &graph,
                     HashMap::from([("weights".into(), weights)]),
                     HashMap::from([("tokens".into(), tokens), ("targets".into(), targets)]),
@@ -237,8 +282,20 @@ pub fn run(args: Options) -> Result<()> {
     // before reading the next batch. Never advance the cursor for validation.
     let first = state.step;
     loop {
+        let mut crossed = false;
+        while deadlines
+            .peek()
+            .is_some_and(|&t| state.training_seconds.unwrap_or_default() >= t)
+        {
+            crossed = true;
+            deadlines.next();
+        }
+        let done = state.step == last || (timed && deadlines.peek().is_none());
         let checkpoint = state.step > first
-            && (state.step == last || args.interval.is_some_and(|k| state.step.is_multiple_of(k)));
+            && (done
+                || crossed
+                || args.checkpoint_steps.contains(&state.step)
+                || args.interval.is_some_and(|k| state.step.is_multiple_of(k)));
         if checkpoint {
             save(&args.output, &state, &model, &adam)?;
         }
@@ -247,7 +304,7 @@ pub fn run(args: Options) -> Result<()> {
             // The following begin_step discards all validation gradients.
             let started = Instant::now();
             let count = validation.iter().map(Row::targets).sum();
-            let val = accumulate(&mut adam, &validation, count)?;
+            let val = accumulate(&mut adam, &mut exec, &validation, count)?;
             println!(
                 "validation_targets={count} loss={:.8} step={}",
                 val.loss(),
@@ -261,8 +318,11 @@ pub fn run(args: Options) -> Result<()> {
                 )?;
             }
         }
-        if state.step == last {
+        if done {
             break;
+        }
+        if timed && state.step == first {
+            exec.synchronize()?;
         }
         let started = Instant::now();
         let batch: Vec<_> = rows
@@ -274,9 +334,16 @@ pub fn run(args: Options) -> Result<()> {
         let lr = rate(state.valid_tokens + n, total);
         adam.set_learning_rate(0, lr)?;
         adam.set_learning_rate(1, lr)?;
-        let metrics = accumulate(&mut adam, &batch, n)?;
+        let metrics = accumulate(&mut adam, &mut exec, &batch, n)?;
         let loss = metrics.loss();
         let update = adam.step(1.)?;
+        if timed {
+            exec.synchronize()?;
+        }
+        let elapsed = started.elapsed().as_secs_f64();
+        if let Some(seconds) = &mut state.training_seconds {
+            *seconds += elapsed;
+        }
         state.step += 1;
         ensure!(
             state.step == update.timestep && update.gradient_norm.is_finite(),
@@ -290,11 +357,11 @@ pub fn run(args: Options) -> Result<()> {
             state.step, state.valid_tokens, update.gradient_norm
         );
         if let Some(out) = &mut report {
-            writeln!(
-                out,
-                "{}",
-                metrics.record("train", state.step, started.elapsed().as_secs_f64())
-            )?;
+            let mut record = metrics.record("train", state.step, elapsed);
+            record["learning_rate"] = json!(lr);
+            record["gradient_norm"] = json!(update.gradient_norm);
+            record["valid_tokens"] = json!(state.valid_tokens);
+            writeln!(out, "{record}")?;
         }
     }
     Ok(())

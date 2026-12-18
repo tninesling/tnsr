@@ -21,6 +21,7 @@ EXCLUDED = {"vendor", "vendored", "generated", "third_party", "target", "node_mo
 class Collector:
     def __init__(self, max_bytes, validation_percent, seed):
         self.max_bytes = max_bytes
+        self.validation_frozen = False
         self.validation_percent = validation_percent
         self.seed = seed
         self.docs = defaultdict(list)
@@ -30,6 +31,17 @@ class Collector:
         self.fingerprints = set()
         self.line_index = defaultdict(list)
         self.line_counts = []
+
+    def reserve_validation(self, original):
+        # Insert validation fingerprints before any expanded training source.
+        for (split, source), docs in original.docs.items():
+            if split == "validation":
+                for info, raw in docs:
+                    if self.duplicate(raw):
+                        raise ValueError("duplicate frozen document")
+                    self.docs[split, source].append((info, raw))
+                    self.sizes[source, split] += len(raw)
+        self.validation_frozen = True
 
     def split(self, family):
         if family == ROUTER:
@@ -41,9 +53,13 @@ class Collector:
         self.excluded[f"{source}/{reason}"] += 1
 
     def full(self, source, split):
+        if self.validation_frozen and split == "validation":
+            return True
         return self.max_bytes - self.sizes[source, split] < min(256, self.max_bytes)
 
     def fits(self, source, split, size):
+        if self.validation_frozen and split == "validation":
+            return False
         if size > MAX_FILE:
             self.reject(source, "oversized")
         elif self.sizes[source, split] + size > self.max_bytes:

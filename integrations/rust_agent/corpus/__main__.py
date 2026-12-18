@@ -8,7 +8,7 @@ import tarfile
 import tempfile
 from pathlib import Path
 
-from ..contracts import (MAX_VOCAB, MERGE_BASE, ROUTER_SPLIT, VERSION, digest,
+from ..contracts import (MAX_VOCAB, MERGE_BASE, ROUTER_SPLIT, VERSION, Tokenizer, digest,
                          require, validate_row)
 from . import sources
 from .bpe import fit
@@ -18,6 +18,13 @@ from .examples import balanced_batches, mix, pack, sample, segments
 
 def line(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":")) + "\n"
+
+
+def collect(args, collector):
+    lock = sources.snapshot(args.router, collector)
+    sources.crates(lock, args.cache, collector)
+    if args.text_manifest:
+        sources.local_text(args.text_manifest, args.router.resolve(), collector)
 
 
 def build(args, out):
@@ -30,12 +37,28 @@ def build(args, out):
             and MERGE_BASE <= args.vocab_size <= MAX_VOCAB and args.max_bytes > 0
             and args.fit_bytes > 0 and 0 <= args.fim_percent <= 100
             and 0 <= args.validation_percent < 100, "invalid corpus dimensions or percentages")
+    frozen = args.freeze_from
+    validation_bytes = None
+    if frozen:
+        original = json.loads((frozen / "dataset.json").read_bytes())
+        base = original["recipe"]
+        require(original["version"] == VERSION and original["split_sha256"] == digest(ROUTER_SPLIT)
+                and original["sequence"] == args.sequence
+                and original["tokenizer_sha256"] == digest(frozen / "tokenizer.json")
+                and all(base[k] == getattr(args, k) for k in ("seed", "validation_percent", "fim_percent")),
+                "incompatible frozen dataset")
+        validation_bytes = base.get("validation_bytes", base["max_bytes"])
+        codec = Tokenizer.load(frozen / "tokenizer.json")
+        require(codec.vocab_size == original["vocab_size"], "incompatible vocabulary")
     collector = Collector(args.max_bytes, args.validation_percent, args.seed)
-    lock = sources.snapshot(args.router, collector)
-    sources.crates(lock, args.cache, collector)
-    if args.text_manifest:
-        sources.local_text(args.text_manifest, args.router.resolve(), collector)
-    codec = fit(sample(collector.docs, weights, args.fit_bytes), args.vocab_size)
+    if frozen:
+        pilot = Collector(validation_bytes, args.validation_percent, args.seed)
+        collect(args, pilot)
+        collector.reserve_validation(pilot)
+        del pilot
+    collect(args, collector)
+    if not frozen:
+        codec = fit(sample(collector.docs, weights, args.fit_bytes), args.vocab_size)
     codec.save(out / "tokenizer.json")
 
     shards = []
@@ -70,6 +93,14 @@ def build(args, out):
     recipe = dict(weights=weights, seed=args.seed, max_bytes=args.max_bytes,
                   fit_bytes=args.fit_bytes, validation_percent=args.validation_percent,
                   vocab_size=args.vocab_size, fim_percent=args.fim_percent)
+    if frozen:
+        expected = [s for s in original["shards"] if s["split"] == "validation"]
+        require(expected and expected == [s for s in shards if s["split"] == "validation"]
+                and digest(out / "tokenizer.json") == original["tokenizer_sha256"],
+                "frozen validation or tokenizer changed")
+        recipe.pop("fit_bytes")
+        recipe.update(validation_bytes=validation_bytes, vocab_size=codec.vocab_size,
+                      frozen_from_sha256=digest(frozen / "dataset.json"))
     if args.balance_rows is not None:
         recipe["balance_rows"] = args.balance_rows
     dataset = dict(version=VERSION, sequence=args.sequence, vocab_size=codec.vocab_size,
@@ -91,6 +122,8 @@ def main():
     parser.add_argument("--text-manifest", type=Path, help="opt-in JSON file list")
     parser.add_argument("--weight", action="append", default=[], help="repeatable SOURCE=INTEGER")
     parser.add_argument("--max-bytes", type=int, default=2**20, help="per source per split")
+    parser.add_argument("--freeze-from", type=Path,
+                        help="reuse this tokenizer and require byte-identical validation")
     parser.add_argument("--fit-bytes", type=int, default=512 * 1024, help="BPE fit sample cap")
     parser.add_argument("--vocab-size", type=int, default=MAX_VOCAB)
     parser.add_argument("--sequence", type=int, default=1024)

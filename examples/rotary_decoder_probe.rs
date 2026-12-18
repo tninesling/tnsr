@@ -1,11 +1,15 @@
-//! Two disposable synthetic updates. No corpus, files, or checkpoint writes.
+//! Disposable synthetic updates. No corpus, files, or checkpoint writes.
 #[path = "transformer_training_bench/memory.rs"]
 mod memory;
+#[path = "rust_agent/preset.rs"]
+mod preset;
 use anyhow::{Result, ensure};
+use clap::Parser;
+use preset::Preset;
 use std::{collections::HashMap, time::Instant};
 use tnsr::{
     graph::{GradientOptions, TensorGraph},
-    nn::{RotaryDecoder, RotaryDecoderConfig},
+    nn::RotaryDecoder,
     ptx::{
         mixed::MixedOptions,
         resident::{AdamGroup, ResidentAdam},
@@ -14,24 +18,33 @@ use tnsr::{
     tile::MatMulPrecision,
 };
 
+#[derive(Parser)]
+struct Args {
+    #[arg(default_value_t = 128)]
+    sequence: usize,
+    #[arg(long, conflicts_with = "streaming_swiglu")]
+    streaming: bool,
+    #[arg(long)]
+    streaming_swiglu: bool,
+    #[arg(long, value_enum, default_value = "126m")]
+    model: Preset,
+    #[arg(long, default_value_t = 2)]
+    steps: usize,
+}
+
 fn main() -> Result<()> {
-    let s = std::env::args()
-        .nth(1)
-        .unwrap_or_else(|| "128".into())
-        .parse::<usize>()?;
-    let (streaming, fused) = match std::env::args().nth(2).as_deref() {
-        None => (false, false),
-        Some("--streaming") => (true, false),
-        Some("--streaming-swiglu") => (true, true),
-        _ => anyhow::bail!("expected [tokens] [--streaming|--streaming-swiglu]"),
-    };
+    let args = Args::parse();
+    let s = args.sequence;
+    let fused = args.streaming_swiglu;
+    let streaming = args.streaming || fused;
+    ensure!(args.steps > 0, "steps must be positive");
     ensure!(
         matches!(s, 128 | 256 | 512 | 1024 | 1536)
             || streaming && matches!(s, 2048 | 3072 | 4096)
             || fused && s == 8192,
         "choose 128, 256, 512, 1024 or 1536 tokens. 2048/3072/4096 require streaming and 8192 requires --streaming-swiglu"
     );
-    let config = RotaryDecoderConfig::RUST_126M;
+    let config = args.model.config();
     let memory = memory::Memory::new()?;
     memory.reset_highs()?;
     let start = Instant::now();
@@ -109,7 +122,7 @@ fn main() -> Result<()> {
     let ids = (0..=s)
         .map(|i| u32::try_from((i * 17 + 3) % config.vocab))
         .collect::<Result<Vec<_>, _>>()?;
-    for step in 1..=2 {
+    for step in 1..=args.steps {
         let time = Instant::now();
         adam.begin_step()?;
         let indices = HashMap::from([
@@ -130,7 +143,7 @@ fn main() -> Result<()> {
         );
         let pool = memory.snapshot()?.current_pool;
         println!(
-            "step={step} loss={:.5} grad_norm={:.4} seconds={elapsed:.4} tokens_per_s={:.0} pool_used_high_mib={} pool_reserved_high_mib={}",
+            "step={step} loss={:.5} grad_norm={:.4} seconds={elapsed:.8} tokens_per_s={:.0} pool_used_high_mib={} pool_reserved_high_mib={}",
             loss[0],
             update.gradient_norm,
             s as f64 / elapsed,

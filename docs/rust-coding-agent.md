@@ -6,7 +6,8 @@
 8,192 tokens using streaming attention and fused SwiGLU. The [first local
 pilot](rust-agent-pilot.md) improved held-out loss on Rust and roughly
 matched a unigram baseline. Sustained training and agent quality are still
-untested. No production run is scheduled.
+untested. The [scaling study](rust-agent-scaling.md) compares five
+model sizes on the same GPU. No production run is scheduled.
 
 See the [versioned interfaces](../integrations/rust_agent/README.md) for the
 shared split, tokenizer, training records, checkpoints and evaluation protocol.

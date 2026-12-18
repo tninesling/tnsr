@@ -96,3 +96,12 @@ draws one row per quantile in alternating directions, then shuffles whole
 batches using the seed. Any remainder stays at the end. Validation order
 and individual training rows are unchanged. This opt-in reordering changes
 the dataset digest and supersedes the mixer's original row order.
+
+To expand training data with the pilot tokenizer and validation split, use
+`--freeze-from PATH` pointing at the original dataset directory. Keep the
+seed, validation percentage, FIM percentage and sequence length unchanged.
+The collector rebuilds the original validation files at the old cap,
+reserves their fingerprints before accepting new training files, and
+requires the validation shard and tokenizer digests to match. It aborts
+publication if the frozen evaluation inputs differ. The tokenizer is
+reused regardless of the BPE fitting flags.

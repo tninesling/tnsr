@@ -88,6 +88,19 @@ def qualify(binary, root):
             and all(type(i) is int and 0 <= i < codec.vocab_size and i not in req["stop_ids"]
                     for i in answer["generated_ids"]), "generator protocol mismatch")
     run(*resume, "--seed", "7", error="resume configuration or data mismatch")
+    timed = root / "timed"
+    timed_log = root / "timed.jsonl"
+    run("train", root, timed, "--steps", "1", "--rows-per-update", "2",
+        "--checkpoint-seconds", "60", "--metrics", timed_log)
+    initial_time = json.loads((timed / "step-1/state.json").read_bytes())["training_seconds"]
+    run("train", root, timed, "--steps", "1", "--rows-per-update", "2",
+        "--checkpoint-seconds", "60", "--resume", timed / "step-1", "--metrics", root / "next.jsonl")
+    final_time = json.loads((timed / "step-2/state.json").read_bytes())["training_seconds"]
+    elapsed = sum(row["seconds"] for path in [timed_log, root / "next.jsonl"]
+                  for row in map(json.loads, path.read_bytes().splitlines()) if row["split"] == "train")
+    require(0 < initial_time < final_time and math.isclose(final_time, elapsed),
+            "timed resume lost training time or counted validation")
+    print("Cumulative training time preserved on resume.")
     with (root / "train.jsonl").open("a") as f:
         f.write("\n")
     run("inspect", root, error="shard digest mismatch")

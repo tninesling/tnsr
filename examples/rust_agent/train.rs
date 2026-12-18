@@ -105,6 +105,16 @@ impl Schedule {
         })
     }
 
+    // JSON stores the f32 peak as an f64. Parsing can change its low bits.
+    // Compare and re-save at optimizer precision, keeping other fields exact.
+    fn normalize_saved_peak(metadata: &mut serde_json::Value) {
+        if let Some(peak) = metadata.get_mut("peak")
+            && let Some(value) = peak.as_f64()
+        {
+            *peak = json!(value as f32);
+        }
+    }
+
     fn rate(&self, tokens: u64) -> f32 {
         let warmup = self.total.div_ceil(100);
         if tokens <= warmup {
@@ -162,7 +172,8 @@ pub fn run(args: Options) -> Result<()> {
     });
     let mut rows = data.iter("train");
     let (mut state, model) = if let Some(path) = &args.resume {
-        let (st, model) = load(path)?;
+        let (mut st, model) = load(path)?;
+        Schedule::normalize_saved_peak(&mut st.schedule);
         ensure!(
             st.dataset_sha256 == data.digest
                 && st.tokenizer_sha256 == data.tokenizer_sha256
@@ -433,10 +444,75 @@ pub fn run(args: Options) -> Result<()> {
 }
 
 #[cfg(test)]
-#[test]
-fn token_schedule_matches_one_percent_warmup_and_cosine_floor() {
-    let schedule = Schedule::new(DEFAULT_PEAK, None, 1000).unwrap();
-    for (tokens, fraction) in [(5, 0.5), (10, 1.), (505, 0.55), (1000, 0.1)] {
-        assert!((schedule.rate(tokens) / DEFAULT_PEAK - fraction).abs() < 1e-6);
+mod tests {
+    use super::*;
+    use crate::{Cli, Command};
+    use clap::Parser;
+
+    fn parse(extra: &[&str]) -> Options {
+        let cli = Cli::try_parse_from(
+            ["rust_agent", "train", "data", "output", "--steps", "1"]
+                .into_iter()
+                .chain(extra.iter().copied()),
+        )
+        .unwrap();
+        let Command::Train(args) = cli.command else {
+            panic!("expected train")
+        };
+        args
+    }
+
+    #[test]
+    fn default_schedule_matches_existing_checkpoints() -> Result<()> {
+        let args = parse(&[]);
+        let schedule = Schedule::new(args.peak_lr, args.schedule_targets, 1000)?;
+        assert_eq!(
+            schedule.metadata(),
+            json!({
+                "name":"cosine", "peak":3e-4_f32, "total":1000,
+                "warmup":10, "floor_ratio":0.1,
+            })
+        );
+        for (tokens, fraction) in [(5, 0.5), (10, 1.), (505, 0.55), (1000, 0.1)] {
+            assert!((schedule.rate(tokens) / DEFAULT_PEAK - fraction).abs() < 1e-6);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_follows_full_schedule_and_binds_resume_options() -> Result<()> {
+        let args = parse(&["--peak-lr", "1e-4", "--schedule-targets", "10001"]);
+        let prefix = Schedule::new(args.peak_lr, args.schedule_targets, 1000)?;
+        let full = Schedule::new(1e-4, None, 10001)?;
+        assert_eq!(prefix.metadata(), full.metadata());
+        assert_eq!(prefix.metadata()["warmup"], 101);
+        for tokens in [1, 101, 500, 1000] {
+            assert_eq!(prefix.rate(tokens).to_bits(), full.rate(tokens).to_bits());
+        }
+        for i in 1..=300 {
+            let peak = i as f32 / 1_000_000.;
+            let schedule = Schedule::new(peak, Some(10001), 1000)?;
+            let mut saved: serde_json::Value =
+                serde_json::from_slice(&serde_json::to_vec_pretty(&schedule.metadata())?)?;
+            Schedule::normalize_saved_peak(&mut saved);
+            assert_eq!(saved, schedule.metadata());
+            assert_ne!(
+                saved,
+                Schedule::new(peak.next_up(), Some(10001), 1000)?.metadata()
+            );
+            assert_ne!(saved, Schedule::new(peak, None, 1000)?.metadata());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_schedule_parameters_are_rejected() {
+        for peak in [0., -1., f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(Schedule::new(peak, None, 10).is_err());
+        }
+        for targets in [0, 9] {
+            assert!(Schedule::new(DEFAULT_PEAK, Some(targets), 10).is_err());
+        }
+        assert!(Schedule::new(DEFAULT_PEAK, Some(10), 10).is_ok());
     }
 }

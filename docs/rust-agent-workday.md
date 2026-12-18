@@ -2,6 +2,60 @@
 
 December 18, 2026 · Local 32M workday experiment · [Reproduction guide](../integrations/rust_agent/day/README.md)
 
+## What the model learned
+
+The varied examples let a 32M model solve held-out arithmetic and branch combinations. They did little for handwritten requests. Keep the pretrained checkpoint for another round of supervised training. Use the selected fine-tune for short, constrained completions only.
+
+### Pretraining on a single RTX 4080
+
+The single-GPU queue ran from 09:15 to 16:11 Central. Pretraining occupied 09:47–14:37 and processed 583,435,523 supervised tokens in 786,432,000 positions, about 33,500 supervised tokens per wall second. CPU scoring ran independently. There were 32,514,560 parameters and 96,000 pretraining updates. Context was 1,024 positions, with one sequence resident at a time during accumulation.
+
+| End of stage | English | School | Papers | Rust continuation | Rust infill | Agreement / 96 |
+|---|---:|---:|---:|---:|---:|---:|
+| Initialization | 9.740 | 9.737 | 9.732 | 9.726 | 9.717 | — |
+| English | 3.558 | 4.145 | 5.912 | 6.256 | 6.296 | 95 |
+| School | 3.667 | 2.520 | 5.505 | 6.138 | 6.208 | 95 |
+| Technical | 3.614 | 2.618 | 3.089 | 2.016 | 1.832 | 93 |
+| Rust | 3.758 | 2.825 | 3.361 | 1.545 | 1.404 | 93 |
+
+Loss is average cross-entropy in nats per supervised token on 64 fixed validation rows per domain. Compare each column down the table. The agreement check asks whether the model prefers “is” or “are” across 24 singular/plural subject pairs, with and without an intervening noun of the opposite number. It measures one narrow grammatical behavior.
+
+| Pool | Training documents | Available span tokens | Supervised targets consumed |
+|---|---:|---:|---:|
+| English | 255,361 | 325.1M | 275.6M |
+| School | 172,675 | 117.1M | 115.8M |
+| CS papers | 7,851 | 83.5M | 50.6M |
+| Rust | 12,437 | 49.1M | 141.4M |
+
+The school pool included 14,434 early, 155,867 middle and 2,374 high-school texts. The Rust pool included 849 Router files and 11,588 dependency files. The model saw about 3.5 passes over Rust spans. Infill accounted for 3.64M Rust targets. Its median input length was 902 tokens in the final phase, with a 98-token median gap. A systematic 10% sample of the varied supervised stream had median prompt and answer lengths of 48 and 16 tokens. Those short examples leave a substantial mismatch with real file edits.
+
+### Which intervention helped?
+
+Counts below are first-attempt passes. The main 560 comprise 480 familiar cases and 80 old held-out combinations. The fresh 256 are separate. The bare test removes a constant instruction suffix from the same 560 main prompts.
+
+| Arm | Dev / 218 | Main / 560 | Familiar / 480 | Old combinations / 80 | Fresh / 256 | Transfer / 112 | Bare / 560 | Handwritten / 21 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| random-repeat | 138 | 329 | 329 | 0 | 0 | 88 | 384 | 1 |
+| random-diverse | 196 | 449 | 377 | 72 | 250 | 102 | 441 | 1 |
+| warm-repeat | 152 | 462 | 454 | 8 | 68 | 112 | 455 | 3 |
+| **warm-diverse** | **218** | **540** | **480** | **60** | **255** | **112** | **543** | **2** |
+
+At 500 updates, warm-diverse passed 210/218 development tasks versus 55/218 for random-diverse. After one epoch the comparison was 215 versus 182. At the final endpoint warm-diverse earned selection by development score. All 80 main repair cases passed. Those repairs concern a missing identifier under a fixed diagnostic template.
+
+The effect of changing the data is clearest with random initialization. With equal numbers of examples and updates the fresh score rose from 0 to 250. Holding the varied stream fixed, pretraining helped on the main set but lost 12 cases on the old combinations. For pretrained models the fresh score rose from 68 to 255 when varying the trees. The data intervention changed formula coverage, repetition, wording and operand distribution together. This single-seed study does not establish a capacity ceiling for 32M.
+
+No full prompt with signature, or complete reference function, matched a supervised training item exactly. Answer text alone recurred for three wide development cases, four transfer cases and one handwritten case. The handwritten case was the even-number sum, one of the two warm-diverse successes. The other success repaired an undefined variable in a multiplication. The handwritten result is weak evidence for novel coding ability.
+
+### Language retention and next experiment
+
+Warm-diverse fell from 93/96 agreement choices before fine-tuning to 56/96 after 500 updates. The selected model answered “Double the argument” with `x - 26 - 26`. All four final models scored 48/96 and got zero complete singular/plural pairs right. The warm-diverse short-window English validation loss went from 4.18 to 9.00. These short-window probes differ from the pretraining probes above. The supervised stage produced severe forgetting on the measured skills.
+
+Start from `data/rust-day/foundation/step-96000` again. Compare the current peak learning rate with 0.00003, with and without 10% of supervised targets drawn from earlier language and Rust text. Save steps 100, 250 and 500. Measure grammar and unseen-repository edits alongside exercise success. Expand training to multi-line functions, independently written requests and actual compiler feedback before increasing model size.
+
+The final warm-diverse model passed all 512 sampled development attempts on the two reserved development patterns. Random-diverse had 60 all-pass and four all-fail prompts. Warm-repeat had 11 mixed prompts. Random-repeat had none and never passed. The current development set gives the selected model no within-prompt binary reward variation. Build harder verified training problems before attempting RL.
+
+The preserved local artifacts include `data/rust-day/scorecard.json`, `data/rust-day/examples.md`, `data/rust-day/tokenizer.json` and the selected checkpoint at `data/rust-day/warm-diverse/step-17100`. The selected checkpoint is specialized for short Rust completions. Keep the 1,024-position base for future experiments.
+
 ## Decision to test
 
 Can a 32M model learn reusable Rust operations from a wider variety of examples? Does prior language and code modeling add anything once the supervised data is held fixed? The overnight 32M model passed 480 familiar tasks but failed all 80 held-out combinations. The 126M model also missed those combinations. This motivates changing the data while holding size fixed.

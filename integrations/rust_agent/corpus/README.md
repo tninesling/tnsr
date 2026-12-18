@@ -88,3 +88,11 @@ chunk has a nonempty prefix, middle and suffix. Only the answer and EOS
 contribute loss. Other chunks predict all content and EOS. The default
 sequence length is 1,024. Packed segments require **separate attention**
 and reset positions as specified by the shared loader contract.
+
+For a small pilot, `--balance-rows N` reorders training rows in memory
+after packing. Set the trainer's `--rows-per-update` to the same N (at
+least two). The sampler sorts complete batches' rows by supervised count,
+draws one row per quantile in alternating directions, then shuffles whole
+batches using the seed. Any remainder stays at the end. Validation order
+and individual training rows are unchanged. This opt-in reordering changes
+the dataset digest and supersedes the mixer's original row order.

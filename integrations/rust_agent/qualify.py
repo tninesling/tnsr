@@ -58,8 +58,14 @@ def qualify(binary, root):
     print(original, end="")
     resume = ["train", root, restart, "--steps", "1", "--rows-per-update", "2",
               "--resume", full / "step-1"]
-    resumed = run(*resume)
-    require(resumed.startswith("step=2 ") and original.endswith(resumed), "loss or norm mismatch")
+    log = root / "resume.jsonl"
+    resumed = run(*resume, "--validate-initial", "--metrics", log)
+    require(resumed.startswith("validation_targets=") and original.endswith(resumed),
+            "validation, loss or norm mismatch")
+    metrics = list(map(json.loads, log.read_bytes().splitlines()))
+    require([(r["split"], r["step"], r["causal_targets"]) for r in metrics]
+            == [("validation", 1, 4), ("train", 2, 31), ("validation", 2, 4)],
+            "wrong validation or training counters")
     for part in ["model/weights.f32", "optimizer/weights.f32", "state.json",
                  "model/manifest.json", "optimizer/manifest.json"]:
         left, right = (directory / "step-2" / part for directory in (full, restart))

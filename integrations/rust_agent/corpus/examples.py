@@ -80,3 +80,24 @@ def pack(stream, split, sequence):
         mask.extend(loss)
     if tokens:
         yield row()
+
+
+def balanced_batches(rows, size, seed):
+    """Reorder a pilot in memory, leaving any incomplete batch at the end."""
+    require(size >= 2, "balanced batches require at least two rows")
+    rng = Random(seed)
+    indexed = list(rows)
+    rng.shuffle(indexed)
+    complete = len(indexed) // size * size
+    ordered = sorted(indexed[:complete], key=lambda row: sum(row["loss_mask"]))
+    # Each batch receives one row from each quantile in alternating directions.
+    count = complete // size
+    if count:
+        bands = [ordered[i:i+count] for i in range(0, complete, count)]
+        for band in bands[1::2]:
+            band.reverse()
+        batches = list(zip(*bands))
+        rng.shuffle(batches)
+        for batch in batches:
+            yield from batch
+    yield from indexed[complete:]

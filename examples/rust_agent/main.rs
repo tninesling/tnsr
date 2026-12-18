@@ -4,6 +4,8 @@ mod checkpoint;
 mod dataset;
 mod generate;
 #[cfg(feature = "cuda")]
+mod metrics;
+#[cfg(feature = "cuda")]
 mod train;
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};

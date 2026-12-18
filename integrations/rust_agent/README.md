@@ -153,3 +153,16 @@ validation reuses the training graph and discards its gradients before the
 next update. This costs a backward pass. Generation reads JSONL and
 recomputes the entire prefix in FP32 on CPU. This is a reference for short
 checks. Set the evaluator's context to the checkpoint sequence length.
+
+## Measuring real-data pilots
+
+The [pilot report](../../docs/rust-agent-pilot.md) includes commands for
+one-example reconstruction, train-only unigram and bigram baselines and
+a matched full-model comparison. Use `--validate-initial` to run the same
+validation prefix before the first requested update, including on resume.
+Set `--validation-rows` to cover the full split when comparing to the baselines.
+Pass `--metrics PATH` to create a new JSONL log. Each record includes
+step, split, elapsed seconds, processed positions, mean loss, and the
+target count and mean loss for each objective. An absent objective has
+zero targets and null loss. Training loss precedes the numbered update.
+Validation loss follows the indicated number of completed updates.

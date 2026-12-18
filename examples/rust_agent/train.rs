@@ -3,11 +3,12 @@ use super::{
     checkpoint::{restore, save},
     dataset::{Dataset, Row, split_hash},
     load,
+    metrics::Metrics,
 };
 use anyhow::{Result, ensure};
 use clap::Args;
 use serde_json::{json, to_value};
-use std::{collections::HashMap, fs, path::PathBuf};
+use std::{collections::HashMap, fs, io::Write, path::PathBuf, time::Instant};
 use tnsr::{
     graph::{GradientOptions, TensorGraph},
     nn::{RotaryDecoder, RotaryDecoderConfig},
@@ -41,8 +42,15 @@ pub struct Options {
     /// Fixed validation prefix, independent of the training cursor.
     #[arg(long, default_value_t = 4)]
     validation_rows: usize,
+    /// Evaluate the same validation prefix before the first requested update.
+    #[arg(long)]
+    validate_initial: bool,
+    /// Write per-update and validation metrics as JSONL to a new file.
+    #[arg(long)]
+    metrics: Option<PathBuf>,
 }
 
+const FIM_PREFIX: u32 = 261;
 const PEAK: f32 = 3e-4;
 fn rate(tokens: u64, total: u64) -> f32 {
     let warmup = total.div_ceil(100);
@@ -150,6 +158,11 @@ pub fn run(args: Options) -> Result<()> {
         .iter("validation")
         .take(args.validation_rows)
         .collect::<Result<_>>()?;
+    ensure!(
+        !args.validate_initial || !validation.is_empty(),
+        "no validation rows"
+    );
+    let mut report = args.metrics.map(fs::File::create_new).transpose()?;
     let input = |name| IndexTensor::input(name, vec![1, s]);
     let loss = model.weighted_loss(
         input("tokens"),
@@ -200,25 +213,58 @@ pub fn run(args: Options) -> Result<()> {
             ..Default::default()
         },
     )?;
-    let mut accumulate = |adam: &mut ResidentAdam, batch: &[Row], total: u64| -> Result<f32> {
+    let mut accumulate = |adam: &mut ResidentAdam, batch: &[Row], total: u64| -> Result<Metrics> {
         ensure!(total > 0, "no supervised targets");
         adam.begin_step()?;
-        let mut value = 0.;
+        let mut metrics = Metrics::default();
         for row in batch {
             for (tokens, targets, weights) in row.segments(total) {
+                let infill = tokens[1] == FIM_PREFIX;
+                let targets_in_segment = weights.iter().filter(|&&x| x > 0.).count() as u64;
                 adam.accumulate_mixed(
                     &mut exec,
                     &graph,
                     HashMap::from([("weights".into(), weights)]),
                     HashMap::from([("tokens".into(), tokens), ("targets".into(), targets)]),
                 )?;
-                value += exec.read(output)?[0];
+                metrics.add(infill, s, targets_in_segment, exec.read(output)?[0], total);
             }
         }
-        ensure!(value.is_finite(), "nonfinite loss");
-        Ok(value)
+        ensure!(metrics.loss().is_finite(), "nonfinite loss");
+        Ok(metrics)
     };
-    while state.step < last {
+    // At each update boundary, finish any checkpoint and validation work
+    // before reading the next batch. Never advance the cursor for validation.
+    let first = state.step;
+    loop {
+        let checkpoint = state.step > first
+            && (state.step == last || args.interval.is_some_and(|k| state.step.is_multiple_of(k)));
+        if checkpoint {
+            save(&args.output, &state, &model, &adam)?;
+        }
+        if !validation.is_empty() && (checkpoint || (state.step == first && args.validate_initial))
+        {
+            // The following begin_step discards all validation gradients.
+            let started = Instant::now();
+            let count = validation.iter().map(Row::targets).sum();
+            let val = accumulate(&mut adam, &validation, count)?;
+            println!(
+                "validation_targets={count} loss={:.8} step={}",
+                val.loss(),
+                state.step
+            );
+            if let Some(out) = &mut report {
+                writeln!(
+                    out,
+                    "{}",
+                    val.record("validation", state.step, started.elapsed().as_secs_f64())
+                )?;
+            }
+        }
+        if state.step == last {
+            break;
+        }
+        let started = Instant::now();
         let batch: Vec<_> = rows
             .by_ref()
             .take(args.rows_per_update)
@@ -228,7 +274,8 @@ pub fn run(args: Options) -> Result<()> {
         let lr = rate(state.valid_tokens + n, total);
         adam.set_learning_rate(0, lr)?;
         adam.set_learning_rate(1, lr)?;
-        let loss = accumulate(&mut adam, &batch, n)?;
+        let metrics = accumulate(&mut adam, &batch, n)?;
+        let loss = metrics.loss();
         let update = adam.step(1.)?;
         state.step += 1;
         ensure!(
@@ -242,14 +289,12 @@ pub fn run(args: Options) -> Result<()> {
             "step={} valid_tokens={} loss={loss:.8} lr={lr:.8} grad_norm={:.8}",
             state.step, state.valid_tokens, update.gradient_norm
         );
-        if state.step == last || args.interval.is_some_and(|k| state.step.is_multiple_of(k)) {
-            save(&args.output, &state, &model, &adam)?;
-            if !validation.is_empty() {
-                // Discard validation gradients with the next begin_step. Never publish an update.
-                let count = validation.iter().map(Row::targets).sum();
-                let val = accumulate(&mut adam, &validation, count)?;
-                println!("validation_targets={count} loss={val:.8}");
-            }
+        if let Some(out) = &mut report {
+            writeln!(
+                out,
+                "{}",
+                metrics.record("train", state.step, started.elapsed().as_secs_f64())
+            )?;
         }
     }
     Ok(())

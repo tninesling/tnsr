@@ -3,9 +3,10 @@
 **Decision record, 2026-12-17.** Build a 126M decoder in `tnsr` for one
 16 GB RTX 4080. Target 8,192 tokens of native context. Start experiments at
 1,024. The full network has passed short synthetic CUDA updates through
-8,192 tokens using streaming attention and fused SwiGLU. The offline corpus,
-bounded trainer and evaluation harness are ready for pilot checks. Sustained
-training and agent quality are still untested. No production run is scheduled.
+8,192 tokens using streaming attention and fused SwiGLU. The [first local
+pilot](rust-agent-pilot.md) improved held-out loss on Rust and roughly
+matched a unigram baseline. Sustained training and agent quality are still
+untested. No production run is scheduled.
 
 See the [versioned interfaces](../integrations/rust_agent/README.md) for the
 shared split, tokenizer, training records, checkpoints and evaluation protocol.
@@ -187,9 +188,10 @@ would occupy 384 MiB per sequence for this model.
    supports the shared tokenizer and packed records, target-weighted
    accumulation, token scheduling, validation and atomic restart. The
    [qualification check](../integrations/rust_agent/qualify.py) compares
-   uninterrupted and resumed synthetic updates. A small real-data overfit
-   test and held-out pilot are still needed. Measure padding overhead and
-   establish sustained throughput before scheduling longer stages.
+   uninterrupted and resumed synthetic updates. The
+   [first real-data checks](rust-agent-pilot.md) found 29% padding
+   and a gap to a bigram baseline. Expand the pilot corpus and establish
+   sustained throughput before scheduling longer stages.
 5. **Serving.** Implement incremental RoPE decoding and a device KV cache.
    Test prefill plus token-by-token decoding against full forward at multiple
    offsets. Use retrieval to keep the current file, related definitions,

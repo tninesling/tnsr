@@ -13,7 +13,7 @@ from ..contracts import (MAX_VOCAB, MERGE_BASE, ROUTER_SPLIT, VERSION, digest,
 from . import sources
 from .bpe import fit
 from .collect import Collector
-from .examples import mix, pack, sample, segments
+from .examples import balanced_batches, mix, pack, sample, segments
 
 
 def line(obj):
@@ -46,8 +46,11 @@ def build(args, out):
             continue
         shard = out / f"{split}.jsonl"
         rows = valid = 0
+        samples = pack(mix(streams, weights), split, args.sequence)
+        if split == "train" and args.balance_rows is not None:
+            samples = balanced_batches(samples, args.balance_rows, args.seed)
         with shard.open("w", encoding="utf8") as f:
-            for row in pack(mix(streams, weights), split, args.sequence):
+            for row in samples:
                 valid += validate_row(row, args.sequence, codec.vocab_size)
                 f.write(line(row))
                 rows += 1
@@ -67,6 +70,8 @@ def build(args, out):
     recipe = dict(weights=weights, seed=args.seed, max_bytes=args.max_bytes,
                   fit_bytes=args.fit_bytes, validation_percent=args.validation_percent,
                   vocab_size=args.vocab_size, fim_percent=args.fim_percent)
+    if args.balance_rows is not None:
+        recipe["balance_rows"] = args.balance_rows
     dataset = dict(version=VERSION, sequence=args.sequence, vocab_size=codec.vocab_size,
                    tokenizer_sha256=digest(out / "tokenizer.json"), split_sha256=digest(ROUTER_SPLIT),
                    provenance_sha256=digest(provenance), shards=shards, recipe=recipe,
@@ -91,6 +96,8 @@ def main():
     parser.add_argument("--sequence", type=int, default=1024)
     parser.add_argument("--fim-percent", type=int, default=30)
     parser.add_argument("--validation-percent", type=int, default=10)
+    parser.add_argument("--balance-rows", type=int,
+                        help="balance target counts in memory for this many rows per update")
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
     output = args.output

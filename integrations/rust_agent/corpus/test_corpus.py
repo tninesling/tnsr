@@ -15,7 +15,7 @@ from ..contracts import MERGE_BASE, SPECIAL, Tokenizer, digest, validate_row
 from . import __main__ as cli, sources
 from .bpe import fit
 from .collect import Collector
-from .examples import mix, pack, segments
+from .examples import balanced_batches, mix, pack, segments
 
 
 class CorpusTests(unittest.TestCase):
@@ -63,6 +63,17 @@ class CorpusTests(unittest.TestCase):
             validate_row(row, 5, 268)
         streams = {"a": iter([(1, "a")] * 4), "b": iter([(1, "b")] * 2)}
         self.assertEqual("".join(mix(streams, {"a": 2, "b": 1})), "abaaba")
+
+    def test_balance_preserves_rows_and_is_reproducible(self):
+        rows = [dict(id=i, loss_mask=[1] * i) for i in range(1, 11)]
+        paired = list(balanced_batches(iter(rows), 2, 42))
+        self.assertEqual(paired, list(balanced_batches(rows, 2, 42)))
+        self.assertEqual([a["id"] + b["id"] for a,b in zip(paired[::2],paired[1::2])],
+                         [11] * 5)
+        for n in [2, 3, 4, 11]:
+            self.assertCountEqual(rows, list(balanced_batches(rows, n, 42)))
+        with self.assertRaises(ValueError):
+            list(balanced_batches(rows, 1, 42))
 
     def test_reachable_and_aliases(self):
         lock = {"package": [
@@ -158,7 +169,7 @@ class CorpusTests(unittest.TestCase):
                           if Collector(1000, 50, 42).split(str(i)) == "validation")
             text = base / "held.txt"
             manifest = base / "files.json"
-            args = Namespace(router=repo, cache=base, text_manifest=manifest, weight=[],
+            args = Namespace(balance_rows=None, router=repo, cache=base, text_manifest=manifest, weight=[],
                              validation_percent=50, max_bytes=1000, fit_bytes=1000,
                              vocab_size=300, sequence=16, fim_percent=30, seed=42)
 

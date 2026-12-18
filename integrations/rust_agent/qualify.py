@@ -88,6 +88,17 @@ def qualify(binary, root):
             and all(type(i) is int and 0 <= i < codec.vocab_size and i not in req["stop_ids"]
                     for i in answer["generated_ids"]), "generator protocol mismatch")
     run(*resume, "--seed", "7", error="resume configuration or data mismatch")
+    # Starting a new stage carries the weights only. The original step-one
+    # validation must equal the new initial one, with a fresh cursor.
+    new_log = root / "fresh.jsonl"
+    run("train", root, root / "fresh", "--steps", "1", "--rows-per-update", "1",
+        "--init-from", full / "step-1", "--validate-initial", "--metrics", new_log)
+    fresh = list(map(json.loads, new_log.read_bytes().splitlines()))
+    first_row = json.loads((root / "train.jsonl").read_bytes().splitlines()[0])
+    require(fresh[0]["step"] == 0 and fresh[1]["step"] == 1
+            and fresh[1]["valid_tokens"] == sum(first_row["loss_mask"])
+            and math.isclose(fresh[0]["loss"], metrics[0]["loss"], abs_tol=1e-6),
+            "new stage did not preserve weights and reset the training cursor")
     timed = root / "timed"
     timed_log = root / "timed.jsonl"
     run("train", root, timed, "--steps", "1", "--rows-per-update", "2",

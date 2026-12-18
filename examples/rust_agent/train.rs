@@ -40,6 +40,9 @@ pub struct Options {
     model: Option<Preset>,
     #[arg(long)]
     resume: Option<PathBuf>,
+    /// Start a fresh optimizer and schedule from a compatible model checkpoint.
+    #[arg(long, conflicts_with = "resume")]
+    init_from: Option<PathBuf>,
     /// Also validate and checkpoint every N updates. Always save the last one.
     #[arg(long)]
     interval: Option<usize>,
@@ -149,6 +152,17 @@ pub fn run(args: Options) -> Result<()> {
         );
         (st, model)
     } else {
+        let model = if let Some(path) = &args.init_from {
+            let (st, model) = load(path)?;
+            ensure!(
+                st.tokenizer_sha256 == data.tokenizer_sha256
+                    && to_value(model.config())? == to_value(config)?,
+                "initial checkpoint tokenizer or model mismatch"
+            );
+            model
+        } else {
+            RotaryDecoder::new(config, args.seed)?
+        };
         (
             State {
                 version: 1,
@@ -166,7 +180,7 @@ pub fn run(args: Options) -> Result<()> {
                 schedule,
                 optimizer,
             },
-            RotaryDecoder::new(config, args.seed)?,
+            model,
         )
     };
     ensure!(

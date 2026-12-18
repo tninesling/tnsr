@@ -1,4 +1,4 @@
-//! Bias-free pre-norm decoder with tied embeddings and dense causal attention.
+//! Bias-free pre-norm decoder with tied embeddings and causal attention.
 use super::{RotaryEmbedding, rms_norm, silu, softmax};
 use crate::{
     parameters::NamedParameters,
@@ -145,6 +145,20 @@ impl RotaryDecoder {
         &self.parameters
     }
 
+    // The ordinary graph evaluates this mask once and shares it across layers.
+    // Streaming attention proves the position comparison and skips the entire
+    // expression. Only the two linear position vectors live on the host.
+    pub(crate) fn causal_mask(sequence: usize) -> Result<Tensor> {
+        ensure!(
+            sequence <= (1 << f32::MANTISSA_DIGITS) + 1,
+            "causal positions must be exactly representable as f32"
+        );
+        let positions: Vec<f32> = (0..sequence).map(|i| i as f32).collect();
+        let query = Tensor::constant(positions.clone(), vec![1, 1, sequence, 1]);
+        let key = Tensor::constant(positions, vec![1, 1, 1, sequence]);
+        Ok(Tensor::constant(vec![f32::NEG_INFINITY], vec![]).mask(key.gt(query)))
+    }
+
     /// Map [batch, sequence] token IDs to [batch, sequence, vocab] FP32 logits.
     /// BF16 rounds matrix operands and outputs. Residuals, norms, rotations and softmax stay FP32.
     pub fn forward(&self, tokens: IndexTensor, precision: ValueDType) -> Result<Tensor> {
@@ -170,14 +184,7 @@ impl RotaryDecoder {
         let embedding = Tensor::from(self.parameters.get("token.weight", &[c.vocab, w])?);
         let mut x = embedding.clone().embedding_indices(tokens);
         let rope = RotaryEmbedding::new(s, d, 0, c.theta)?;
-        let mask = Tensor::constant(
-            (0..s)
-                .flat_map(|row| {
-                    (0..s).map(move |col| if col > row { f32::NEG_INFINITY } else { 0. })
-                })
-                .collect(),
-            vec![1, 1, s, s],
-        );
+        let mask = Self::causal_mask(s)?;
         let narrow = |x: Tensor| {
             if precision == ValueDType::BF16 {
                 x.cast(ValueDType::BF16)

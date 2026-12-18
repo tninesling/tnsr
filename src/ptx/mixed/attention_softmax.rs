@@ -122,6 +122,57 @@ fn mask_source<G>(
     Some((n, members))
 }
 
+// Check both the comparison direction and the exact axis replicated by
+// each operand. Shape alone cannot distinguish a causal mask from a reversed
+// or offset one. No feeds, casts or learned values are admissible here.
+fn causal_mask<G>(g: &TensorGraph<f32, G>, mask: NodeIndex, columns: usize) -> Option<()> {
+    let square = [1, 1, columns, columns];
+    if g[mask].shape() != &square {
+        return None;
+    }
+    match &g[mask] {
+        TensorGraphNode::Constant { data, .. } => (data.len() == columns * columns
+            && data.iter().enumerate().all(|(i, x)| {
+                let expected = if i % columns > i / columns {
+                    f32::NEG_INFINITY
+                } else {
+                    0.
+                };
+                x.to_bits() == expected.to_bits()
+            }))
+        .then_some(()),
+        TensorGraphNode::Mask { .. } => {
+            let [values, condition] = g.inputs(mask).try_into().ok()?;
+            let (value, _) = scalar_source(g, values, &square)?;
+            if !matches!(&g[value], TensorGraphNode::Constant { data, .. } if data.as_slice() == [f32::NEG_INFINITY])
+                || !matches!(&g[condition], TensorGraphNode::Gt { shape } if shape == &square)
+            {
+                return None;
+            }
+            let [key, query] = g.inputs(condition).try_into().ok()?;
+            for (node, axis) in [(key, 2), (query, 3)] {
+                if !matches!(&g[node], TensorGraphNode::BroadcastAxis { axis: a, shape } if *a == axis && shape == &square)
+                {
+                    return None;
+                }
+                let mut source = square;
+                source[axis] = 1;
+                let TensorGraphNode::Constant { data, shape } = &g[single(g, node)?] else {
+                    return None;
+                };
+                if shape != &source
+                    || data.len() != columns
+                    || data.iter().enumerate().any(|(i, &x)| x != i as f32)
+                {
+                    return None;
+                }
+            }
+            Some(())
+        }
+        _ => None,
+    }
+}
+
 /// Primitive backward escapes E/denominator and therefore deliberately fails
 /// closure. Compact backward escapes only P and remains an ordinary consumer.
 pub(super) fn recognize<G>(g: &TensorGraph<f32, G>) -> Vec<AttentionSoftmax> {
@@ -218,30 +269,14 @@ fn recognize_one<G>(
         return None;
     }
     let scale = data[0];
-    let TensorGraphNode::Constant {
-        data,
-        shape: mask_shape,
-    } = &g[mask]
-    else {
-        return None;
-    };
-    if mask_shape != &[1, 1, columns, columns]
-        || data.len() != columns * columns
-        || (!checked_masks.contains(&mask)
-            && data.iter().enumerate().any(|(i, x)| {
-                x.to_bits()
-                    != if i % columns > i / columns {
-                        f32::NEG_INFINITY.to_bits()
-                    } else {
-                        0_f32.to_bits()
-                    }
-            }))
-    {
+    // A shared mask is immutable within this pass. Check its extent on every use.
+    if g[mask].shape() != &[1, 1, columns, columns] {
         return None;
     }
-    // Shared constant nodes are immutable for this recognition pass. At
-    // long lengths, rescanning each mask for every layer dominates setup.
-    checked_masks.insert(mask);
+    if !checked_masks.contains(&mask) {
+        causal_mask(g, mask, columns)?;
+        checked_masks.insert(mask);
+    }
     if !matches!(
         g[promotion],
         TensorGraphNode::Cast {

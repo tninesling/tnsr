@@ -19,7 +19,12 @@ fn rotary(sequence: usize, compact: bool) -> Result<TensorGraph<f32, WithGrad>> 
     };
     let model = RotaryDecoder::new(config, 17)?;
     let ids = |name| IndexTensor::input(name, vec![1, sequence]);
-    let loss = model.loss(ids("tokens"), ids("targets"), ValueDType::BF16)?;
+    let loss = model.weighted_loss(
+        ids("tokens"),
+        ids("targets"),
+        TensorExpr::input("weights", vec![1, sequence]),
+        ValueDType::BF16,
+    )?;
     let mut graph = TensorGraph::new();
     let out = graph.add_expr(&loss, false);
     Ok(graph.with_gradients_with_options(
@@ -37,6 +42,7 @@ fn suppress_all_square_allocations_including_shared_mask() -> Result<()> {
     let plan = Plan::new(&g, 2, &mut last)?;
     for n in g.graph.node_indices() {
         if g[n].shape().ends_with(&[1024, 1024]) {
+            assert!(!matches!(g[n], TensorGraphNode::Constant { .. }));
             assert!(
                 plan.skip.contains(&n),
                 "escaping square node {n:?} {}",
@@ -166,12 +172,7 @@ fn check(
     let [q, k, v, dy] = params
         .each_ref()
         .map(|p| TensorExpr::from(p.clone()).cast(ValueDType::BF16));
-    let mask = TensorExpr::constant(
-        (0..s)
-            .flat_map(|i| (0..s).map(move |j| if i < j { f32::NEG_INFINITY } else { 0. }))
-            .collect(),
-        vec![1, 1, s, s],
-    );
+    let mask = RotaryDecoder::causal_mask(s)?;
     let scores = q.matmul(k.transpose()).cast(ValueDType::F32) * 0.125 + mask;
     let output = softmax(scores, 3).cast(ValueDType::BF16).matmul(v);
     // Keep a dependency from dO to O, as in the real decoder. A purely

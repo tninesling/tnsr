@@ -148,6 +148,30 @@ fn weighted_loss_masks_labels_and_accumulates_by_supervised_count() -> Result<()
 }
 
 #[test]
+fn causal_mask_selects_only_future_keys_with_linear_host_storage() -> Result<()> {
+    use crate::graph::TensorGraphNode;
+    for s in [1, 3, 17] {
+        let actual = run(RotaryDecoder::causal_mask(s)?);
+        for (i, &x) in actual.iter().enumerate() {
+            let expected = if i % s > i / s { f32::NEG_INFINITY } else { 0. };
+            assert_eq!(x.to_bits(), expected.to_bits());
+        }
+    }
+    let s = 8192;
+    let graph = TensorGraph::from(RotaryDecoder::causal_mask(s)?);
+    let stored = graph
+        .graph
+        .node_weights()
+        .map(|n| match n {
+            TensorGraphNode::Constant { data, .. } => data.len(),
+            _ => 0,
+        })
+        .sum::<usize>();
+    assert!(stored <= 2 * s + 1);
+    Ok(())
+}
+
+#[test]
 fn future_tokens_and_other_batch_rows_cannot_change_prefix() -> Result<()> {
     let model = RotaryDecoder::new(TINY, 42)?;
     let logits = |ids| -> Result<_> {
@@ -246,9 +270,10 @@ fn mixed_decoder_matches_cpu_loss_and_gradients() -> Result<()> {
         }
         result => result?,
     };
-    let loss = model.loss(
+    let loss = model.weighted_loss(
         IndexTensor::input("x", vec![1, 4]),
         IndexTensor::input("y", vec![1, 4]),
+        Tensor::input("weights", vec![1, 4]),
         ValueDType::BF16,
     )?;
     let mut graph = TensorGraph::new();
@@ -264,7 +289,8 @@ fn mixed_decoder_matches_cpu_loss_and_gradients() -> Result<()> {
         ("y".into(), vec![2, 1, 5, 3]),
     ]);
     let mut cpu = SimpleExecutor::new();
-    cpu.execute_with_indices(&graph, HashMap::new(), ids.clone())?;
+    let weights = HashMap::from([("weights".into(), vec![0., 0.5, 0., 0.5])]);
+    cpu.execute_with_indices(&graph, weights.clone(), ids.clone())?;
     let expected = cpu.get_gradients(&graph);
     owner.begin_step()?;
     let mut gpu = owner.mixed_executor_with_options(
@@ -276,7 +302,7 @@ fn mixed_decoder_matches_cpu_loss_and_gradients() -> Result<()> {
             ..Default::default()
         },
     )?;
-    owner.accumulate_mixed(&mut gpu, &graph, HashMap::new(), ids)?;
+    owner.accumulate_mixed(&mut gpu, &graph, weights, ids)?;
     let actual_loss = gpu.read(out)?[0];
     let expected_loss = cpu.get_value(out).unwrap()[0];
     assert!(

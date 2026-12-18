@@ -44,6 +44,35 @@ fn fixture_bh(
     (graph, probability, narrowed)
 }
 #[test]
+fn symbolic_mask_requires_exact_causal_geometry_and_constants() {
+    let s = 128;
+    let positions = || (0..s).map(|i| i as f32).collect::<Vec<_>>();
+    let key = TensorExpr::constant(positions(), vec![1, 1, 1, s]);
+    let query = TensorExpr::constant(positions(), vec![1, 1, s, 1]);
+    let accepts = |condition, fill| {
+        let mask = TensorExpr::constant(vec![fill], vec![]).mask(condition);
+        let q = TensorExpr::input("q", vec![1, 2, s, 64]).cast(ValueDType::BF16);
+        let scores = q.clone().matmul(q.transpose()).cast(ValueDType::F32) * 0.125 + mask;
+        let g = TensorGraph::from(crate::nn::softmax(scores, 3).cast(ValueDType::BF16));
+        !recognize_for(&g, true).is_empty()
+    };
+    let fill = f32::NEG_INFINITY;
+    assert!(accepts(key.clone().gt(query.clone()), fill));
+    assert!(!accepts(query.clone().gt(key.clone()), fill));
+    assert!(!accepts(key.clone().gt(query.clone()), -1e9));
+    assert!(!accepts(
+        key.clone().gt(TensorExpr::input("row", vec![1, 1, s, 1])),
+        fill
+    ));
+    let mut shifted = positions();
+    shifted[s - 1] -= 1.;
+    assert!(!accepts(
+        TensorExpr::constant(shifted, key.shape().clone()).gt(query),
+        fill
+    ));
+}
+
+#[test]
 fn matcher_requires_dtype_geometry_mask_and_closed_interiors() {
     assert!(!MixedOptions::default().attention_softmax_fusion);
     let (mut g, p, _) = fixture(512, 64, true, true);

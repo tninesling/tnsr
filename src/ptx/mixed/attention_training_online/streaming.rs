@@ -62,12 +62,14 @@ impl Plan {
             }
         }
         // The verified mask and scale may be shared by all layers. Suppress
-        // only their dead constant/view chains, never a surviving graph sink.
+        // only their dead source expressions, never a surviving graph sink.
         for node in g.toposort().into_iter().rev() {
             if inputs.contains(&node)
                 || !matches!(
                     g[node],
                     TensorGraphNode::Constant { .. }
+                        | TensorGraphNode::Mask { .. }
+                        | TensorGraphNode::Gt { .. }
                         | TensorGraphNode::Reshape { .. }
                         | TensorGraphNode::BroadcastAxis { .. }
                 )

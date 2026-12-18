@@ -1,4 +1,4 @@
-//! Disconnected paired-online forward leaf, S512/D64, Q64/K64.
+//! Paired online forward for full D64, Q64/K64 tiles.
 //!
 //! New numerical policy: F32 QK, BF16 unnormalized probabilities, explicit
 //! RN numerator rescale and online m/l. Causal block pruning deliberately omits
@@ -145,16 +145,19 @@ fn distribute(
 fn input_index(shape: Shape, layout: ReadLayout, row: Expr, col: Expr) -> Expr {
     let bh = Expr::BlockIdx(Dim::Y);
     match layout {
-        ReadLayout::HeadMajor => (bh * SEQUENCE + row) * TILE + col,
+        ReadLayout::HeadMajor => (bh * shape.sequence + row) * TILE + col,
         ReadLayout::SequenceMajor => {
-            (div(bh.clone(), shape.heads) * SEQUENCE + row) * (shape.heads * TILE)
+            (div(bh.clone(), shape.heads) * shape.sequence + row) * (shape.heads * TILE)
                 + rem(bh, shape.heads) * TILE
                 + col
         }
     }
 }
 fn stats_index(query: Expr) -> Expr {
-    (Expr::BlockIdx(Dim::Y) * SEQUENCE + query) * 3usize
+    stats_index_at(SEQUENCE, query)
+}
+fn stats_index_at(sequence: usize, query: Expr) -> Expr {
+    (Expr::BlockIdx(Dim::Y) * sequence + query) * 3usize
 }
 fn reduce(b: &mut ScalarBuilder, v: TileVar, op: ReduceOp) -> TileVar {
     let leader = b.warp_reduce(v, op);
@@ -173,7 +176,7 @@ pub(super) fn ir_with_transport(
     layout: ReadLayout,
     transport: Transport,
 ) -> Result<TileIR> {
-    Shape::new(shape.batch, shape.heads)?;
+    shape.validate()?;
     let mut b = ScalarBuilder::default();
     let arena = b.var();
     b.stmts.push(Stmt::AllocSharedArena {
@@ -245,7 +248,7 @@ pub(super) fn ir_with_transport(
                 rhs: ix(1),
             },
             |b| {
-                let index = stats_index(query_base.clone() + row);
+                let index = stats_index_at(shape.sequence, query_base.clone() + row);
                 let neg = b.value(ScalarExpr::Constant(f32::NEG_INFINITY));
                 let zero = b.value(ScalarExpr::Constant(0.));
                 b.store(global("statistics"), index.clone(), neg);
@@ -328,7 +331,7 @@ pub(super) fn ir_with_transport(
                     rhs: ix(1),
                 },
                 |b| {
-                    let index = stats_index(query.clone());
+                    let index = stats_index_at(shape.sequence, query.clone());
                     let m = b.load(global("statistics"), index.clone());
                     let l = b.load(global("statistics"), index + ix(1));
                     b.set(old_m, m);
@@ -363,7 +366,7 @@ pub(super) fn ir_with_transport(
                     rhs: ix(1),
                 },
                 |b| {
-                    let index = stats_index(query);
+                    let index = stats_index_at(shape.sequence, query);
                     b.store(global("statistics"), index.clone(), next);
                     b.store(global("statistics"), index + ix(1), next_l);
                     Ok(())
@@ -407,11 +410,14 @@ pub(super) fn ir_with_transport(
     distribute(&mut b, "store_output", |b, i| {
         let query = query_base.clone() + div(i.clone(), TILE);
         let num = b.load(sm(numerator), i.clone());
-        let den = b.load(global("statistics"), stats_index(query.clone()) + ix(1));
+        let den = b.load(
+            global("statistics"),
+            stats_index_at(shape.sequence, query.clone()) + ix(1),
+        );
         let output = b.value(expr(ScalarBinaryOp::Arithmetic(BinaryOp::Div), num, den));
         b.store(
             global("output_0"),
-            (Expr::BlockIdx(Dim::Y) * SEQUENCE + query) * TILE + rem(i, TILE),
+            (Expr::BlockIdx(Dim::Y) * shape.sequence + query) * TILE + rem(i, TILE),
             output,
         );
         Ok(())

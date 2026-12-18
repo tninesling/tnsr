@@ -73,6 +73,10 @@ struct Value {
 /// Opt-in mixed execution experiments. Existing constructors retain defaults.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MixedOptions {
+    /// Require exactly this many streaming causal training pairs (zero disables).
+    /// Changes BF16 rounding boundaries. Unsupported plans fail before execution
+    /// instead of silently allocating dense attention. Requires resident execution.
+    pub streaming_attention_layers: usize,
     /// Cooperative CE backward statistics with the original ordered F32 sum.
     pub indexed_loss_cooperative_ordered_backward: bool,
     pub indexed_loss_cooperative_ordered_forward: bool,
@@ -154,6 +158,8 @@ pub struct MixedOptions {
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct MixedInfo {
+    pub streaming_attention_pairs: usize,
+    pub streaming_attention_workspace_bytes: usize,
     /// Actually installed complete three-kernel numerical-screen pairs.
     pub online_attention_pair_numerical_screen_pairs: usize,
     pub online_attention_register_statistics_pairs: usize,
@@ -563,6 +569,8 @@ impl MixedExecutor {
             nt128_ldmatrix_pending: Vec::new(),
             nt128_ldmatrix_sources: Vec::new(),
             info: MixedInfo {
+                streaming_attention_pairs: 0,
+                streaming_attention_workspace_bytes: 0,
                 online_attention_pair_numerical_screen_pairs: 0,
                 online_attention_register_statistics_pairs: 0,
                 online_attention_global_statistics_pairs: 0,
@@ -780,9 +788,35 @@ impl MixedExecutor {
         if let Some(preparation) = &result.online_attention_pair_preparation {
             preparation.extend_last_consumers(&mut last_consumer);
         }
+        ensure!(
+            options.streaming_attention_layers == 0
+                || (reuse_intermediates
+                    && fuse_f32_regions
+                    && !fused_f32
+                    && precision != MatMulPrecision::StrictF32
+                    && !options.online_attention_pair_numerical_screen
+                    && !options.attention_training_forward_fusion
+                    && !options.attention_softmax_fusion
+                    && !options.attention_softmax_backward_fusion
+                    && !options.qkv_grad_pack_fusion),
+            "streaming attention requires mixed resident training without other attention rewrites"
+        );
+        let streaming = attention_training_online::streaming::Plan::new(
+            graph,
+            options.streaming_attention_layers,
+            &mut last_consumer,
+        )?;
         let mut previously_retained_bytes = 0;
         let mut direct_master_addresses = std::collections::HashSet::new();
         for (ordinal, node) in topo.into_iter().enumerate() {
+            if streaming.skip.contains(&node) {
+                if streaming.emits(node) {
+                    result.f32_region(graph, &f32_region, precision)?;
+                    f32_region.clear();
+                    streaming.lower(&mut result, node)?;
+                }
+                continue;
+            }
             if attention_skipped.contains(&node) {
                 continue;
             }
@@ -1189,6 +1223,10 @@ impl MixedExecutor {
             }
             result.programs.push(Box::new(program));
         }
+        ensure!(
+            result.info.streaming_attention_pairs == options.streaming_attention_layers,
+            "incomplete streaming attention plan"
+        );
         result.info.immutable_source_bytes = result
             .source_nodes
             .values()

@@ -100,7 +100,14 @@ fn scale_replication<G>(g: &TensorGraph<f32, G>, mut n: NodeIndex, shape: &[usiz
 }
 
 pub(super) fn recognize<G>(g: &TensorGraph<f32, G>) -> Vec<AttentionSoftmaxBackward> {
-    let probabilities: HashSet<_> = super::attention_softmax::recognize(g)
+    recognize_for(g, false)
+}
+
+pub(super) fn recognize_for<G>(
+    g: &TensorGraph<f32, G>,
+    streaming: bool,
+) -> Vec<AttentionSoftmaxBackward> {
+    let probabilities: HashSet<_> = super::attention_softmax::recognize_for(g, streaming)
         .iter()
         .map(|r| r.output)
         .collect();
@@ -108,7 +115,7 @@ pub(super) fn recognize<G>(g: &TensorGraph<f32, G>) -> Vec<AttentionSoftmaxBackw
     let mut claimed = HashSet::new();
     let mut regions = Vec::new();
     for n in g.toposort() {
-        let Some(region) = recognize_one(g, &dtypes, &probabilities, n) else {
+        let Some(region) = recognize_one(g, streaming, &dtypes, &probabilities, n) else {
             continue;
         };
         if region.members.iter().any(|n| claimed.contains(n)) {
@@ -121,6 +128,7 @@ pub(super) fn recognize<G>(g: &TensorGraph<f32, G>) -> Vec<AttentionSoftmaxBackw
 }
 fn recognize_one<G>(
     g: &TensorGraph<f32, G>,
+    streaming: bool,
     dtypes: &HashMap<NodeIndex, ValueDType>,
     probabilities: &HashSet<NodeIndex>,
     narrowed: NodeIndex,
@@ -136,7 +144,11 @@ fn recognize_one<G>(
     }
     let output = single(g, narrowed)?;
     let shape = g[output].shape().clone();
-    if shape.len() != 4 || shape.contains(&0) || shape[2..] != [COLUMNS, COLUMNS] {
+    if shape.len() != 4
+        || shape.contains(&0)
+        || shape[2] != shape[3]
+        || (!streaming && shape[2] != COLUMNS)
+    {
         return None;
     }
     let mut members = HashSet::from([narrowed, output]);

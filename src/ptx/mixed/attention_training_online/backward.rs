@@ -26,16 +26,16 @@ fn weights(
     dp: TileVar,
     ds: TileVar,
     p: Option<TileVar>,
-    query_base: Expr,
-    key_base: Expr,
+    (query_base, key_base): (Expr, Expr),
+    sequence: usize,
 ) -> Result<()> {
     let rows = b.loop_name("backward_rows");
     b.fold(rows, ix(TILE / 8), vec![], |b, round| {
         let row = round * 8usize + Expr::ThreadIdx(Dim::Y);
         let query = query_base.clone() + row.clone();
-        let maximum = leader_statistic(b, query.clone(), 0)?;
-        let denominator = leader_statistic(b, query.clone(), 1)?;
-        let delta = leader_statistic(b, query.clone(), 2)?;
+        let maximum = leader_statistic(sequence, b, query.clone(), 0)?;
+        let denominator = leader_statistic(sequence, b, query.clone(), 1)?;
+        let delta = leader_statistic(sequence, b, query.clone(), 2)?;
         let mut values = Vec::with_capacity(2);
         for group in 0..2 {
             let col = Expr::ThreadIdx(Dim::X) + ix(group * 32);
@@ -89,7 +89,7 @@ fn delta(
             let feature = Expr::ThreadIdx(Dim::X) + ix(group * 32);
             let output = b.load(
                 global("output_0"),
-                dense_index(query.clone(), feature.clone()),
+                dense_index_at(shape.sequence, query.clone(), feature.clone()),
             );
             let incoming = b.load(
                 global("incoming"),
@@ -106,7 +106,11 @@ fn delta(
                 rhs: ix(1),
             },
             |b| {
-                b.store(global("statistics"), statistics_index(query) + ix(2), sum);
+                b.store(
+                    global("statistics"),
+                    statistics_index(shape.sequence, query) + ix(2),
+                    sum,
+                );
                 Ok(())
             },
         )
@@ -131,7 +135,7 @@ pub(super) fn d_query_ir_with_transport(
     incoming_layout: ReadLayout,
     transport: Transport,
 ) -> Result<TileIR> {
-    Shape::new(shape.batch, shape.heads)?;
+    shape.validate()?;
     let mut b = ScalarBuilder::default();
     let arena = arena(&mut b);
     let row = SharedLayout::row_major(TILE);
@@ -224,7 +228,15 @@ pub(super) fn d_query_ir_with_transport(
         b.barrier(); // Retire all Q/dO readers before score overwrites them.
         convert(b, score, qk);
         b.barrier();
-        weights(b, score, dp_shared, ds, None, query_base.clone(), key_base)?;
+        weights(
+            b,
+            score,
+            dp_shared,
+            ds,
+            None,
+            (query_base.clone(), key_base),
+            shape.sequence,
+        )?;
         mma(b, dq, ds, k, dqs);
         b.barrier(); // Retire K/DS before all four inputs are reloaded.
         Ok(())
@@ -236,7 +248,8 @@ pub(super) fn d_query_ir_with_transport(
         let value = b.load(sm(score), index.clone());
         b.store(
             global("d_query"),
-            dense_index(
+            dense_index_at(
+                shape.sequence,
                 query_base.clone() + div(index.clone(), TILE),
                 rem(index, TILE),
             ),
@@ -281,7 +294,7 @@ pub(super) fn d_key_value_ir_with_transport(
     incoming_layout: ReadLayout,
     transport: Transport,
 ) -> Result<TileIR> {
-    Shape::new(shape.batch, shape.heads)?;
+    shape.validate()?;
     let mut b = ScalarBuilder::default();
     let arena = arena(&mut b);
     let row = SharedLayout::row_major(TILE);
@@ -324,7 +337,7 @@ pub(super) fn d_key_value_ir_with_transport(
     b.fold(
         queries,
         Expr::Sub(
-            Box::new(ix(SEQUENCE / TILE)),
+            Box::new(ix(shape.sequence / TILE)),
             Box::new(Expr::BlockIdx(Dim::X)),
         ),
         vec![],
@@ -398,8 +411,8 @@ pub(super) fn d_key_value_ir_with_transport(
                 dp_shared,
                 ds,
                 Some(p),
-                query_base,
-                key_base.clone(),
+                (query_base, key_base.clone()),
+                shape.sequence,
             )?;
             mma(b, dk, qt, ds, dks);
             mma(b, dv, pt, incoming, dvs);
@@ -415,7 +428,7 @@ pub(super) fn d_key_value_ir_with_transport(
         let value = b.load(sm(exchange), index);
         b.store(
             global("d_key_transposed"),
-            (Expr::BlockIdx(Dim::Y) * TILE + feature) * SEQUENCE + key,
+            (Expr::BlockIdx(Dim::Y) * TILE + feature) * shape.sequence + key,
             value,
         );
         Ok(())
@@ -427,7 +440,8 @@ pub(super) fn d_key_value_ir_with_transport(
         let value = b.load(sm(exchange), index.clone());
         b.store(
             global("d_value"),
-            dense_index(
+            dense_index_at(
+                shape.sequence,
                 key_base.clone() + div(index.clone(), TILE),
                 rem(index, TILE),
             ),

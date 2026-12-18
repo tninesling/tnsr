@@ -437,6 +437,7 @@ pub fn run() -> Result<()> {
         direct_master_bindings: args.direct_master_bindings,
         attention_softmax_fusion: args.attention_softmax_fusion,
         attention_training_forward_fusion: args.attention_training_forward_fusion,
+        streaming_attention_layers: 0,
         online_attention_pair_numerical_screen: args.online_attention_pair_numerical_screen,
         online_attention_packed_backward: args.online_attention_packed_backward,
         online_attention_register_statistics: args.online_attention_register_statistics,

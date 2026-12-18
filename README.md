@@ -98,6 +98,9 @@ the retained context when learned positions restart. See
 
 ### Training a coding agent
 
+See the [126M Rust agent design](docs/rust-coding-agent.md) for the rotary
+decoder, RTX 4080 measurements, training recipe and evaluation plan.
+
 For longer GPU runs, [Rust span pretraining](examples/coding_agent/infill/README.md)
 trains a 25.5M-parameter GPT to reconstruct missing code. It uses GPU-resident
 Adam, validation on separate files and resumable checkpoints.

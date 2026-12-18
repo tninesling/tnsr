@@ -1694,7 +1694,7 @@ impl StagedScreen {
         Ok(self.report)
     }
 }
-fn descriptor(v: &Value) -> Descriptor {
+pub(super) fn descriptor(v: &Value) -> Descriptor {
     Descriptor {
         pointer: v.binding.pointer,
         storage_len: v.binding.len,
@@ -1767,7 +1767,7 @@ fn apply_view(v: VirtualTensor, n: &TensorGraphNode<f32>) -> Option<VirtualTenso
         _ => None,
     }
 }
-fn compile(e: &MixedExecutor, ir: TileIR) -> Result<CudaFunction> {
+pub(super) fn compile(e: &MixedExecutor, ir: TileIR) -> Result<CudaFunction> {
     let mut t = TileGraph::from_graph(&TensorGraph::<f32>::new());
     t.region_kernels
         .push(crate::tile::graph::TileRegionKernel { region_id: 0, ir });
@@ -1776,7 +1776,7 @@ fn compile(e: &MixedExecutor, ir: TileIR) -> Result<CudaFunction> {
     let m = e.stream.context().load_module(Ptx::from_src(g.to_ptx()))?;
     Ok(m.load_function(g.region_kernel_name(0).context("online function missing")?)?)
 }
-fn resources(e: &MixedExecutor, f: &CudaFunction) -> Result<bool> {
+pub(super) fn resources(e: &MixedExecutor, f: &CudaFunction) -> Result<bool> {
     Ok((1..=128).contains(&f.num_regs()?)
         && f.local_size_bytes()? == 0
         && f.shared_size_bytes()? == 49152

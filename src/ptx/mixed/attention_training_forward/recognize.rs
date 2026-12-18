@@ -58,6 +58,13 @@ fn checkpoint_reads_after<G>(
 }
 
 pub(in crate::ptx::mixed) fn recognize<G>(graph: &TensorGraph<f32, G>) -> Vec<Region> {
+    recognize_for(graph, false)
+}
+
+pub(in crate::ptx::mixed) fn recognize_for<G>(
+    graph: &TensorGraph<f32, G>,
+    streaming: bool,
+) -> Vec<Region> {
     let positions: HashMap<_, _> = graph
         .toposort()
         .into_iter()
@@ -67,12 +74,12 @@ pub(in crate::ptx::mixed) fn recognize<G>(graph: &TensorGraph<f32, G>) -> Vec<Re
     let dtypes = value_dtypes(graph);
     let mut claimed = HashSet::new();
     let mut regions = Vec::new();
-    for normalization in super::super::attention_softmax::recognize(graph) {
+    for normalization in super::super::attention_softmax::recognize_for(graph, streaming) {
         let shape = &normalization.shape;
         let Some(batch_heads) = shape[0].checked_mul(shape[1]) else {
             continue;
         };
-        if batch_heads < 64 || shape[2..] != [512, 512] {
+        if !streaming && (batch_heads < 64 || shape[2..] != [512, 512]) {
             continue;
         }
         let candidates: Vec<_> = graph
@@ -80,7 +87,7 @@ pub(in crate::ptx::mixed) fn recognize<G>(graph: &TensorGraph<f32, G>) -> Vec<Re
             .neighbors_directed(normalization.narrowed, Direction::Outgoing)
             .filter(|&node| {
                 matches!(graph[node], TensorGraphNode::MatMul { .. })
-                    && graph[node].shape() == &[shape[0], shape[1], 512, 64]
+                    && graph[node].shape() == &[shape[0], shape[1], shape[2], 64]
                     && dtypes.get(&node) == Some(&ValueDType::BF16)
                     && graph.inputs(node).first() == Some(&normalization.narrowed)
             })
@@ -97,7 +104,7 @@ pub(in crate::ptx::mixed) fn recognize<G>(graph: &TensorGraph<f32, G>) -> Vec<Re
             Ok(inputs) => inputs,
             Err(_) => continue,
         };
-        if graph[value].shape() != &[shape[0], shape[1], 512, 64]
+        if graph[value].shape() != &[shape[0], shape[1], shape[2], 64]
             || [query, key, value]
                 .iter()
                 .any(|node| dtypes.get(node) != Some(&ValueDType::BF16))

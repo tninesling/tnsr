@@ -143,23 +143,32 @@ pub(super) fn distribute(
     })
 }
 pub(super) fn input_index(shape: Shape, layout: ReadLayout, row: Expr, feature: Expr) -> Expr {
+    let sequence = shape.sequence;
     let bh = Expr::BlockIdx(Dim::Y);
     match layout {
-        ReadLayout::HeadMajor => (bh * SEQUENCE + row) * TILE + feature,
+        ReadLayout::HeadMajor => (bh * sequence + row) * TILE + feature,
         ReadLayout::SequenceMajor => {
-            (div(bh.clone(), shape.heads) * SEQUENCE + row) * (shape.heads * TILE)
+            (div(bh.clone(), shape.heads) * sequence + row) * (shape.heads * TILE)
                 + rem(bh, shape.heads) * TILE
                 + feature
         }
     }
 }
 pub(super) fn dense_index(row: Expr, feature: Expr) -> Expr {
-    (Expr::BlockIdx(Dim::Y) * SEQUENCE + row) * TILE + feature
+    dense_index_at(SEQUENCE, row, feature)
 }
-pub(super) fn statistics_index(row: Expr) -> Expr {
-    (Expr::BlockIdx(Dim::Y) * SEQUENCE + row) * 3usize
+pub(super) fn dense_index_at(sequence: usize, row: Expr, feature: Expr) -> Expr {
+    (Expr::BlockIdx(Dim::Y) * sequence + row) * TILE + feature
 }
-pub(super) fn leader_statistic(b: &mut ScalarBuilder, row: Expr, field: usize) -> Result<TileVar> {
+pub(super) fn statistics_index(sequence: usize, row: Expr) -> Expr {
+    (Expr::BlockIdx(Dim::Y) * sequence + row) * 3usize
+}
+pub(super) fn leader_statistic(
+    sequence: usize,
+    b: &mut ScalarBuilder,
+    row: Expr,
+    field: usize,
+) -> Result<TileVar> {
     let value = b.value(ScalarExpr::Constant(0.));
     b.when(
         ScalarPredicate::IndexLt {
@@ -167,7 +176,10 @@ pub(super) fn leader_statistic(b: &mut ScalarBuilder, row: Expr, field: usize) -
             rhs: ix(1),
         },
         |b| {
-            let loaded = b.load(global("statistics"), statistics_index(row) + ix(field));
+            let loaded = b.load(
+                global("statistics"),
+                statistics_index(sequence, row) + ix(field),
+            );
             b.set(value, loaded);
             Ok(())
         },

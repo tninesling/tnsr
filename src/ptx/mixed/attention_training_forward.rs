@@ -18,7 +18,7 @@ pub(super) mod binding_observer;
 mod input_layout;
 use input_layout::InputLayout;
 
-mod recognize;
+pub(super) mod recognize;
 pub(super) fn online_pair_forward_seeds<G>(graph: &TensorGraph<f32, G>) -> Vec<recognize::Region> {
     recognize::recognize(graph)
 }

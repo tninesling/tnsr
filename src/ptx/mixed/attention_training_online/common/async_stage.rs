@@ -54,7 +54,7 @@ pub(in crate::ptx::mixed::attention_training_online) fn stage_with_transport(
             tile_row,
             tile_col,
             layout: MatrixLayout {
-                rows: SEQUENCE,
+                rows: shape.sequence,
                 cols: TILE,
                 row_stride: if layout == ReadLayout::SequenceMajor {
                     shape.heads * TILE

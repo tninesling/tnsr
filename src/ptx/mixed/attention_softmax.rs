@@ -125,11 +125,16 @@ fn mask_source<G>(
 /// Primitive backward escapes E/denominator and therefore deliberately fails
 /// closure. Compact backward escapes only P and remains an ordinary consumer.
 pub(super) fn recognize<G>(g: &TensorGraph<f32, G>) -> Vec<AttentionSoftmax> {
+    recognize_for(g, false)
+}
+
+pub(super) fn recognize_for<G>(g: &TensorGraph<f32, G>, streaming: bool) -> Vec<AttentionSoftmax> {
     let dtypes = value_dtypes(g);
+    let mut checked_masks = HashSet::new();
     let mut found = Vec::new();
     let mut claimed = HashSet::new();
     for output in g.toposort() {
-        let Some(region) = recognize_one(g, &dtypes, output) else {
+        let Some(region) = recognize_one(g, streaming, &dtypes, output, &mut checked_masks) else {
             continue;
         };
         if region.members.iter().any(|n| claimed.contains(n)) {
@@ -142,12 +147,22 @@ pub(super) fn recognize<G>(g: &TensorGraph<f32, G>) -> Vec<AttentionSoftmax> {
 }
 fn recognize_one<G>(
     g: &TensorGraph<f32, G>,
+    streaming: bool,
     dtypes: &HashMap<NodeIndex, ValueDType>,
     output: NodeIndex,
+    checked_masks: &mut HashSet<NodeIndex>,
 ) -> Option<AttentionSoftmax> {
     let [exponential, denominator] = binary(g, output, BinaryOp::Div)?;
     let shape = g[output].shape().clone();
-    if shape.len() != 4 || shape.contains(&0) || shape[2..] != [COLUMNS, COLUMNS] {
+    if shape.len() != 4
+        || shape.contains(&0)
+        || shape[2] != shape[3]
+        || (!streaming && shape[2] != COLUMNS)
+    {
+        return None;
+    }
+    let columns = shape[2];
+    if streaming && (!columns.is_multiple_of(64) || columns > 8192) {
         return None;
     }
     let sum = broadcast(g, denominator)?;
@@ -210,19 +225,23 @@ fn recognize_one<G>(
     else {
         return None;
     };
-    if mask_shape != &[1, 1, COLUMNS, COLUMNS]
-        || data.len() != COLUMNS * COLUMNS
-        || data.iter().enumerate().any(|(i, x)| {
-            x.to_bits()
-                != if i % COLUMNS > i / COLUMNS {
-                    f32::NEG_INFINITY.to_bits()
-                } else {
-                    0_f32.to_bits()
-                }
-        })
+    if mask_shape != &[1, 1, columns, columns]
+        || data.len() != columns * columns
+        || (!checked_masks.contains(&mask)
+            && data.iter().enumerate().any(|(i, x)| {
+                x.to_bits()
+                    != if i % columns > i / columns {
+                        f32::NEG_INFINITY.to_bits()
+                    } else {
+                        0_f32.to_bits()
+                    }
+            }))
     {
         return None;
     }
+    // Shared constant nodes are immutable for this recognition pass. At
+    // long lengths, rescanning each mask for every layer dominates setup.
+    checked_masks.insert(mask);
     if !matches!(
         g[promotion],
         TensorGraphNode::Cast {
@@ -241,8 +260,8 @@ fn recognize_one<G>(
     }
     let operands = g.inputs(qk);
     if operands.len() != 2
-        || g[operands[0]].shape() != &[shape[0], shape[1], COLUMNS, 64]
-        || g[operands[1]].shape() != &[shape[0], shape[1], 64, COLUMNS]
+        || g[operands[0]].shape() != &[shape[0], shape[1], columns, 64]
+        || g[operands[1]].shape() != &[shape[0], shape[1], 64, columns]
     {
         return None;
     }

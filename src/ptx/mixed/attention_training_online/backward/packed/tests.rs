@@ -45,7 +45,11 @@ fn tree_value(tree: &Join, region: &QkvGradPack, window: usize, active: f32, roo
 fn packed_backward_windows_and_transpose_have_complete_disjoint_ownership() -> Result<()> {
     // Exhaustive mixed-radix coverage, not sampled addresses. The inverse is
     // (b,s,window,h,d), so the same proof applies to every admitted B/H.
-    let shape = Shape { batch: 2, heads: 3 };
+    let shape = Shape {
+        batch: 2,
+        heads: 3,
+        sequence: 512,
+    };
     let mut seen = HashSet::new();
     for bh in 0..shape.bh() {
         for s in 0..SEQUENCE {

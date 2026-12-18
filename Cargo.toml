@@ -112,3 +112,7 @@ required-features = ["cuda"]
 name = "transformer_training_bench"
 required-features = ["cuda"]
 test = true
+
+[[example]]
+name = "rotary_decoder_probe"
+required-features = ["cuda"]

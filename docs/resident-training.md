@@ -48,6 +48,17 @@ Each interval calls `begin_step()`, then
 The loss graph supplies transition weighting; accumulation adds each logical
 gradient exactly once through its general virtual index map on CUDA.
 
+Choose the decay rule when constructing the owner. The original constructors
+add `weight_decay * weight` to the clipped gradient before updating moments.
+`ResidentAdam::new_adamw_with_graph_replay` uses the clipped gradient alone
+for both moments and subtracts `learning_rate * weight_decay * weight`
+from the old weight separately. This applies to standalone and batched
+updates. Set decay to zero for groups such as normalization scales. The
+experimental borrowed BF16 gradient source and BF16 master shadows use
+specialized Adam kernels and are unavailable with AdamW. The
+[rotary decoder probe](../examples/rotary_decoder_probe.rs) demonstrates
+mixed BF16 training with FP32 gradients and AdamW.
+
 The owner imports host edits once at the next interval, retaining moments as an
 in-place host edit would. Edits during accumulation/update are rejected. Writers
 must be serialized. New owners start fresh moments; named model archives export

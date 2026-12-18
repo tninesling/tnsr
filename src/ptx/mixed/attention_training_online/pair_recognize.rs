@@ -1,4 +1,4 @@
-//! Test-only complete numerical-pair closure. No kernels, allocations or hook.
+//! Semantic closure for the legacy late rewrite and early streaming planner.
 //! A selected-pack set is an explicit conditional scheduling assumption: a
 //! future runtime must verify those actual semantic owners before admission.
 use crate::{
@@ -295,6 +295,13 @@ pub(super) fn recognize<G>(
     g: &TensorGraph<f32, G>,
     selected_pack_outputs: &HashSet<NodeIndex>,
 ) -> Vec<CompletePair> {
+    recognize_for(g, selected_pack_outputs, false)
+}
+pub(super) fn recognize_for<G>(
+    g: &TensorGraph<f32, G>,
+    selected_pack_outputs: &HashSet<NodeIndex>,
+    streaming: bool,
+) -> Vec<CompletePair> {
     let positions = g
         .toposort()
         .into_iter()
@@ -302,7 +309,7 @@ pub(super) fn recognize<G>(
         .map(|(i, n)| (n, i))
         .collect::<HashMap<_, _>>();
     let dtypes = value_dtypes(g);
-    let backs = crate::ptx::mixed::attention_softmax_backward::recognize(g);
+    let backs = crate::ptx::mixed::attention_softmax_backward::recognize_for(g, streaming);
     let packs = crate::ptx::mixed::qkv_grad_pack::recognize(g)
         .into_iter()
         .filter(|p| selected_pack_outputs.contains(&p.output))
@@ -314,7 +321,7 @@ pub(super) fn recognize<G>(
         .collect::<Vec<_>>();
     let mut result = Vec::new();
     let mut claimed = HashSet::new();
-    for f in crate::ptx::mixed::attention_training_forward::online_pair_forward_seeds(g) {
+    for f in crate::ptx::mixed::attention_training_forward::recognize::recognize_for(g, streaming) {
         let attempt = || -> Option<CompletePair> {
             let [b] = backs
                 .iter()
@@ -325,8 +332,8 @@ pub(super) fn recognize<G>(
             let (dp, dp_aliases) = dp_root(g, b.incoming, &dtypes)?;
             let [incoming, vt] = g.inputs(dp).try_into().ok()?;
             operand(g, vt, f.value, true, &dtypes)?;
-            let dense = vec![f.shape[0], f.shape[1], 512, 64];
-            let ktshape = vec![f.shape[0], f.shape[1], 64, 512];
+            let dense = vec![f.shape[0], f.shape[1], f.shape[2], 64];
+            let ktshape = vec![f.shape[0], f.shape[1], 64, f.shape[2]];
             if g[incoming].shape() != &dense || dtypes.get(&incoming) != Some(&ValueDType::BF16) {
                 return None;
             }
@@ -354,12 +361,19 @@ pub(super) fn recognize<G>(
                 }
             }
             close_interiors(g, &mut members, &outputs, &dtypes)?;
-            let backward_boundary = *outputs[1..].iter().max_by_key(|&&n| positions[&n])?;
+            // Early lowering publishes all three gradients at the first
+            // contraction. Rotary VJPs may immediately consume any of them.
+            let backward_boundary = if streaming {
+                *outputs[1..].iter().min_by_key(|&&n| positions[&n])?
+            } else {
+                *outputs[1..].iter().max_by_key(|&&n| positions[&n])?
+            };
             let backward_position = positions[&backward_boundary];
             let forward_position = positions[&f.output];
-            if [f.query, f.key, f.value]
-                .iter()
-                .any(|n| positions[n] >= forward_position)
+            if (streaming && forward_position >= backward_position)
+                || [f.query, f.key, f.value]
+                    .iter()
+                    .any(|n| positions[n] >= forward_position)
                 || positions[&incoming] >= backward_position
             {
                 return None;

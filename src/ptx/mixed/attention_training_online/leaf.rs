@@ -12,6 +12,7 @@ const D: usize = 64;
 pub(super) struct Shape {
     pub batch: usize,
     pub heads: usize,
+    pub sequence: usize,
 }
 impl Shape {
     pub(super) fn new(batch: usize, heads: usize) -> Result<Self> {
@@ -22,13 +23,41 @@ impl Shape {
             batch > 0 && heads > 0 && (64..=65535).contains(&bh),
             "paired leaf requires S512/D64 and 64<=BH<=65535"
         );
-        Ok(Self { batch, heads })
+        Self::tiled(batch, heads, S)
+    }
+
+    /// Full 64-row tiles only. Bound all flat indices used by generated PTX.
+    pub(super) fn tiled(batch: usize, heads: usize, sequence: usize) -> Result<Self> {
+        let shape = Self {
+            batch,
+            heads,
+            sequence,
+        };
+        shape.validate()?;
+        Ok(shape)
+    }
+    pub(super) fn validate(self) -> Result<()> {
+        let bh = self
+            .batch
+            .checked_mul(self.heads)
+            .context("attention BH overflow")?;
+        ensure!(
+            (1..=65535).contains(&bh)
+                && (64..=8192).contains(&self.sequence)
+                && self.sequence.is_multiple_of(D)
+                && bh
+                    .checked_mul(self.sequence)
+                    .and_then(|rows| rows.checked_mul(D * 2))
+                    .is_some_and(|bytes| i32::try_from(bytes).is_ok()),
+            "unsupported tiled attention shape {self:?}"
+        );
+        Ok(())
     }
     pub(super) fn bh(self) -> usize {
         self.batch * self.heads
     }
     pub(super) fn elements(self) -> usize {
-        self.bh() * S * D
+        self.bh() * self.sequence * D
     }
 }
 
@@ -75,7 +104,7 @@ fn same_map(a: &VirtualTensor, b: &VirtualTensor) -> Option<bool> {
 /// from a rank-two out-projection input-gradient producer. Actual B8/B16/B32
 /// descriptors have been observed; runtime admission still re-proves each map.
 pub(super) fn prove(shape: Shape, input: &Descriptor, transposed_key: bool) -> Option<ReadLayout> {
-    Shape::new(shape.batch, shape.heads).ok()?;
+    shape.validate().ok()?;
     if input.storage_dtype != DType::BF16
         || input.view.dtype != DType::BF16
         || input.storage_len != shape.elements()
@@ -95,27 +124,32 @@ pub(super) fn prove(shape: Shape, input: &Descriptor, transposed_key: bool) -> O
         .pointer
         .checked_add(u64::try_from(input.storage_len.checked_mul(2)?).ok()?)?;
     let actual = if transposed_key {
-        if input.view.shape != [shape.batch, shape.heads, D, S] {
+        if input.view.shape != [shape.batch, shape.heads, D, shape.sequence] {
             return None;
         }
         input.view.permute(&[0, 1, 3, 2]).ok()?
     } else {
         input.view.clone()
     };
-    if actual.shape != [shape.batch, shape.heads, S, D] {
+    if actual.shape != [shape.batch, shape.heads, shape.sequence, D] {
         return None;
     }
     let base = VirtualTensor::identity(input.view.source, input.source_shape.clone(), DType::BF16);
-    let seq3 = vec![shape.batch, S, shape.heads * D];
-    let seq2 = vec![shape.batch * S, shape.heads * D];
-    let seq4 = vec![shape.batch, S, shape.heads, D];
-    let dense4 = vec![shape.batch, shape.heads, S, D];
-    let dense3 = vec![shape.bh(), S, D];
-    let dense2 = vec![shape.bh() * S, D];
+    let seq3 = vec![shape.batch, shape.sequence, shape.heads * D];
+    let seq2 = vec![shape.batch * shape.sequence, shape.heads * D];
+    let seq4 = vec![shape.batch, shape.sequence, shape.heads, D];
+    let dense4 = vec![shape.batch, shape.heads, shape.sequence, D];
+    // A literal dense source needs no reshape proof. In particular the
+    // normalized quotient/modulo map can retain a redundant singleton batch.
+    if input.source_shape == dense4 && actual == base {
+        return Some(ReadLayout::HeadMajor);
+    }
+    let dense3 = vec![shape.bh(), shape.sequence, D];
+    let dense2 = vec![shape.bh() * shape.sequence, D];
     let (layout, expected) = if [seq2, seq3, seq4].contains(&input.source_shape) {
         (
             ReadLayout::SequenceMajor,
-            base.reshape(vec![shape.batch, S, shape.heads, D])
+            base.reshape(vec![shape.batch, shape.sequence, shape.heads, D])
                 .ok()?
                 .permute(&[0, 2, 1, 3])
                 .ok()?,
@@ -133,9 +167,9 @@ pub(super) fn prove(shape: Shape, input: &Descriptor, transposed_key: bool) -> O
     // address sampling, arbitrary-map admission, offset or broadcast is added.
     if layout == ReadLayout::SequenceMajor {
         let two_step = base
-            .reshape(vec![shape.batch, S, shape.heads * D])
+            .reshape(vec![shape.batch, shape.sequence, shape.heads * D])
             .ok()?
-            .reshape(vec![shape.batch, S, shape.heads, D])
+            .reshape(vec![shape.batch, shape.sequence, shape.heads, D])
             .ok()?
             .permute(&[0, 2, 1, 3])
             .ok()?;
@@ -172,9 +206,9 @@ impl UncompiledPair {
             modes[0] == modes[1] && modes[1] == modes[2],
             "initial paired leaf requires one proven Q/K/V storage family"
         );
-        let ordinary = vec![shape.batch, shape.heads, S, D];
-        let transposed_key = vec![shape.batch, shape.heads, D, S];
-        let statistics_shape = vec![shape.bh(), S, 3]; // m,l from forward; delta from dQ.
+        let ordinary = vec![shape.batch, shape.heads, shape.sequence, D];
+        let transposed_key = vec![shape.batch, shape.heads, D, shape.sequence];
+        let statistics_shape = vec![shape.bh(), shape.sequence, 3]; // m,l from forward; delta from dQ.
         // Strict canonical full-volume proof above excludes offsets and partial
         // storage. Every source stride is a multiple of64 BF16 elements. A
         // single unaligned pointer selects the WHOLE original scalar pair.
@@ -188,7 +222,13 @@ impl UncompiledPair {
         let global_payload_bytes = shape
             .elements()
             .checked_mul(8)
-            .and_then(|n| shape.bh().checked_mul(S)?.checked_mul(12)?.checked_add(n))
+            .and_then(|n| {
+                shape
+                    .bh()
+                    .checked_mul(shape.sequence)?
+                    .checked_mul(12)?
+                    .checked_add(n)
+            })
             .context("paired leaf output/workspace byte extent overflow")?;
         Ok(Self {
             shape,

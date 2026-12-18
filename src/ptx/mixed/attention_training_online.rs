@@ -13,6 +13,7 @@ mod oracle;
 mod pair_baseline;
 mod pair_recognize;
 pub(super) mod runtime_screen;
+pub(super) mod streaming;
 
 #[cfg(test)]
 mod async_transport;

@@ -5,6 +5,7 @@ from .build import encode, source
 from .challenge import challenges
 from .extended import make_more
 from .score import admissible, summarize
+from .sensitivity import SUFFIX, variants
 from .tasks import GROUPS, make_splits
 
 
@@ -51,6 +52,18 @@ class NightTests(unittest.TestCase):
             self.assertTrue(admissible(text))
         for text in ["", "#[cfg(test)]", "0 } fn other() {", "/*", "unsafe {}", "exit!()", "([)]"]:
             self.assertFalse(admissible(text))
+
+    def test_prompt_diagnostics_leave_answers_and_checks_alone(self):
+        main = make_splits(10, 1, 3)["test"]
+        hand = challenges()
+        cases = {t["id"]: t for t in main+hand}
+        for name, rows in variants(main, hand).items():
+            self.assertEqual(len(rows), 21 if name in ("append", "normalize") else 18)
+            for row in rows:
+                original = cases[row["id"]]
+                for key in ("answer", "checks", "max_new_tokens"):
+                    self.assertEqual(row[key], original[key])
+                self.assertEqual(row["prompt"].endswith(SUFFIX), name != "omit")
 
     def test_scores_count_compilable_failures(self):
         rows = [dict(kind=GROUPS[0], status=s, stopped=True, exact=False)

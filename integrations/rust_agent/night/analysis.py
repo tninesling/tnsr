@@ -1,10 +1,12 @@
 """Collect audited measurements without retraining or rescoring any task."""
+from collections import Counter
 from pathlib import Path
 
 from ..contracts import digest, require
 from .build import read_tasks
 from .run import read, publish
 from .score import summarize
+from .sensitivity import variants
 from .stages import checkpoints, metrics, scored, verify_run, best
 
 
@@ -43,6 +45,7 @@ def collect(root):
             state = read(cp / "state.json")
             point = dict(step=state["step"], seconds=state["training_seconds"],
                          targets=state["valid_tokens"], rows=state["next_row"],
+                         padding=state["padded_positions"],
                          loss=losses[state["step"]], path=str(cp.relative_to(root)))
             for split in ("dev", "wide", "test", "challenge", "transfer"):
                 if (cp / f"{split}.json").exists():
@@ -62,15 +65,50 @@ def collect(root):
     lineage = []
     current = primary["path"]
     while current:
+        require(len(lineage) < len(runs), "cycle in lineage")
         stage = next(r for r in runs if r["name"] == current.split("/")[0])
         lineage.append(next(p for p in stage["points"] if p["path"] == current))
         current = stage["parent"]
-    require(len(lineage) <= len(runs), "cycle in lineage")
     report = dict(runs=runs, selected=primary, lineage=[p["path"] for p in reversed(lineage)],
                   training_s=sum(r["points"][-1]["seconds"] for r in runs),
                   lineage_rows=sum(p["rows"] for p in lineage), lineage_targets=sum(p["targets"] for p in lineage),
                   lineage_s=sum(p["seconds"] for p in lineage), finished=read(root/"finished.json")["time"],
                   bytes=sum(p.stat().st_size for p in root.rglob("*") if p.is_file()))
+    if all("test" in r["points"][-1] and "challenge" in r["points"][-1] for r in runs):
+        repair = next((r for r in runs if r["phase"] == "repair"), None)
+        if repair:
+            def results(path):
+                return {r["id"]: r["status"] == "pass" for r in read(root / path / "test.json")["rows"]}
+            before = results(repair["parent"])
+            after = results(repair["points"][-1]["path"])
+            require(before.keys() == after.keys() and len(before) == 560, "unpaired tasks")
+            report["paired"] = {
+                key: sum((before[k], after[k]) == pair for k in before)
+                for key, pair in [("kept", (True, True)), ("gained", (False, True)),
+                                  ("lost", (True, False)), ("missed", (False, False))]}
+    trials = variants(read_tasks(root, "test"), read_tasks(root, "challenge"))
+    train = read_tasks(root, "train") + read_tasks(root, "extra")
+    answers = Counter(t["answer"] for t in train)
+    prompts = {(t["prefix"], t["prompt"]) for t in train}
+    report["answer_overlap"] = {}
+    held_out = {split: read_tasks(root, split) for split in ("test", "transfer", "challenge")}
+    for split, tasks in held_out.items():
+        require(all((t["prefix"], t["prompt"]) not in prompts for t in tasks), "repeated request")
+        report["answer_overlap"][split] = sum(t["answer"] in answers for t in tasks)
+    example = next(t for t in held_out["challenge"] if t["name"] == "sum_even")
+    report["sum_even_copies"] = answers[example["answer"]]
+    if all((root / "sensitivity" / (s+".json")).exists() for s in trials):
+        report["sensitivity"] = {}
+        for s, tasks in trials.items():
+            result = read(root / "sensitivity" / (s+".json"))
+            require(result["selected"] == primary["path"] and
+                    result["model_sha256"] == digest(chosen/"model/weights.f32") and
+                    result["decoder_sha256"] == digest(root/"eval_cpu") and
+                    [r["id"] for r in result["rows"]] == [t["id"] for t in tasks] and
+                    result["scores"] == summarize(result["rows"]), "changed diagnostic")
+            report["sensitivity"][s] = result["scores"]
+            if s == "append":
+                report["sum_even_retry"] = next(r for r in result["rows"] if r["id"] == example["id"])
     publish(root / "measurements.json", report)
     return report
 

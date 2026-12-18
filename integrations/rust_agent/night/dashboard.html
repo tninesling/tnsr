@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Rust overnight • Local benchmark explorer</title>
+<style>
+*{box-sizing:border-box} body{margin:0;background:#fafbf7;color:#102d36;font:16px/1.5 system-ui,sans-serif}
+main,header>div{width:min(1240px,94%);margin:auto}header{background:#102d36;color:white;padding:26px 0 34px}
+h1{margin:12px 0 4px;line-height:1.15;font-size:clamp(24px,4vw,42px);letter-spacing:-1.5px}
+h2{font-size:19px;letter-spacing:-.4px;margin:0 0 12px} p{margin:0 0 14px}header p{margin:8px 0;color:#d5e7e5}
+.eyebrow,label,h3{display:block;font:bold 12px/1.4 monospace;text-transform:uppercase;letter-spacing:1px}
+.eyebrow{color:#b5efca}label,h3{color:#006c5a}#filters{display:grid;grid-template-columns:1fr 1.35fr 1fr 1fr;gap:14px;margin:24px 0}
+select,input,button{font:15px system-ui,sans-serif;border:1px solid #b3c9c7;border-radius:5px;background:white;color:inherit;padding:10px;max-width:100%}select,input{width:100%}select{margin-top:6px;color:#102d36}
+#layout,#summary{display:grid;grid-template-columns: minmax(300px, 38%) minmax(0,1fr);gap:22px;margin-bottom:22px}
+.panel{border:1px solid #cbdbdb;background:#fff;padding:20px;border-radius:8px;min-width:0}
+#overview{background:#e3f3e9;border:none}#overview strong{font-size:45px;line-height:1.35;color:#007560;letter-spacing:-1.5px}
+#overview div{margin-top:8px}#groups{display:grid;grid-template-columns:1fr 1fr;gap:6px 20px}
+.bar{font-size:13px;display:grid;grid-template-columns:minmax(100px,1fr) 1fr 60px;align-items:center;gap:8px;text-transform:capitalize}
+.bar span:last-child{text-align:right;font:13px monospace}meter{appearance:none;width:100%;height:10px;background:#d9e6e6;border:0}meter::-webkit-meter-bar{background:#d9e6e6;border:0}meter::-webkit-meter-optimum-value{background:#007560}meter::-moz-meter-bar{background:#007560}
+#results{display:flex;flex-direction:column;max-height:540px;overflow:auto;margin-top:10px}
+button{cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:6px;font:14px monospace;background:transparent;border:1px solid transparent;padding:10px 6px;text-align:left}
+button:hover{background:#eef6f3}button[aria-pressed=true]{background:#e3f3e9;border-color:#92c7b4}
+.badge{font:bold 11px monospace;letter-spacing:.2px;text-transform:uppercase;border-radius:3px;padding:5px;background:#fae9df;color:#9b401c;white-space:nowrap}
+.ok{color:#00634d;background:#d8f0df}pre{font:14px/1.65 monospace;overflow-wrap:anywhere;white-space:pre-wrap;border-radius:5px;padding:16px;margin:8px 0 12px;background:#102d36;color:#d6ffdf}
+pre.ref{background:#edf4f4;color:#12363e}#checks{font:14px/1.8 monospace;overflow-wrap:anywhere}
+#detail h2{overflow-wrap:anywhere}footer{margin:0 0 30px;font-size:14px;color:#496570}#match{color:#496570;font:13px monospace;margin-top:10px}
+@media(max-width:950px){#groups{grid-template-columns:1fr}#filters{grid-template-columns:1fr 1fr}}
+@media(max-width:740px){#summary,#layout,#filters{grid-template-columns:1fr}#results{max-height:200px}.panel{padding:14px}}
+</style>
+<header><div><div class="eyebrow">tnsr   /   Rust only   /   18 Dec 2026</div><h1>Explore the overnight results</h1>
+<p>Inspect each greedy answer, the reference body and the inputs used to check it. Everything stays on this device.</p></div></header>
+<main>
+<div id="filters"><label>Suite<select id="suite"></select></label><label>Checkpoint<select id="cp"></select></label>
+<label>Category<select id="family"></select></label><label>Outcome<select id="status"></select></label></div>
+<div id="summary"><section class="panel" id="overview"></section><section class="panel"><h2>First-attempt passes by category</h2><div id="groups"></div></section></div>
+<div id="layout"><section class="panel"><h2>Problems</h2><input type="search" id="q" placeholder="Search task, prompt or code" aria-label="Search tasks"><div id="match"></div><div id="results"></div></section>
+<section class="panel" id="detail" aria-live="polite"></section></div>
+<footer>Counts above cover the entire chosen suite and checkpoint. Filters narrow the problem list. The selected checkpoint was locked before final testing. Prompt changes are separate diagnostics. No generated code runs here.</footer>
+</main>
+<script>
+const data=/*RUST_DATA*/null;
+const get=id=>document.getElementById(id);
+const node=(tag,txt,cls)=>{const n=document.createElement(tag);n.textContent=txt;if(cls)n.className=cls;return n};
+const options=(id,rows)=>get(id).replaceChildren(...rows.map(([v,k])=>new Option(k,v)));
+const labels={pass:'Passed',wrong:'Wrong result',invalid:'Invalid',compile:'Compile error',timeout:'Timeout'};
+function badge(s){return node('span',labels[s],s==='pass'?'badge ok':'badge')}
+let rows=[];
+function changeSuite(){
+ const id=get('suite').value, prev=get('cp').value;
+ const keys=Object.keys(data.scores[id]);
+ options('cp',keys.map(k=>[k,k+(k===data.selected?' (selected)':'')]));
+ get('cp').value=keys.includes(prev)?prev:keys.includes(data.selected)?data.selected:keys[keys.length-1];
+ const kinds=[...new Set(data.cases[id].map(x=>x[1]))].sort();
+ options('family',[['','All categories'],...kinds.map(k=>[k,k[0].toUpperCase()+k.slice(1)])]);
+ get('status').value='';get('q').value='';load();
+}
+function load(){
+ const key=get('suite').value;
+ rows=data.cases[key].map((t,i)=>[...t,...data.scores[key][get('cp').value][i]]);
+ const pass=xs=>xs.filter(x=>x[6]==='pass').length;
+ const n=pass(rows);
+ get('overview').replaceChildren(node('h2','Pass@1'),node('strong',(100*n/rows.length).toFixed(1)+'%'),
+ node('div',n+' of '+rows.length+' solved  ·  '+rows.filter(x=>['pass','wrong'].includes(x[6])).length+' compiled'));
+ get('groups').replaceChildren();
+ for(const k of [...new Set(rows.map(r=>r[1]))].sort()){
+  const xs=rows.filter(x=>x[1]===k), hits=pass(xs);
+  const bar=node('div','','bar'),m=node('meter','');m.max=xs.length;m.value=hits;m.setAttribute('aria-label',k);
+  bar.append(node('span',k),m,node('span',hits+'/'+xs.length));get('groups').append(bar);
+ }
+ filter();
+}
+function show(row,btn){
+ for(const el of get('results').children)el.setAttribute('aria-pressed',String(btn===el));
+ const [id,kind,prompt,prefix,answer,checks,result,pred]=row;
+ const fn=body=>prefix+(body||'/* empty or invalid tokens */')+'\n}';
+ const box=get('detail');box.replaceChildren(badge(result),node('h2',id),node('p',prompt),
+ node('h3','Model completion'),node('pre',fn(pred)),node('h3','Reference'),node('pre',fn(answer),'ref'),
+ node('h3','Hidden checks • input and expected result'));
+ const lines=node('div',checks.map(([i,v])=>i+' → '+v).join('   ·   '));lines.id='checks';box.append(lines);
+}
+function filter(){
+ const s=get('status').value,k=get('family').value,q=get('q').value.toLowerCase();
+ const xs=rows.filter(r=>(!k||r[1]===k)&&(!s||(s==='miss'?r[6]!=='pass':s===r[6]))&&
+ [r[0],r[2],r[3],r[4],r[7]].join(' ').toLowerCase().includes(q));
+ const list=get('results');list.replaceChildren();list.scrollTop=0;
+ get('match').textContent=xs.length+' matching problems';
+ for(const r of xs){
+  const btn=node('button',r[0]);btn.append(badge(r[6]));btn.onclick=()=>show(r,btn);list.append(btn);
+ }
+ if(xs.length)show(xs[0],list.firstChild);else get('detail').textContent='No matches. Try a different category or outcome.';
+}
+options('suite',Object.entries(data.labels));options('status',[['','All outcomes'],['miss','All failures'],...Object.entries(labels)]);
+get('suite').onchange=changeSuite;get('cp').onchange=load;get('q').oninput=filter;get('family').onchange=filter;get('status').onchange=filter;
+changeSuite();
+</script>
+</html>

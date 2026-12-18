@@ -45,12 +45,13 @@ def clock(seconds):
 
 
 class Book:
-    def __init__(self, path, preview=False):
+    def __init__(self, path, preview=False, pages=7):
         setup()
         self.c = Canvas(str(path), pagesize=(W, H), pageCompression=1)
         self.c.setTitle("Rust overnight | RTX 4080 field report")
         self.c.setAuthor("tnsr local experiments")
         self.p = 0
+        self.pages = pages
         self.preview = preview
 
     def rect(self, x, y, w, h, col):
@@ -110,7 +111,7 @@ class Book:
         self.line(50, 902, 670, 902)
         self.text(50, 926, "DESIGN PROOF" if self.preview else "LOCAL TRAINING     /     RUST ONLY     /     GREEDY PASS@1",
                   10, MUTED, "mono")
-        self.text(670, 926, f"{self.p:02d}     /     07", 10, INK, "code", True)
+        self.text(670, 926, f"{self.p:02d}     /     {self.pages:02d}", 10, INK, "code", True)
 
     def note(self, y, label, value, height=92, warn=False):
         col = ORANGE if warn else JADE
@@ -130,7 +131,7 @@ class Book:
         left, right, top, bottom = 104, 650, y+27, y+27+height
         sx = lambda x: left + (right-left)*x/xmax
         def sy(v):
-            frac = (math.log10(max(1e-4, v))+4)/5 if log else v/high
+            frac = (math.log10(max(1e-5, v))+5)/6 if log else v/high
             return bottom-height*min(1, max(0, frac))
         for t in ticks:
             self.text(91, sy(t)+3, f"{t:g}"+ylabel, 10, MUTED, "mono", True)

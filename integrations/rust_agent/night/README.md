@@ -5,6 +5,23 @@ short Rust function body from a user instruction and a signature. Every
 training example and task targets Rust. The existing Python integration
 handles data preparation, job control, scoring and reporting.
 
+## December 18 run
+
+The 32M checkpoint selected on development data passed 480 of 560 main
+cases. All 480 familiar cases passed, while all 80 reserved combinations
+failed. It also passed 112 of 112 expanded-template cases and none of
+21 handwritten requests. The strongest 126M stage endpoint passed 476 of
+560 main cases and one handwritten task. Neither size solved a reserved
+combination. The selected 32M step preceded the end of focused training
+by 20 minutes. The last checkpoint regressed to 450 of 560.
+
+Removing the final instruction from the same 480 familiar requests cut
+passes to 145. Rewording the requests dropped the count to 174. Next,
+vary instruction style and operation structure independently and require
+transfer to fresh, handwritten functions before a longer run. See the
+local report in `data/rust-night/rust-overnight.pdf` and the offline
+viewer in `data/rust-night/explore.html`.
+
 ## Evaluation contract
 
 - The byte BPE comes from the earlier 1K Rust corpus. The vocabulary has
@@ -59,10 +76,12 @@ weights and recorded checkpoint identities.
 
 ```sh
 python3 -m integrations.rust_agent.night.ask "Find x times 7 plus 4"
-python3 -m integrations.rust_agent.night.ask "Return the sum of all even numbers" --argument 'values: &[i32]'
+python3 -m integrations.rust_agent.night.ask --name sum_even --argument 'values: &[i32]' "Return the sum of all even numbers."
 ```
 
-These commands print generated code only. The CLI also accepts
+These commands print generated code only. The default appends the
+training instruction requesting a missing expression. Add `--raw` to
+use the original request verbatim. The CLI also accepts
 `--checkpoint data/rust-night/<stage>/step-<update>` and `--returns`.
 
 ## Reproduction on another local root
@@ -94,8 +113,20 @@ PDF with the runtime that has ReportLab, pypdf, Liberation fonts and
 Poppler installed.
 
 ```sh
+python3 -m integrations.rust_agent.night.endpoints data/rust-night
+python3 -m integrations.rust_agent.night.sensitivity data/rust-night
 python3 -m integrations.rust_agent.night.report data/rust-night
+python3 -m integrations.rust_agent.night.dashboard data/rust-night
 ```
+
+The optional first command scores the last broader and focused checkpoints
+only after the primary comparisons finish. This adds a paired endpoint
+analysis to the report. It cannot change model selection.
+The optional second command runs post-selection diagnostics on 480
+familiar requests and 21 handwritten ones. It changes names and wording
+while keeping behavioral checks fixed. The last command creates
+`explore.html`, a self-contained local viewer of answers and failures.
+Re-run the report before rebuilding the viewer when adding new scores.
 
 The PDF builder reads `finished.json`, audits checkpoints, writes
 `measurements.json` and renders `rust-overnight.pdf` and PNG proofs under

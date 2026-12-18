@@ -3,11 +3,62 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from ..evaluation.harness import summary
 from .bench import forecast, summarize as probe_stats
+from .results import accounting, evaluation
 from .study import summarize, write
 
 
 class StudyTests(unittest.TestCase):
+    def test_accounting_checks_objective_mix_and_schedule_at_every_step(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            validation = dict(split="validation", causal_targets=5, infill_targets=2, seconds=3)
+            train = dict(split="train", step=1, positions=8, learning_rate=.001,
+                         causal_targets=4, infill_targets=2, seconds=1)
+
+            def save(batch, final=validation):
+                (root / "metrics.jsonl").write_text(
+                    "".join(json.dumps(r) + "\n" for r in [validation, batch, final]))
+
+            prefixes = {}
+            save(train)
+            self.assertEqual(accounting(root, prefixes),
+                             dict(train_positions=8, validation_s=6, validation_targets=(5, 2)))
+            for changed in [dict(train, causal_targets=3, infill_targets=3),
+                            dict(train, learning_rate=.002)]:
+                save(changed)
+                with self.assertRaisesRegex(ValueError, "training mismatch"):
+                    accounting(root, prefixes)
+            save(train, dict(validation, infill_targets=1))
+            with self.assertRaisesRegex(ValueError, "validation targets changed"):
+                accounting(root, prefixes)
+
+    def test_cached_rust_results_require_the_frozen_protocol(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            spec = dict(tokenizer_sha256="tok", rust_dev=dict(sha256="suite", tasks=1))
+            attempt = dict(status="invalid_edit", generated_tokens=32, max_new_tokens=32,
+                           prompt_tokens=20, seconds=1.)
+            tasks = [dict(kind="infill", attempts=[attempt])]
+            result = dict(mode="run", seed=42, model="126m", step=12, retries=2, timeout=30,
+                          context=1024, suite_sha256="suite", study_sha256="study", split="dev",
+                          tokenizer_sha256="tok", backend="cached", decoder_sha256="cpu",
+                          summary=summary(tasks), tasks=tasks, sandbox=True)
+            path = root / "rust-step-12-cached.json"
+            args = (root, spec, "study", "126m", 42, 12, "rust")
+            write(path, result)
+            self.assertEqual(evaluation(*args), ("cpu", dict(result["summary"], at_token_limit=1)))
+            attempt["status"] = "compile_failed"
+            path.write_text(json.dumps(result))
+            with self.assertRaisesRegex(ValueError, "disagree"):
+                evaluation(*args)
+            for changed in [dict(result, sandbox=False), dict(result, step=13),
+                            dict(result, timeout=60), dict(result, suite_sha256="other")]:
+                path.write_text(json.dumps(changed))
+                with self.assertRaisesRegex(ValueError, "unexpected evaluation"):
+                    evaluation(*args)
+
     def test_probe_discards_warmup_and_uses_all_memory_peaks(self):
         lines = ["parameters=32514560 sequence=1024", "setup_s=0.25"]
         for step, (t, high) in enumerate([(2, 19), (.1, 15), (.2, 17), (.3, 17)], 1):

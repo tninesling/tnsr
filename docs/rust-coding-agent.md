@@ -124,9 +124,10 @@ shared mask and score nodes are skipped and unsupported shapes are rejected.
 These are short samples on the RTX 4080. Pool counters exclude the desktop,
 driver and allocations outside that pool. The loss change checks that the
 updated model can fit a repeated input. It says nothing about Rust quality.
-At a hypothetical sustained 7,500 tokens/s, 10B tokens take 15.4 days
-of uninterrupted compute. Measure a longer sample for each length with
-real data, accumulation, validation and checkpoints before budgeting time.
+The subsequent [three-minute Rust runs](rust-agent-scaling-results.md)
+averaged 10,876 supervised targets/s at 126M and 7,424 at 250M with
+1K context. These rates exclude setup, validation and checkpoint writes.
+Measure longer samples at each context length before budgeting a full run.
 
 ### Why the context ceiling matters
 

@@ -21,7 +21,7 @@ seed 42 or 123. Run serially, alternating the order across seeds. The
 350m checkpoint archives can exceed 4 GB each.
 
 ```bash
-python3 -m integrations.rust_agent.scaling run data/scaling-v1 --profile study --model 126m --seed 42
+python3 -m integrations.rust_agent.scaling run data/scaling-v1 --binary data/scaling-v1/rust_agent --profile study --model 126m --seed 42
 python3 -m integrations.rust_agent.scaling compare data/scaling-v1 --profile study
 ```
 
@@ -67,14 +67,57 @@ failures and none for hidden failures. The frozen distances are 128 and
 512 tokens for 1K training. No final-test task enters the study.
 
 ```bash
-python3 -m integrations.rust_agent.scaling evaluate data/scaling-v1 --profile smoke --model 126m --step 4 --suite router
-python3 -m integrations.rust_agent.scaling evaluate data/scaling-v1 --profile smoke --model 126m --step 4 --suite rust
+python3 -m integrations.rust_agent.scaling evaluate data/scaling-v1 --binary data/scaling-v1/rust_agent --profile smoke --model 126m --step 4 --suite router
+python3 -m integrations.rust_agent.scaling evaluate data/scaling-v1 --binary data/scaling-v1/rust_agent --profile smoke --model 126m --step 4 --suite rust
 ```
 
 The reference generator recomputes each prefix on CPU. The harness imposes
 a 30-second per-process timeout, so report timeouts and invalid outputs
 alongside successful edits. Compare serving speed separately once incremental
 GPU decoding is available. The small suites are for development.
+
+### Reproduce the cached CPU checks
+
+The study used a separate FP32 CPU build with `generate --cached`. It
+reuses keys and values within each request. The frozen training binary
+remains the input to verification. Build once for a **new** study root
+and keep the same decoder for every model. This native build is specific
+to the CPU that built it.
+
+```bash
+root=data/scaling-new
+cargo rustc --example rust_agent --release --offline -- -C target-cpu=native
+cp -n target/release/examples/rust_agent "$root/eval_cpu"
+```
+
+For example, the 126M seed 42 run in the original study ended at step 335.
+Use each run's own final step from the CSV. Evaluation refuses to overwrite
+an existing report. Cached reports carry the suffix `-cached.json` and
+record the decoder digest independently of the trainer.
+
+```bash
+root=data/scaling-v1
+for suite in rust router; do
+  python3 -m integrations.rust_agent.scaling evaluate "$root" \
+    --binary "$root/rust_agent" --cached-decoder "$root/eval_cpu" \
+    --profile study --model 126m --seed 42 --step 335 --suite "$suite"
+done
+```
+
+### Audit completed results
+
+The following commands run locally on CPU. The JSON report requires every
+planned study milestone, checks metrics and checkpoint metadata, compares
+the objective counts and learning rate of each shared update, and fits
+unigram and bigram baselines on each exact training prefix. Validation
+uses the full held-out split. The archive checks cover lengths and
+metadata only. Omit `--with-edits` to skip the final development reports.
+
+```bash
+root=data/scaling-v1
+python3 -m integrations.rust_agent.scaling compare "$root" --profile study > "$root/study.csv"
+python3 -m integrations.rust_agent.scaling.results "$root" --with-edits > "$root/study-results.json"
+```
 
 ## Recreate from offline inputs
 

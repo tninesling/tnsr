@@ -5,9 +5,9 @@ held-out Rust prediction and executable edits enough to justify its memory
 and inference costs? The first comparison is 126M versus 250M. The 32M,
 64M and 350M models help show where the trend changes.
 
-The [runner and reproduction commands](../integrations/rust_agent/scaling/README.md)
-are local. The hardware sweep and two calibration cells are complete.
-The two-seed quality study and the hour-scale runs have not started.
+The [two-seed results](rust-agent-scaling-results.md) cover all five sizes
+on the same held-out Rust data. The [runner and reproduction commands](../integrations/rust_agent/scaling/README.md)
+use local inputs and checkpoints. The hour-scale runs have not started.
 
 ## Hardware sweep
 

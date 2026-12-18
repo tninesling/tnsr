@@ -30,6 +30,20 @@ class PilotTests(unittest.TestCase):
             self.assertAlmostEqual(group["unigram"], expected)
             self.assertTrue(math.isfinite(group["bigram"]))
 
+    def test_prefix_baselines_exclude_later_training_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            qualify.synthetic(root)
+            scores = baseline.score_prefixes(root, [46, 4, 4])
+            self.assertEqual(list(scores), [4, 46])
+            self.assertEqual(scores[46], baseline.score(root))
+            # The first training example supervises 38, 41, 268 and EOS exactly once.
+            expected = math.log(4 + 51.2) - (math.log(0.1) + math.log(1.1)) / 2
+            self.assertAlmostEqual(scores[4]["validation"]["all"]["unigram"], expected)
+            for invalid in ([], [0], [47]):
+                with self.assertRaises(ValueError):
+                    baseline.score_prefixes(root, invalid)
+
     def test_overfit_uses_one_training_answer_and_preserves_mask(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

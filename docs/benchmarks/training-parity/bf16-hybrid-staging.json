@@ -64,12 +64,12 @@
     },
     "warmup_count": 3,
     "repeats": 64,
-    "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+    "archive": "./target/forty_five_validation/final-driver/initial",
     "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
     "batch_sha256": "e9e8fd3be0a0939896046a6c74a6997c5e686f4db2c140cac76edbdd9b179ca6",
     "worker_paths": [
-      "/home/taylor/code/tnsr/target/bf16-hybrid/baseline-worker",
-      "/home/taylor/code/tnsr/target/release/examples/forty_five_worker"
+      "./target/bf16-hybrid/baseline-worker",
+      "./target/release/examples/forty_five_worker"
     ],
     "worker_hashes": [
       "15d573be275cacf1c91f02033109fed822c97f0491bc2e45e4930fd5027f1c04",
@@ -8845,12 +8845,12 @@
     },
     "warmup_count": 3,
     "repeats": 64,
-    "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+    "archive": "./target/forty_five_validation/final-driver/initial",
     "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
     "batch_sha256": "e9e8fd3be0a0939896046a6c74a6997c5e686f4db2c140cac76edbdd9b179ca6",
     "worker_paths": [
-      "/home/taylor/code/tnsr/target/bf16-hybrid/baseline-worker",
-      "/home/taylor/code/tnsr/target/release/examples/forty_five_worker"
+      "./target/bf16-hybrid/baseline-worker",
+      "./target/release/examples/forty_five_worker"
     ],
     "worker_hashes": [
       "15d573be275cacf1c91f02033109fed822c97f0491bc2e45e4930fd5027f1c04",
@@ -15869,7 +15869,7 @@
     }
   },
   "five_modes": {
-    "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+    "archive": "./target/forty_five_validation/final-driver/initial",
     "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
     "model_source_sha256": "a323b068909c940e60e51823cfd6b3178aa4da74d722e1f8fbae2c6e8bf7c5e2",
     "train_source_sha256": "cefa344f202ea1af4aa61fe5e18a44340c0811d17359ebd2121b1092e99bbe92",
@@ -81872,12 +81872,12 @@
       },
       "warmup_count": 3,
       "repeats": 64,
-      "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+      "archive": "./target/forty_five_validation/final-driver/initial",
       "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
       "batch_sha256": "e9e8fd3be0a0939896046a6c74a6997c5e686f4db2c140cac76edbdd9b179ca6",
       "worker_paths": [
-        "/home/taylor/code/tnsr/target/bf16-hybrid/baseline-worker",
-        "/home/taylor/code/tnsr/target/release/examples/forty_five_worker"
+        "./target/bf16-hybrid/baseline-worker",
+        "./target/release/examples/forty_five_worker"
       ],
       "worker_hashes": [
         "15d573be275cacf1c91f02033109fed822c97f0491bc2e45e4930fd5027f1c04",

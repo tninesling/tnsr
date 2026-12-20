@@ -21,8 +21,9 @@ sys.path.insert(0,str(ROOT/'integrations/transformer_bench'))
 import run as campaign
 import desktop_contexts
 
-PYTHON=Path('/tmp/tnsr-python312-runtime/python/bin/python3.12')
-ENV={'PYTHONPATH':'/home/taylor/code/forty-five/.venv/lib/python3.12/site-packages','OMP_NUM_THREADS':'2','OPENBLAS_NUM_THREADS':'2','MAX_JOBS':'2','TORCHINDUCTOR_COMPILE_THREADS':'2'}
+# Keep the invoking virtual environment, including its interpreter symlink.
+PYTHON=Path(sys.executable)
+ENV={'OMP_NUM_THREADS':'2','OPENBLAS_NUM_THREADS':'2','MAX_JOBS':'2','TORCHINDUCTOR_COMPILE_THREADS':'2'}
 WORKER=ROOT/'integrations/kernel_research/vector_adam_bridge_v3.py'
 
 def sha(path):
@@ -39,23 +40,26 @@ def main():
     parser.add_argument('--qualified',type=Path)
     parser.add_argument('--root-performance-granted',action='store_true')
     args=parser.parse_args()
-    if Path(sys.executable).resolve()!=PYTHON.resolve() or any(os.environ.get(k)!=v for k,v in ENV.items()):
-        raise ValueError('use exact preflight Python/PYTHONPATH/thread2 environment')
+    if any(os.environ.get(k)!=v for k,v in ENV.items()):
+        raise ValueError('set OMP_NUM_THREADS, OPENBLAS_NUM_THREADS, MAX_JOBS and TORCHINDUCTOR_COMPILE_THREADS to 2')
+    environment = dict(ENV, PYTHONPATH=os.environ.get("PYTHONPATH"))
     manifest=args.archive/'manifest.json';snapshot=source_hashes()
     if args.timing:
         if not args.root_performance_granted or args.qualified is None:
             raise ValueError('timing requires source-bound untimed proof and explicit root reservation')
         q=json.loads(args.qualified.read_text())
+        if q['environment'] != environment:
+            raise ValueError('PYTHONPATH or thread settings differ from untimed proof')
         if not q['qualified']or q['timing']or q['source_sha256']!=snapshot or q['archive_manifest_sha256']!=sha(manifest):
             raise ValueError('untimed qualification differs from timing controller/worker/helpers/archive')
     elif args.root_performance_granted:
         raise ValueError('performance grant flag belongs only to timing run')
     if args.output.exists():raise ValueError('fresh output required, preserve failures')
     args.output.mkdir(parents=True)
-    check=subprocess.run([str(PYTHON),'-c','import torch,numpy,json,sys;print(json.dumps(dict(python=sys.executable,torch=torch.__version__,numpy=numpy.__version__)))'],capture_output=True,text=True,check=True,env=os.environ.copy())
+    check=subprocess.run([str(PYTHON),'-c','import torch,numpy,json,sys;print(json.dumps(dict(python=sys.executable,version=sys.version,torch=torch.__version__,numpy=numpy.__version__)))'],capture_output=True,text=True,check=True,env=os.environ.copy())
     if args.timing and json.loads(check.stdout)!=q['python_preflight']:
         raise ValueError('Python/Torch/NumPy version differs from untimed proof')
-    report={'scope':__doc__,'timing':args.timing,'performance_claim':False,'source_sha256':snapshot,'archive_manifest_sha256':sha(manifest),'python_preflight':json.loads(check.stdout),'environment':ENV,'workers':[],'qualified':False,'archive':str(args.archive.resolve()),'desktop_policy':desktop_contexts.POLICY}
+    report={'scope':__doc__,'timing':args.timing,'performance_claim':False,'source_sha256':snapshot,'archive_manifest_sha256':sha(manifest),'python_preflight':json.loads(check.stdout),'environment':environment,'workers':[],'qualified':False,'archive':str(args.archive.resolve()),'desktop_policy':desktop_contexts.POLICY}
     report_file=args.output/'report.json'
     save=lambda:report_file.write_text(json.dumps(report,indent=2)+'\n')
     save()

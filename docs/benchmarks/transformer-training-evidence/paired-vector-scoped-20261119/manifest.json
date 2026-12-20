@@ -20,8 +20,8 @@
     "sha256": "59d00140c1e54ef1ac81fbf54dbbe25de201b8d1c773a78cd063ea7ae630078a"
   },
   "gpu-leaf/launch-attestation.json": {
-    "bytes": 1077,
-    "sha256": "51a80ab22929282ef741679a1367f07bca0e44b6e7a984c9d6ecf34e70925137"
+    "bytes": 1035,
+    "sha256": "7b1dd7c1e4f058d7b15b8c95851fa9688c171896aff7e7d6e8ffe7ee731d1201"
   },
   "gpu-leaf/len1048576-resources.json": {
     "bytes": 812,

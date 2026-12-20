@@ -11789,7 +11789,7 @@
     ],
     "gpu_after": {
       "gpu": "NVIDIA GeForce RTX 4080, 7, 1355, 2505, 38.94",
-      "compute_processes": "3242048, /home/taylor/code/forty-five/.venv/bin/python, 368"
+      "compute_processes": "3242048, ../forty-five/.venv/bin/python, 368"
     }
   },
   "model_compute_probe": {
@@ -44777,7 +44777,7 @@
       },
       "warmup_count": 5,
       "repeats": 20,
-      "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+      "archive": "./target/forty_five_validation/final-driver/initial",
       "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
       "batch_sha256": "b90ab61b9b830d7132a559d8f1c033f9b45dd917fcbbd69f9f1015c7694886ac",
       "worker_paths": [

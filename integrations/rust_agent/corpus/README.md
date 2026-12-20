@@ -7,7 +7,7 @@ disk or network request is needed.
 
 ```sh
 python3 -m integrations.rust_agent.corpus \
-  --router /home/taylor/code/router --output data/pilot \
+  --router "${ROUTER_REPO:-../router}" --output data/pilot \
   --max-bytes 24576 --sequence 64 --vocab-size 512 --validation-percent 20
 python3 -m unittest integrations.rust_agent.corpus.test_corpus integrations.rust_agent.test_contracts
 ```

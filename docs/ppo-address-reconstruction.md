@@ -94,7 +94,7 @@ bitwise-equality result is not a full-model bitwise-equivalence claim.
   verified before and after measurement.
 
 The [compact evidence](benchmarks/ppo-address-reconstruction.json) points to
-`/home/taylor/code/tnsr-benchmarks/results/ppo-index-reconstruct-20261030/`.
+`../tnsr-benchmarks/results/ppo-index-reconstruct-20261030/`.
 That directory retains raw matched measurements, numerical checkpoints,
 source fingerprints, frozen candidate/probe binaries, complete probe outputs,
 drivers, GPU audits, Nsight traces and regression-test output. The prior

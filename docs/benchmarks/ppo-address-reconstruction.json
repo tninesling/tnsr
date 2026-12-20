@@ -1,7 +1,7 @@
 {
   "status": "complete",
   "baseline": "Previously retained K32 staging compiler",
-  "raw_report": "/home/taylor/code/tnsr-benchmarks/results/ppo-index-reconstruct-20261030/report.json",
+  "raw_report": "../tnsr-benchmarks/results/ppo-index-reconstruct-20261030/report.json",
   "production_files_changed": [
     "src/tile/index_egraph.rs"
   ],

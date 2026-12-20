@@ -1,9 +1,8 @@
 """Build the local Rust research report from audited checkpoints."""
 import argparse
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 import textwrap
-from zoneinfo import ZoneInfo
 
 from .analysis import collect, examples
 from .graphics import (Book, NAMES, INK, JADE, BLUE, MUTED, ORANGE, FINE, MINT, WHITE, PALE,
@@ -11,8 +10,8 @@ from .graphics import (Book, NAMES, INK, JADE, BLUE, MUTED, ORANGE, FINE, MINT, 
 from .tasks import GROUPS, GOALS
 
 
-def local(ts):
-    return datetime.fromtimestamp(ts, ZoneInfo("America/Chicago")).strftime("%H:%M")
+def utc_time(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%H:%M")
 
 
 def cover(b, data, final):
@@ -21,7 +20,7 @@ def cover(b, data, final):
     hard = final["challenge"]["all"]
     variant = final["transfer"]["all"]
     model = final["path"].split("/")[0].split("-")[1].upper()
-    b.para(50, 155, f"One local 16 GB GPU. Two model sizes. The selected {model} checkpoint was "
+    b.para(50, 155, f"Two model sizes. The selected {model} checkpoint was "
            "trained from scratch to fill in short Rust function bodies.", 565, 16, 22, WHITE)
     for x, score, label in [(50, test, "Main benchmark"), (268, variant, "Expanded templates"), (481, hard, "Handwritten")]:
         b.text(x, 274, f"{percent(score):.1f}%", 43, MINT, "bold")
@@ -305,9 +304,9 @@ def close(b,data,final):
     total=sum(r["points"][-1]["rows"] for r in data["runs"])
     targets=sum(r["points"][-1]["targets"] for r in data["runs"])
     overhead=sum(r["wall"]-r["points"][-1]["seconds"] for r in data["runs"])
-    b.label(50,248,"Compute ledger    /    Central time")
+    b.label(50,248,"Compute ledger    /    UTC")
     for i,(name,value) in enumerate([
-        ("First pilot to primary comparisons", f"{local(data['runs'][0]['start'])} to {local(data['finished'])}"),
+        ("First pilot to primary comparisons", f"{utc_time(data['runs'][0]['start'])} to {utc_time(data['finished'])}"),
         ("All training stages", f"{total:,} examples   /   {targets:,} targets"),
         ("Supervised share of 128 positions", f"{100*targets/(128*total):.1f}%"),
         ("Trainer setup, validation and checkpoint overhead",clock(overhead)),
@@ -347,7 +346,9 @@ def render_report(root, data, path, preview=False, records=None):
     final = data["selected"]
     if records is None:
         records = [examples(root,final["path"],s) for s in ("test","challenge")]
-    b = Book(path,preview,7 + int("paired" in data) + int("sensitivity" in data))
+    finished = datetime.fromtimestamp(data["finished"], timezone.utc)
+    b = Book(path, preview, 7 + int("paired" in data) + int("sensitivity" in data),
+             run_date=finished.strftime("%Y-%m-%d UTC"))
     cover(b,data,final)
     benchmark(b,final)
     pilots(b,data)

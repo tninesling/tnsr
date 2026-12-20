@@ -13,9 +13,9 @@
   },
   "retained_worker_sha256": "17a2a3d0ccc1c7493268859f5788c64467ad4bfc7357e12bbe6915976e6902fa",
   "cached_driver_code": {
-    "cache": "/home/taylor/code/tnsr-benchmarks/results/ppo-index-reconstruct-20261030/m64-pair0/cache/candidate/cuda/7/3/57cfcdbdb41810",
+    "cache": "../tnsr-benchmarks/results/ppo-index-reconstruct-20261030/m64-pair0/cache/candidate/cuda/7/3/57cfcdbdb41810",
     "cache_sha256": "b9b8ad46b9a0ba7625c9df601e1da74b5d4eb2e443c88fd001f51d5428f17a86",
-    "embedded_ptx": "/home/taylor/code/tnsr-benchmarks/results/ppo-dense-canonical-20261030/profiles/m64-baseline/program/micro-64-clip-3e4ccccd.ptx",
+    "embedded_ptx": "../tnsr-benchmarks/results/ppo-dense-canonical-20261030/profiles/m64-baseline/program/micro-64-clip-3e4ccccd.ptx",
     "embedded_ptx_offset": 58,
     "embedded_ptx_bytes": 926856,
     "embedded_ptx_sha256": "69e4f6361c24a9b0a7e25e27d9f9f59f689f1ca437eeb7b1b259e546b3cb2242",
@@ -695,7 +695,7 @@
   "old_padding_comparison": [
     {
       "label": "contiguous",
-      "source": "/home/taylor/code/tnsr-benchmarks/results/ppo-staging-k-20261029/layout-screen-resident/m64-pair0/cache/contiguous/cuda/b/d/7e467456cc3d0d",
+      "source": "../tnsr-benchmarks/results/ppo-staging-k-20261029/layout-screen-resident/m64-pair0/cache/contiguous/cuda/b/d/7e467456cc3d0d",
       "source_sha256": "45ffeb0bda8a7aec7eb5dfee7e92981874cfd65e575b77f98c5b7e4fc69e131b",
       "elf_offset": 905630,
       "elf_sha256": "a723e536349a4e8817b894bf7194ca49b14c0dc50ff3c6e9f6c7c41e65681c40",
@@ -703,7 +703,7 @@
     },
     {
       "label": "padded",
-      "source": "/home/taylor/code/tnsr-benchmarks/results/ppo-staging-k-20261029/layout-screen-resident/m64-pair0/cache/padded/cuda/9/2/a15623eacb38e7",
+      "source": "../tnsr-benchmarks/results/ppo-staging-k-20261029/layout-screen-resident/m64-pair0/cache/padded/cuda/9/2/a15623eacb38e7",
       "source_sha256": "5aadc784cbdfee636acdd9ec781f86a73831546b337159119246e48454b00462",
       "elf_offset": 905630,
       "elf_sha256": "bdfc010b15ee2552b90f8a462a5ca1575b0aa98445d3376b6a2f18cb9ea0394b",

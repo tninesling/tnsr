@@ -656,10 +656,10 @@
     }
   ],
   "environment": {
-    "python": "/tmp/tnsr-python312-runtime/python/bin/python3.12",
+    "python": "python3.12",
     "driver": "595.99.02",
-    "CC": "/home/taylor/code/tnsr/target/recovery-environment-20261119/build-tools/cc",
-    "CXX": "/home/taylor/code/tnsr/target/recovery-environment-20261119/build-tools/cxx",
+    "CC": "./target/recovery-environment-20261119/build-tools/cc",
+    "CXX": "./target/recovery-environment-20261119/build-tools/cxx",
     "torch": "2.11.0+cu130",
     "numpy": "2.4.3",
     "prior_attempt": "target/recovery-nn-performance-v1/campaign-w512_s512_b32/report.json",

@@ -156,7 +156,7 @@ Reproduce with:
 
 ```bash
 cargo build --release --features cuda --example mixed_graph_probe
-/home/taylor/code/forty-five/.venv/bin/python \
+python3 \
   integrations/forty_five/profile_mixed_graph.py \
   --worker target/release/examples/mixed_graph_probe \
   --output target/forty_five_mixed_graph/reproduce

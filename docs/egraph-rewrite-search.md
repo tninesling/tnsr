@@ -115,7 +115,10 @@ Artifacts under `docs/benchmarks/`:
 - `rewrite-search-accept-{cpu,cuda}.jsonl`: independent reversed-order runs.
 - `rewrite-search-summary.json`: acceptance checks, exceptions and data hashes.
 
-Reproduce the search and its acceptance summary:
+The JSONL `device` field defaults to the backend name. Pass `--device-label`
+with the measured processor or GPU model to record hardware for a comparison.
+
+To reproduce the search and its acceptance summary, run the following commands.
 
 ```sh
 cargo run --release --features cuda --example rewrite_search -- \

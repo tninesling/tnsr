@@ -4,7 +4,7 @@
     "baseline": "17a2a3d0ccc1c7493268859f5788c64467ad4bfc7357e12bbe6915976e6902fa",
     "candidate": "faf8fcaeec3d49b6c568744a8fe36672218f20a9c6ffd55d1a4f9b4f10529df9"
   },
-  "raw_report": "/home/taylor/code/tnsr-benchmarks/results/ppo-parallel-confirm-20261030/report.json",
+  "raw_report": "../tnsr-benchmarks/results/ppo-parallel-confirm-20261030/report.json",
   "groups": [
     {
       "variant": "combined",

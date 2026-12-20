@@ -19,11 +19,11 @@ The current `MatMulPrecision::StrictF32` selects scalar F32 accumulation and
 disables TF32. Its documentation promises increasing-K scalar accumulation.
 The register lowering additionally comments that each product is multiplied
 then added separately. It calls `Inst::mul_f32` and `Inst::add_f32` in that order.
-See [policy selection](/home/taylor/code/tnsr/src/tile/matmul_schedule.rs:7),
-[register lowering](/home/taylor/code/tnsr/src/ptx/graph/matmul.rs:201), and
-[small scalar lowering](/home/taylor/code/tnsr/src/ptx/graph.rs:1212).
+See [policy selection](../../src/tile/matmul_schedule.rs#L7),
+[register lowering](../../src/ptx/graph/matmul.rs#L201), and
+[small scalar lowering](../../src/ptx/graph.rs#L1212).
 
-However, [F32 code generation](/home/taylor/code/tnsr/src/ptx/codegen.rs:419)
+However, [F32 code generation](../../src/ptx/codegen.rs#L419)
 emits `mul.f32` and `add.f32`, without explicit rounding modifiers. The module
 is passed directly to the CUDA driver with `load_module(Ptx::from_src(...))`;
 this call site specifies no option disabling contraction. NVIDIA documents
@@ -48,14 +48,14 @@ potential speedup from replacing already-contracted code with explicit FMA.
 ## Existing tests do not close this gap
 
 `ptx_strict_matmul_preserves_rounded_products_and_k_order` in
-[ptx_transformer.rs](/home/taylor/code/tnsr/tests/ptx_transformer.rs:1410)
+[ptx_transformer.rs](../../tests/ptx_transformer.rs#L1410)
 uses M=17, N=19, K=65. The register tile requires M>=128, N>=256, K>=128, so
 that test does not exercise the hot register path. Its near-one factors also
 alternate with an exact negative product: each non-exact product starts from
 a zero accumulator, allowing fused and separate accumulation to agree.
 
 The large-shape cancellation test in
-[matmul_register_ordered.rs](/home/taylor/code/tnsr/tests/matmul_register_ordered.rs:129)
+[matmul_register_ordered.rs](../../tests/matmul_register_ordered.rs#L129)
 uses a left operand of one. Its products are exact, so it tests accumulation
 order but cannot distinguish product rounding from FMA. The general register
 test uses a tolerant CPU f64 dot product. The nonfinite test checks NaN and
@@ -94,8 +94,8 @@ for complete models; it does not replace this arithmetic-contract test.
 
 The benchmark's `strict-f32` label currently means F32 contractions/storage with
 TF32 and BF16 disabled; it does **not** specify separately rounded products or
-a common reduction tree across frameworks. See the sibling
-[PPO protocol](/home/taylor/code/tnsr-benchmarks/docs/ppo.md:5).
+a common reduction tree across frameworks. See the PPO protocol in the sibling
+`tnsr-benchmarks` repository at `docs/ppo.md`.
 
 | Adapter | Verified local controls | What is not established |
 | --- | --- | --- |

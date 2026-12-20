@@ -13,7 +13,7 @@
   },
   "inference": {
     "shared-inference": {
-      "source": "/home/taylor/code/forty-five/models/v8.4.onnx",
+      "source": "../forty-five/models/v8.4.onnx",
       "source_sha256": "3bf8cbb5dbba1ecec8d22d0492b4afb5e2e2c017c628ff9f47c4b379c6fa1d85",
       "torch_version": "2.11.0+cu130",
       "batch_size": 7,
@@ -33,7 +33,7 @@
       }
     },
     "separate-inference": {
-      "source": "/home/taylor/code/forty-five/checkpoints/v9-2x2-20261004/width-256-separate/best.pt",
+      "source": "../forty-five/checkpoints/v9-2x2-20261004/width-256-separate/best.pt",
       "source_sha256": "3daae76ac6f58e70b0aa25487c3f39a93f7c1a386f101f3a01e436f735cd2463",
       "torch_version": "2.11.0+cu130",
       "batch_size": 7,
@@ -50,7 +50,7 @@
   },
   "models": {
     "graph-tree-shared-parity": {
-      "source": "/home/taylor/code/forty-five/models/v8.4.onnx",
+      "source": "../forty-five/models/v8.4.onnx",
       "torch_version": "2.11.0+cu130",
       "separate_critic": false,
       "backends": {
@@ -117,7 +117,7 @@
       }
     },
     "graph-tree-separate-parity": {
-      "source": "/home/taylor/code/forty-five/checkpoints/v9-2x2-20261004/width-256-separate/best.pt",
+      "source": "../forty-five/checkpoints/v9-2x2-20261004/width-256-separate/best.pt",
       "torch_version": "2.11.0+cu130",
       "separate_critic": true,
       "backends": {
@@ -184,7 +184,7 @@
       }
     },
     "plain-strict-shared-parity": {
-      "source": "/home/taylor/code/forty-five/models/v8.4.onnx",
+      "source": "../forty-five/models/v8.4.onnx",
       "torch_version": "2.11.0+cu130",
       "separate_critic": false,
       "backends": {
@@ -235,7 +235,7 @@
   },
   "benchmarks": {
     "8": {
-      "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+      "archive": "./target/forty_five_validation/final-driver/initial",
       "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
       "model_source_sha256": "a323b068909c940e60e51823cfd6b3178aa4da74d722e1f8fbae2c6e8bf7c5e2",
       "train_source_sha256": "f9da8b9d4b791efc2ca53222b76369ee8310260161030ada84d962591f941095",
@@ -707,7 +707,7 @@
       "worker_sha256": "ec3516ea8ec90e8ddf023cced428b276f220fcd32188a3ff5931a697925a5b6e"
     },
     "64": {
-      "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+      "archive": "./target/forty_five_validation/final-driver/initial",
       "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
       "model_source_sha256": "a323b068909c940e60e51823cfd6b3178aa4da74d722e1f8fbae2c6e8bf7c5e2",
       "train_source_sha256": "f9da8b9d4b791efc2ca53222b76369ee8310260161030ada84d962591f941095",

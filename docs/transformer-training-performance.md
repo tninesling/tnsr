@@ -230,11 +230,14 @@ and the fixed gates while testing any replacement.
 
 ## Reproduction
 
-Use a CUDA-visible host and a Python environment with the recorded PyTorch
-2.11.0+cu130 and NumPy 2.4.3. On the measured host, the working interpreter was
-`/home/taylor/.local/share/uv/python/cpython-3.12-linux-x86_64-gnu/bin/python3.12`
-with `PYTHONPATH=/home/taylor/code/forty-five/.venv/lib/python3.12/site-packages`;
-use that interpreter in place of `python3` below on this host. The runner records
+Use a CUDA-visible host and activate a Python 3.12 environment with the recorded
+PyTorch 2.11.0+cu130 and NumPy 2.4.3. The vector Adam campaign controllers
+launch workers with the active Python interpreter. Use the same interpreter,
+`PYTHONPATH` and library versions for qualification and timing. Set
+`OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MAX_JOBS` and
+`TORCHINDUCTOR_COMPILE_THREADS` to `2` for those campaigns.
+
+The runner records
 binary/source/fixture hashes, reverses worker
 order, checks for foreign compute processes, and saves failures as well as wins.
 Output directories must be fresh.

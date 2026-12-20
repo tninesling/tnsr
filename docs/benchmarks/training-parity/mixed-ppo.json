@@ -12,7 +12,7 @@
     "Recorded throughput/calibration worker predates the final preparation/destruction gate fix; generated kernels and update arithmetic are unchanged. Final shared-stream capture regressions pass separately."
   ],
   "all_modes": {
-    "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+    "archive": "./target/forty_five_validation/final-driver/initial",
     "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
     "model_source_sha256": "a323b068909c940e60e51823cfd6b3178aa4da74d722e1f8fbae2c6e8bf7c5e2",
     "train_source_sha256": "2956fee24b233fc808afdedeae56db242c8d046701bd201b5747d3cc1fc17582",
@@ -2676,12 +2676,12 @@
     },
     "warmup_count": 3,
     "repeats": 64,
-    "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+    "archive": "./target/forty_five_validation/final-driver/initial",
     "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
     "batch_sha256": "e9e8fd3be0a0939896046a6c74a6997c5e686f4db2c140cac76edbdd9b179ca6",
     "worker_paths": [
-      "/home/taylor/code/tnsr/target/forty_five_mixed_ppo/final-all-modes/worker",
-      "/home/taylor/code/tnsr/target/release/examples/forty_five_worker"
+      "./target/forty_five_mixed_ppo/final-all-modes/worker",
+      "./target/release/examples/forty_five_worker"
     ],
     "worker_hashes": [
       "e500acf7ae3fa4f7685a470afa2e88e3d0aef64b9176a1d202eb3293df94028a",
@@ -11457,12 +11457,12 @@
     },
     "warmup_count": 3,
     "repeats": 48,
-    "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+    "archive": "./target/forty_five_validation/final-driver/initial",
     "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
     "batch_sha256": "b90ab61b9b830d7132a559d8f1c033f9b45dd917fcbbd69f9f1015c7694886ac",
     "worker_paths": [
-      "/home/taylor/code/tnsr/target/release/examples/forty_five_worker",
-      "/home/taylor/code/tnsr/target/forty_five_mixed_ppo/serial-bf16-unsplit/worker-1"
+      "./target/release/examples/forty_five_worker",
+      "./target/forty_five_mixed_ppo/serial-bf16-unsplit/worker-1"
     ],
     "worker_hashes": [
       "e500acf7ae3fa4f7685a470afa2e88e3d0aef64b9176a1d202eb3293df94028a",
@@ -18158,12 +18158,12 @@
     },
     "warmup_count": 3,
     "repeats": 64,
-    "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+    "archive": "./target/forty_five_validation/final-driver/initial",
     "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
     "batch_sha256": "e9e8fd3be0a0939896046a6c74a6997c5e686f4db2c140cac76edbdd9b179ca6",
     "worker_paths": [
-      "/home/taylor/code/tnsr/target/forty_five_mixed_ppo/final-all-modes/worker",
-      "/home/taylor/code/tnsr/target/release/examples/forty_five_worker"
+      "./target/forty_five_mixed_ppo/final-all-modes/worker",
+      "./target/release/examples/forty_five_worker"
     ],
     "worker_hashes": [
       "e500acf7ae3fa4f7685a470afa2e88e3d0aef64b9176a1d202eb3293df94028a",
@@ -48314,7 +48314,7 @@
     }
   },
   "rollout_smoke": {
-    "source": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+    "source": "./target/forty_five_validation/final-driver/initial",
     "backend": "cuda",
     "seed": 17,
     "separate_critic": false,
@@ -48509,7 +48509,7 @@
         },
         "cuda_parameter_upload_bytes_lower_bound": 24079680,
         "cuda_gradient_download_bytes_lower_bound": 0,
-        "checkpoint": "/home/taylor/code/tnsr/target/forty_five_mixed_ppo/final-rollout-smoke/update-0001",
+        "checkpoint": "./target/forty_five_mixed_ppo/final-rollout-smoke/update-0001",
         "checkpoint_parity": {
           "logits_max_absolute_error": 1.1444091796875e-05,
           "values_max_absolute_error": 5.960464477539062e-07,
@@ -48524,7 +48524,7 @@
     "transfer_accounting": "training payload lower bounds; excludes observations, inference, archive saves and diagnostics",
     "arguments": {
       "source": "target/forty_five_validation/final-driver/initial",
-      "forty_five_root": "/home/taylor/code/forty-five",
+      "forty_five_root": "../forty-five",
       "worker": "target/release/examples/forty_five_worker",
       "output": "target/forty_five_mixed_ppo/final-rollout-smoke",
       "backend": "cuda",
@@ -48575,7 +48575,7 @@
       "early_termination_rate": 0.0
     },
     "pytorch_evaluation_seconds": 5.400409252004465,
-    "pytorch_checkpoint": "/home/taylor/code/tnsr/target/forty_five_mixed_ppo/final-rollout-smoke/final.pt",
+    "pytorch_checkpoint": "./target/forty_five_mixed_ppo/final-rollout-smoke/final.pt",
     "worker_io": {
       "infer": {
         "requests": 226,
@@ -48630,12 +48630,12 @@
     },
     "warmup_count": 3,
     "repeats": 12,
-    "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+    "archive": "./target/forty_five_validation/final-driver/initial",
     "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
     "batch_sha256": "b90ab61b9b830d7132a559d8f1c033f9b45dd917fcbbd69f9f1015c7694886ac",
     "worker_paths": [
-      "/home/taylor/code/tnsr/target/forty_five_mixed_ppo/paired-typed-loads/worker-1",
-      "/home/taylor/code/tnsr/target/release/examples/forty_five_worker"
+      "./target/forty_five_mixed_ppo/paired-typed-loads/worker-1",
+      "./target/release/examples/forty_five_worker"
     ],
     "worker_hashes": [
       "cac6efd9741fb2595f7e43895736e92fe54f5d9f6ddedab204d58f4da278f030",

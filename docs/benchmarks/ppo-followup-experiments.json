@@ -1,11 +1,11 @@
 {
   "status": "complete",
   "decision": "No experimental compiler changes retained",
-  "baseline": "/home/taylor/code/tnsr-benchmarks/results/ppo-index-reconstruct-20261030/report.json",
+  "baseline": "../tnsr-benchmarks/results/ppo-index-reconstruct-20261030/report.json",
   "formal_experiments": [
     {
       "name": "copy-elision-only",
-      "report": "/home/taylor/code/tnsr-benchmarks/results/ppo-dense-views-20261030/report.json",
+      "report": "../tnsr-benchmarks/results/ppo-dense-views-20261030/report.json",
       "source_hashes": {
         "Cargo.toml": "0902b4f20d2c5856d6dee285ea228398fe3c0f12cedbcedad127f95209c664fd",
         "Cargo.lock": "abca03b106480414683a4ec7996ce72224533f0952957f68f1903ddc609bcc50",
@@ -138,7 +138,7 @@
     },
     {
       "name": "canonical-dense-alias",
-      "report": "/home/taylor/code/tnsr-benchmarks/results/ppo-dense-canonical-20261030/report.json",
+      "report": "../tnsr-benchmarks/results/ppo-dense-canonical-20261030/report.json",
       "source_hashes": {
         "Cargo.toml": "0902b4f20d2c5856d6dee285ea228398fe3c0f12cedbcedad127f95209c664fd",
         "Cargo.lock": "abca03b106480414683a4ec7996ce72224533f0952957f68f1903ddc609bcc50",

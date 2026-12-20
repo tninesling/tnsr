@@ -45,10 +45,11 @@ def clock(seconds):
 
 
 class Book:
-    def __init__(self, path, preview=False, pages=7):
+    def __init__(self, path, preview=False, pages=7, *, run_date):
+        self.run_date = run_date
         setup()
         self.c = Canvas(str(path), pagesize=(W, H), pageCompression=1)
-        self.c.setTitle("Rust overnight | RTX 4080 field report")
+        self.c.setTitle("Rust overnight | Training report")
         self.c.setAuthor("tnsr local experiments")
         self.p = 0
         self.pages = pages
@@ -105,7 +106,7 @@ class Book:
         self.rect(50, 35, 8, 16, color)
         self.text(66, 49, "tnsr", 18, WHITE if dark else INK, "bold")
         self.label(126, 48, "Rust    /    " + title, color)
-        self.text(670, 48, "RTX 4080     /     18 DEC 2026", 10, color, "code", True)
+        self.text(670, 48, f"RUST     /     {self.run_date}", 10, color, "code", True)
         self.line(50, 67, 670, 67, MUTED if dark else FINE)
         self.text(50, 119, headline, 35, WHITE if dark else INK, "bold", limit=620)
         self.line(50, 902, 670, 902)

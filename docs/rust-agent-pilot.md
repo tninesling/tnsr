@@ -77,7 +77,7 @@ with `inspect` if the inventory differs.
 ```bash
 cargo build --release --features cuda --example rust_agent
 agent=target/release/examples/rust_agent
-python3 -m integrations.rust_agent.corpus --router /home/taylor/code/router \
+python3 -m integrations.rust_agent.corpus --router "${ROUTER_REPO:-../router}" \
   --output data/small --max-bytes 24576 --sequence 64 --vocab-size 512 --validation-percent 20
 python3 -m integrations.rust_agent.overfit "$agent" data/small data/repeat --row train-29 --steps 1024
 
@@ -86,7 +86,7 @@ for variant in original balanced; do
   if [[ $variant == balanced ]]; then extra=(--balance-rows 2); fi
   dataset=data/pilot-$variant
   run=data/run-$variant
-  python3 -m integrations.rust_agent.corpus --router /home/taylor/code/router \
+  python3 -m integrations.rust_agent.corpus --router "${ROUTER_REPO:-../router}" \
     --output "$dataset" --max-bytes 1048576 --fit-bytes 2097152 --sequence 1024 \
     --vocab-size 16384 --validation-percent 20 "${extra[@]}"
   "$agent" inspect "$dataset"

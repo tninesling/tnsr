@@ -106,6 +106,6 @@ breakdown. No new throughput gain is claimed.
 
 Raw cubins, SASS listings, extraction manifests and profiler diagnostics are
 preserved with SHA256 verification under
-`/home/taylor/code/tnsr-benchmarks/results/ppo-gemm-research-20261030/`.
+`../tnsr-benchmarks/results/ppo-gemm-research-20261030/`.
 Original `/tmp/ppo-gemm-research/` paths in the individual reports identify where
 the investigation ran; the preserved copies provide durable evidence.

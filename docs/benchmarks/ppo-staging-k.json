@@ -1,8 +1,8 @@
 {
   "status": "complete",
   "change": "Strict-F32 register-tiled GEMM staging K16 to K32 when shared-memory budgets permit; legacy K16 fallback retained",
-  "baseline_report": "/home/taylor/code/tnsr-benchmarks/docs/reports/2026-10-29-ppo-refresh/README.md",
-  "raw_report": "/home/taylor/code/tnsr-benchmarks/results/ppo-staging-k-20261029/report.json",
+  "baseline_report": "../tnsr-benchmarks/docs/reports/2026-10-29-ppo-refresh/README.md",
+  "raw_report": "../tnsr-benchmarks/results/ppo-staging-k-20261029/report.json",
   "changed_compiler_files": [
     "src/tile/layout.rs",
     "src/tile/matmul_schedule.rs"

@@ -6,7 +6,7 @@
   "notes": "Two excluded warmups and ten interleaved samples per case on RTX 4080 with existing GPU jobs untouched. CUDA tests, benchmarks, checkpoint validation and profiles run sequentially. Traces contain three updates including initialization; their counts are amortized, not warm upload counts. Materialized bytes sum logical value sizes, not measured DRAM traffic or peak VRAM. Baseline materialization worker is the baseline source plus the same optional byte counters, with no arithmetic changes.",
   "paired": {
     "strict-micro8": {
-      "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+      "archive": "./target/forty_five_validation/final-driver/initial",
       "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
       "model_source_sha256": "e78ea90e3d48c6db68aaefdcbb1b40f97891c1e55d22f227ef9a847e086b12cb",
       "train_source_sha256": "1f2452ed028d54dab9f85fdc7eddb05acac572bac24ecdda77525d59a45ce827",
@@ -634,7 +634,7 @@
       "worker_sha256": "58e82cd684b633a5ec6ce68747b1a19b7448006f507680331ad5b0af9a8f9f1e"
     },
     "strict-micro64": {
-      "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+      "archive": "./target/forty_five_validation/final-driver/initial",
       "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
       "model_source_sha256": "e78ea90e3d48c6db68aaefdcbb1b40f97891c1e55d22f227ef9a847e086b12cb",
       "train_source_sha256": "1f2452ed028d54dab9f85fdc7eddb05acac572bac24ecdda77525d59a45ce827",
@@ -1262,7 +1262,7 @@
       "worker_sha256": "58e82cd684b633a5ec6ce68747b1a19b7448006f507680331ad5b0af9a8f9f1e"
     },
     "tree-micro8": {
-      "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+      "archive": "./target/forty_five_validation/final-driver/initial",
       "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
       "model_source_sha256": "e78ea90e3d48c6db68aaefdcbb1b40f97891c1e55d22f227ef9a847e086b12cb",
       "train_source_sha256": "1f2452ed028d54dab9f85fdc7eddb05acac572bac24ecdda77525d59a45ce827",
@@ -1890,7 +1890,7 @@
       "worker_sha256": "58e82cd684b633a5ec6ce68747b1a19b7448006f507680331ad5b0af9a8f9f1e"
     },
     "tree-micro64": {
-      "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+      "archive": "./target/forty_five_validation/final-driver/initial",
       "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
       "model_source_sha256": "e78ea90e3d48c6db68aaefdcbb1b40f97891c1e55d22f227ef9a847e086b12cb",
       "train_source_sha256": "1f2452ed028d54dab9f85fdc7eddb05acac572bac24ecdda77525d59a45ce827",
@@ -2520,7 +2520,7 @@
   },
   "correctness": {
     "strict-shared": {
-      "source": "/home/taylor/code/forty-five/models/v8.4.onnx",
+      "source": "../forty-five/models/v8.4.onnx",
       "torch_version": "2.11.0+cu130",
       "separate_critic": false,
       "backends": {
@@ -2568,7 +2568,7 @@
       "full_report_sha256": "103373d0d3df21243f7542a9abe710af899ab156f977f62b511d36b4ac855038"
     },
     "strict-separate": {
-      "source": "/home/taylor/code/forty-five/checkpoints/v9-2x2-20261004/width-256-separate/best.pt",
+      "source": "../forty-five/checkpoints/v9-2x2-20261004/width-256-separate/best.pt",
       "torch_version": "2.11.0+cu130",
       "separate_critic": true,
       "backends": {
@@ -2616,7 +2616,7 @@
       "full_report_sha256": "220f69cb662c09ac3e49dfdc8104b5b26868fa488a0ff217b904eaf584e5e6d7"
     },
     "tree-shared": {
-      "source": "/home/taylor/code/forty-five/models/v8.4.onnx",
+      "source": "../forty-five/models/v8.4.onnx",
       "torch_version": "2.11.0+cu130",
       "separate_critic": false,
       "backends": {
@@ -2664,7 +2664,7 @@
       "full_report_sha256": "2904facbb1de1418a743501968511789bce59c0bc772b1f83b260b0b120749d4"
     },
     "tree-separate": {
-      "source": "/home/taylor/code/forty-five/checkpoints/v9-2x2-20261004/width-256-separate/best.pt",
+      "source": "../forty-five/checkpoints/v9-2x2-20261004/width-256-separate/best.pt",
       "torch_version": "2.11.0+cu130",
       "separate_critic": true,
       "backends": {

@@ -16,7 +16,7 @@
     "baseline-worker": "a39a0d17ad424565c5a0808d5dee6661b54b4d3cbd8776430180c8b14314432f",
     "candidate-worker": "f018c75cf603b965f07ed08ba6d9f1992c695c79242f7389520bc7cf97260b10"
   },
-  "gpu_sweep_before": "NVIDIA GeForce RTX 4080, 79 %, 9230 MiB, 2760 MHz, 194.00 W\n379046, /home/taylor/code/forty-five/.venv/bin/python, 8196 MiB\n",
+  "gpu_sweep_before": "NVIDIA GeForce RTX 4080, 79 %, 9230 MiB, 2760 MHz, 194.00 W\n379046, ../forty-five/.venv/bin/python, 8196 MiB\n",
   "counter_limit": "Nsight Compute ERR_NVGPUCTRPERM; sudo -n requires a password. No driver settings changed.",
   "limits": [
     "Concurrent forty-five training process PID379046 remained untouched and active during this batch.",
@@ -15105,12 +15105,12 @@
     },
     "warmup_count": 3,
     "repeats": 16,
-    "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+    "archive": "./target/forty_five_validation/final-driver/initial",
     "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
     "batch_sha256": "e9e8fd3be0a0939896046a6c74a6997c5e686f4db2c140cac76edbdd9b179ca6",
     "worker_paths": [
-      "/home/taylor/code/tnsr/target/bf16-gemm-tuning/baseline-worker",
-      "/home/taylor/code/tnsr/target/bf16-gemm-tuning/candidate-worker"
+      "./target/bf16-gemm-tuning/baseline-worker",
+      "./target/bf16-gemm-tuning/candidate-worker"
     ],
     "worker_hashes": [
       "a39a0d17ad424565c5a0808d5dee6661b54b4d3cbd8776430180c8b14314432f",
@@ -56794,12 +56794,12 @@
     },
     "warmup_count": 3,
     "repeats": 64,
-    "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+    "archive": "./target/forty_five_validation/final-driver/initial",
     "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
     "batch_sha256": "e9e8fd3be0a0939896046a6c74a6997c5e686f4db2c140cac76edbdd9b179ca6",
     "worker_paths": [
-      "/home/taylor/code/tnsr/target/bf16-gemm-tuning/baseline-worker",
-      "/home/taylor/code/tnsr/target/bf16-gemm-tuning/candidate-worker"
+      "./target/bf16-gemm-tuning/baseline-worker",
+      "./target/bf16-gemm-tuning/candidate-worker"
     ],
     "worker_hashes": [
       "a39a0d17ad424565c5a0808d5dee6661b54b4d3cbd8776430180c8b14314432f",

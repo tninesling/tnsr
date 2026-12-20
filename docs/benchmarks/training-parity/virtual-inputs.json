@@ -11,7 +11,7 @@
   },
   "models": {
     "graph-tree-shared-parity": {
-      "source": "/home/taylor/code/forty-five/models/v8.4.onnx",
+      "source": "../forty-five/models/v8.4.onnx",
       "torch_version": "2.11.0+cu130",
       "separate_critic": false,
       "backends": {
@@ -78,7 +78,7 @@
       }
     },
     "graph-tree-separate-parity": {
-      "source": "/home/taylor/code/forty-five/checkpoints/v9-2x2-20261004/width-256-separate/best.pt",
+      "source": "../forty-five/checkpoints/v9-2x2-20261004/width-256-separate/best.pt",
       "torch_version": "2.11.0+cu130",
       "separate_critic": true,
       "backends": {
@@ -145,7 +145,7 @@
       }
     },
     "plain-strict-shared-parity": {
-      "source": "/home/taylor/code/forty-five/models/v8.4.onnx",
+      "source": "../forty-five/models/v8.4.onnx",
       "torch_version": "2.11.0+cu130",
       "separate_critic": false,
       "backends": {
@@ -196,7 +196,7 @@
   },
   "benchmarks": {
     "8": {
-      "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+      "archive": "./target/forty_five_validation/final-driver/initial",
       "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
       "model_source_sha256": "a323b068909c940e60e51823cfd6b3178aa4da74d722e1f8fbae2c6e8bf7c5e2",
       "train_source_sha256": "42b93f954aaad7739e0fd878a86c9a7580bb7ef09fa132e82c4fc217fc4cd1a0",
@@ -668,7 +668,7 @@
       "worker_sha256": "b8f47cad47c93c5d9559011f2cea02d34b475de05a6f373e76e42c588bdc799c"
     },
     "64": {
-      "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+      "archive": "./target/forty_five_validation/final-driver/initial",
       "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
       "model_source_sha256": "a323b068909c940e60e51823cfd6b3178aa4da74d722e1f8fbae2c6e8bf7c5e2",
       "train_source_sha256": "42b93f954aaad7739e0fd878a86c9a7580bb7ef09fa132e82c4fc217fc4cd1a0",

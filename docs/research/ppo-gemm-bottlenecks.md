@@ -56,11 +56,11 @@ Its embedded PTX matches **all 926,856 bytes** of the retained baseline's
 program-header table at its end. `cuobjdump` decodes this ELF as SM89 code.
 
 The qualified retained report is
-`/home/taylor/code/tnsr-benchmarks/results/ppo-index-reconstruct-20261030/report.json`;
+`../tnsr-benchmarks/results/ppo-index-reconstruct-20261030/report.json`;
 its candidate binary is the adjacent `ppo-candidate`, SHA256
 `17a2a3d0ccc1c7493268859f5788c64467ad4bfc7357e12bbe6915976e6902fa`.
 The exact matched archived PTX is
-`/home/taylor/code/tnsr-benchmarks/results/ppo-dense-canonical-20261030/profiles/m64-baseline/program/micro-64-clip-3e4ccccd.ptx`,
+`../tnsr-benchmarks/results/ppo-dense-canonical-20261030/profiles/m64-baseline/program/micro-64-clip-3e4ccccd.ptx`,
 SHA256 `69e4f6361c24a9b0a7e25e27d9f9f59f689f1ca437eeb7b1b259e546b3cb2242`.
 
 This is cached machine code produced by the driver for that qualified retained

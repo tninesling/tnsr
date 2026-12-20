@@ -12,8 +12,19 @@ preserved. [local-artifacts.json](local-artifacts.json) records the hashes of th
 omitted top-level reports. No external artifact upload is implied by a manifest
 or checksum.
 
-Audit manifests retain the original filenames, SHA-256 digests, measurement
-scope, and limitations. References to excluded archives or ignored `target/`
+Checkout paths in the published records are relative to the repository root. The
+`../forty-five` and `../tnsr-benchmarks` paths identify sibling checkouts.
+Machine-specific Python installation paths are recorded as `python3.12`.
+Hardware models and driver versions describe the original measurements.
+
+In the training evidence, `sha256.json` and `manifest.json` cover the published
+copies, including the files with normalized paths. The `plan_sha256` and
+`attestation_sha256` fields inside historical audits still identify the original
+inputs used during qualification. Their digests can differ from those of the
+published copies.
+
+Audit records retain the original measurement scope and limitations.
+References to excluded archives or ignored `target/`
 paths describe locally retained evidence; those files are not supplied by a
 fresh checkout. Historical measurements whose raw data were already unavailable
 remain explicitly labeled in the reports. Reproduction requires rerunning the

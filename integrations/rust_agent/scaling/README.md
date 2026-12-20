@@ -132,11 +132,11 @@ root=data/scaling-new
 mkdir "$root"
 cp target/release/examples/rust_agent "$root/rust_agent"
 python3 -m integrations.rust_agent.scaling.bench "$root/bench"
-python3 -m integrations.rust_agent.corpus --router /home/taylor/code/router \
+python3 -m integrations.rust_agent.corpus --router "${ROUTER_REPO:-../router}" \
   --output "$root/corpus" --max-bytes 64000000 --freeze-from data/rust-agent-1k-v1 \
   --sequence 1024 --validation-percent 20 --balance-rows 8
 python3 -m integrations.rust_agent.baseline "$root/corpus" > "$root/baselines.json"
-python3 -m integrations.rust_agent.evaluation mine --repo /home/taylor/code/router \
+python3 -m integrations.rust_agent.evaluation mine --repo "${ROUTER_REPO:-../router}" \
   --limit 100 --output "$root/router-dev.jsonl"
 python3 -m integrations.rust_agent.scaling freeze "$root"
 python3 -m integrations.rust_agent.scaling run "$root" --profile smoke --model 126m

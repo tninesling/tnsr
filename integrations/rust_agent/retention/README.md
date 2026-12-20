@@ -18,7 +18,7 @@ Use Python 3.12 with the [workday dependencies](../day/README.md), rustc, bubble
 
 ```bash
 set -eu
-day=/home/taylor/code/tnsr/data/rust-day
+day="$PWD/data/rust-day"
 out=data/new-pilot
 mkdir -p "$out"
 cargo build --release --offline --features cuda --example rust_agent

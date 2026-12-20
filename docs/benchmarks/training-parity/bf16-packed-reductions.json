@@ -114,12 +114,12 @@
       },
       "warmup_count": 3,
       "repeats": 64,
-      "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+      "archive": "./target/forty_five_validation/final-driver/initial",
       "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
       "batch_sha256": "e9e8fd3be0a0939896046a6c74a6997c5e686f4db2c140cac76edbdd9b179ca6",
       "worker_paths": [
-        "/home/taylor/code/tnsr/target/reduction-packing/baseline-worker",
-        "/home/taylor/code/tnsr/target/release/examples/forty_five_worker"
+        "./target/reduction-packing/baseline-worker",
+        "./target/release/examples/forty_five_worker"
       ],
       "worker_hashes": [
         "b685cabaf5944ae0b37cd9abb91772bd838426267c8bdc473170e90cc4007e12",
@@ -8895,12 +8895,12 @@
       },
       "warmup_count": 3,
       "repeats": 64,
-      "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+      "archive": "./target/forty_five_validation/final-driver/initial",
       "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
       "batch_sha256": "e9e8fd3be0a0939896046a6c74a6997c5e686f4db2c140cac76edbdd9b179ca6",
       "worker_paths": [
-        "/home/taylor/code/tnsr/target/reduction-packing/baseline-worker",
-        "/home/taylor/code/tnsr/target/release/examples/forty_five_worker"
+        "./target/reduction-packing/baseline-worker",
+        "./target/release/examples/forty_five_worker"
       ],
       "worker_hashes": [
         "b685cabaf5944ae0b37cd9abb91772bd838426267c8bdc473170e90cc4007e12",
@@ -68102,12 +68102,12 @@
       },
       "warmup_count": 3,
       "repeats": 64,
-      "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+      "archive": "./target/forty_five_validation/final-driver/initial",
       "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
       "batch_sha256": "e9e8fd3be0a0939896046a6c74a6997c5e686f4db2c140cac76edbdd9b179ca6",
       "worker_paths": [
-        "/home/taylor/code/tnsr/target/reduction-packing/baseline-worker",
-        "/home/taylor/code/tnsr/target/release/examples/forty_five_worker"
+        "./target/reduction-packing/baseline-worker",
+        "./target/release/examples/forty_five_worker"
       ],
       "worker_hashes": [
         "b685cabaf5944ae0b37cd9abb91772bd838426267c8bdc473170e90cc4007e12",
@@ -113417,12 +113417,12 @@
       },
       "warmup_count": 3,
       "repeats": 64,
-      "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+      "archive": "./target/forty_five_validation/final-driver/initial",
       "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
       "batch_sha256": "e9e8fd3be0a0939896046a6c74a6997c5e686f4db2c140cac76edbdd9b179ca6",
       "worker_paths": [
-        "/home/taylor/code/tnsr/target/reduction-packing/baseline-worker",
-        "/home/taylor/code/tnsr/target/release/examples/forty_five_worker"
+        "./target/reduction-packing/baseline-worker",
+        "./target/release/examples/forty_five_worker"
       ],
       "worker_hashes": [
         "b685cabaf5944ae0b37cd9abb91772bd838426267c8bdc473170e90cc4007e12",
@@ -143081,7 +143081,7 @@
       }
     }
   },
-  "acceptance_driver": "import os, subprocess\nfrom pathlib import Path\nroot = Path('target/reduction-packing')\npython = '/home/taylor/code/forty-five/.venv/bin/python'\narchive = 'target/forty_five_validation/final-driver/initial'\nbatch = 'target/forty_five_mixed_ppo/staging-all-modes/batch.json'\nenv = dict(os.environ, OPENBLAS_NUM_THREADS='1', TNSR_PROFILE_PPO='1')\ndef run(args, log, extra=None, stdin=None):\n    print('starting', log, flush=True)\n    with (root/log).open('w') as output:\n        subprocess.run(args, env=dict(env, **(extra or {})), stdin=stdin,\n                       stdout=output, stderr=subprocess.STDOUT, check=True)\n    print('finished', log, flush=True)\nfor mode in ['mixed', 'f32']:\n    args = [python, 'integrations/forty_five/benchmark_native_pair.py', archive,\n            '--batch', batch, '--baseline-worker', str(root/'baseline-worker'),\n            '--worker', 'target/release/examples/forty_five_worker',\n            '--output', str(root/f'{mode}-pair'), '--warmups', '3', '--repeats', '64',\n            '--microbatch', '64', '--tf32x3', '--tree-reductions', '--cuda-graphs']\n    if mode == 'mixed': args += ['--mixed-bf16', '--baseline-mixed-bf16']\n    run(args, f'{mode}-pair.log')\nfor label, worker in [('baseline', str(root/'baseline-worker')),\n                      ('candidate', 'target/release/examples/forty_five_worker')]:\n    prefix = root/f'profile-{label}'\n    with Path('target/bf16-gemm-tuning/idle-profile-requests.jsonl').open() as requests:\n        run(['nsys', 'profile', '--trace=cuda', '--cuda-graph-trace=node', '--sample=none',\n             '--cpuctxsw=none', f'--output={prefix}', worker, archive, 'cuda'],\n            f'profile-{label}.log', {'TNSR_PROFILE_PPO_DUMP':str(root/f'profile-{label}-dump')}, requests)\n    run(['nsys', 'export', '--type=sqlite', f'--output={prefix}.sqlite', f'{prefix}.nsys-rep'],\n        f'profile-{label}-export.log')\n    run([python, 'integrations/forty_five/summarize_mixed_trace.py', f'{prefix}.sqlite',\n         '--labels', str(root/f'profile-{label}-dump/mixed-micro-64.json'),\n         '--output', str(root/f'profile-{label}-summary.json')], f'profile-{label}-summary.log')\n",
+  "acceptance_driver": "import os, subprocess\nfrom pathlib import Path\nroot = Path('target/reduction-packing')\npython = '../forty-five/.venv/bin/python'\narchive = 'target/forty_five_validation/final-driver/initial'\nbatch = 'target/forty_five_mixed_ppo/staging-all-modes/batch.json'\nenv = dict(os.environ, OPENBLAS_NUM_THREADS='1', TNSR_PROFILE_PPO='1')\ndef run(args, log, extra=None, stdin=None):\n    print('starting', log, flush=True)\n    with (root/log).open('w') as output:\n        subprocess.run(args, env=dict(env, **(extra or {})), stdin=stdin,\n                       stdout=output, stderr=subprocess.STDOUT, check=True)\n    print('finished', log, flush=True)\nfor mode in ['mixed', 'f32']:\n    args = [python, 'integrations/forty_five/benchmark_native_pair.py', archive,\n            '--batch', batch, '--baseline-worker', str(root/'baseline-worker'),\n            '--worker', 'target/release/examples/forty_five_worker',\n            '--output', str(root/f'{mode}-pair'), '--warmups', '3', '--repeats', '64',\n            '--microbatch', '64', '--tf32x3', '--tree-reductions', '--cuda-graphs']\n    if mode == 'mixed': args += ['--mixed-bf16', '--baseline-mixed-bf16']\n    run(args, f'{mode}-pair.log')\nfor label, worker in [('baseline', str(root/'baseline-worker')),\n                      ('candidate', 'target/release/examples/forty_five_worker')]:\n    prefix = root/f'profile-{label}'\n    with Path('target/bf16-gemm-tuning/idle-profile-requests.jsonl').open() as requests:\n        run(['nsys', 'profile', '--trace=cuda', '--cuda-graph-trace=node', '--sample=none',\n             '--cpuctxsw=none', f'--output={prefix}', worker, archive, 'cuda'],\n            f'profile-{label}.log', {'TNSR_PROFILE_PPO_DUMP':str(root/f'profile-{label}-dump')}, requests)\n    run(['nsys', 'export', '--type=sqlite', f'--output={prefix}.sqlite', f'{prefix}.nsys-rep'],\n        f'profile-{label}-export.log')\n    run([python, 'integrations/forty_five/summarize_mixed_trace.py', f'{prefix}.sqlite',\n         '--labels', str(root/f'profile-{label}-dump/mixed-micro-64.json'),\n         '--output', str(root/f'profile-{label}-summary.json')], f'profile-{label}-summary.log')\n",
   "validation": {
     "cpu_tests": 206,
     "cuda_tests": 419,

@@ -3,7 +3,7 @@
   "driver_sha256": "bad6bc6aae1927faed5249a26a7f983a7bc02603b4cd70edefd41b32e76e3647",
   "before": {
     "gpu": "NVIDIA GeForce RTX 4080, 60, 7948, 2505, 79.99",
-    "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 7154"
+    "compute_processes": "3918297, ../forty-five/.venv/bin/python, 7154"
   },
   "cases": [
     {
@@ -20,7 +20,7 @@
       },
       "before": {
         "gpu": "NVIDIA GeForce RTX 4080, 94, 7948, 2760, 116.55",
-        "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 7154"
+        "compute_processes": "3918297, ../forty-five/.venv/bin/python, 7154"
       },
       "validation_steps": [
         {
@@ -547,7 +547,7 @@
       "bf16_wins": 181,
       "after": {
         "gpu": "NVIDIA GeForce RTX 4080, 100, 8287, 2745, 256.51",
-        "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 7154\n3953547, /home/taylor/code/tnsr/target/release/examples/bf16_linear_probe, 334"
+        "compute_processes": "3918297, ../forty-five/.venv/bin/python, 7154\n3953547, ./target/release/examples/bf16_linear_probe, 334"
       },
       "oracle": [
         {
@@ -696,7 +696,7 @@
       },
       "before": {
         "gpu": "NVIDIA GeForce RTX 4080, 88, 7948, 2760, 241.44",
-        "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 7154"
+        "compute_processes": "3918297, ../forty-five/.venv/bin/python, 7154"
       },
       "validation_steps": [
         {
@@ -1223,7 +1223,7 @@
       "bf16_wins": 200,
       "after": {
         "gpu": "NVIDIA GeForce RTX 4080, 100, 8865, 2760, 217.93",
-        "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 7154\n3953884, /home/taylor/code/tnsr/target/release/examples/bf16_linear_probe, 912"
+        "compute_processes": "3918297, ../forty-five/.venv/bin/python, 7154\n3953884, ./target/release/examples/bf16_linear_probe, 912"
       },
       "oracle": [
         {
@@ -1372,7 +1372,7 @@
       },
       "before": {
         "gpu": "NVIDIA GeForce RTX 4080, 14, 7948, 2760, 190.22",
-        "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 7154"
+        "compute_processes": "3918297, ../forty-five/.venv/bin/python, 7154"
       },
       "validation_steps": [
         {
@@ -1899,7 +1899,7 @@
       "bf16_wins": 189,
       "after": {
         "gpu": "NVIDIA GeForce RTX 4080, 100, 8287, 2745, 249.41",
-        "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 7154\n3954122, /home/taylor/code/tnsr/target/release/examples/bf16_linear_probe, 334"
+        "compute_processes": "3918297, ../forty-five/.venv/bin/python, 7154\n3954122, ./target/release/examples/bf16_linear_probe, 334"
       },
       "oracle": [
         {
@@ -2048,7 +2048,7 @@
       },
       "before": {
         "gpu": "NVIDIA GeForce RTX 4080, 88, 7948, 2760, 231.93",
-        "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 7154"
+        "compute_processes": "3918297, ../forty-five/.venv/bin/python, 7154"
       },
       "validation_steps": [
         {
@@ -2575,7 +2575,7 @@
       "bf16_wins": 200,
       "after": {
         "gpu": "NVIDIA GeForce RTX 4080, 99, 8865, 2745, 281.18",
-        "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 7154\n3954440, /home/taylor/code/tnsr/target/release/examples/bf16_linear_probe, 912"
+        "compute_processes": "3918297, ../forty-five/.venv/bin/python, 7154\n3954440, ./target/release/examples/bf16_linear_probe, 912"
       },
       "oracle": [
         {
@@ -2724,7 +2724,7 @@
       },
       "before": {
         "gpu": "NVIDIA GeForce RTX 4080, 82, 7948, 2760, 248.36",
-        "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 7154"
+        "compute_processes": "3918297, ../forty-five/.venv/bin/python, 7154"
       },
       "validation_steps": [
         {
@@ -3251,7 +3251,7 @@
       "bf16_wins": 200,
       "after": {
         "gpu": "NVIDIA GeForce RTX 4080, 100, 8223, 2745, 215.44",
-        "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 7154\n3954620, /home/taylor/code/tnsr/target/release/examples/bf16_linear_probe, 270"
+        "compute_processes": "3918297, ../forty-five/.venv/bin/python, 7154\n3954620, ./target/release/examples/bf16_linear_probe, 270"
       },
       "oracle": [
         {
@@ -3400,7 +3400,7 @@
       },
       "before": {
         "gpu": "NVIDIA GeForce RTX 4080, 6, 7948, 2760, 204.82",
-        "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 7154"
+        "compute_processes": "3918297, ../forty-five/.venv/bin/python, 7154"
       },
       "validation_steps": [
         {
@@ -3927,7 +3927,7 @@
       "bf16_wins": 196,
       "after": {
         "gpu": "NVIDIA GeForce RTX 4080, 95, 8661, 2745, 262.48",
-        "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 7154\n3954682, /home/taylor/code/tnsr/target/release/examples/bf16_linear_probe, 708"
+        "compute_processes": "3918297, ../forty-five/.venv/bin/python, 7154\n3954682, ./target/release/examples/bf16_linear_probe, 708"
       },
       "oracle": [
         {
@@ -4076,7 +4076,7 @@
       },
       "before": {
         "gpu": "NVIDIA GeForce RTX 4080, 93, 7948, 2745, 260.11",
-        "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 7154"
+        "compute_processes": "3918297, ../forty-five/.venv/bin/python, 7154"
       },
       "validation_steps": [
         {
@@ -4639,7 +4639,7 @@
       "bf16_wins": 0,
       "after": {
         "gpu": "NVIDIA GeForce RTX 4080, 100, 8223, 2745, 232.46",
-        "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 7154\n3954827, /home/taylor/code/tnsr/target/release/examples/bf16_linear_probe, 270"
+        "compute_processes": "3918297, ../forty-five/.venv/bin/python, 7154\n3954827, ./target/release/examples/bf16_linear_probe, 270"
       },
       "oracle": [
         {
@@ -5393,7 +5393,7 @@
   "validation_driver_sha256": "bad6bc6aae1927faed5249a26a7f983a7bc02603b4cd70edefd41b32e76e3647",
   "after": {
     "gpu": "NVIDIA GeForce RTX 4080, 82, 8449, 2760, 199.93",
-    "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 7154\n3953523, /home/taylor/code/forty-five/.venv/bin/python, 496"
+    "compute_processes": "3918297, ../forty-five/.venv/bin/python, 7154\n3953523, ../forty-five/.venv/bin/python, 496"
   },
   "contended": true,
   "all_replica_warmups_synchronized": true,
@@ -5617,11 +5617,11 @@
         },
         "before": {
           "gpu": "NVIDIA GeForce RTX 4080, 61, 7302, 2760, 170.97",
-          "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 6478"
+          "compute_processes": "3918297, ../forty-five/.venv/bin/python, 6478"
         },
         "after": {
           "gpu": "NVIDIA GeForce RTX 4080, 100, 7641, 2745, 256.30",
-          "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 6478\n3921869, /home/taylor/code/tnsr/target/release/examples/bf16_linear_probe, 334"
+          "compute_processes": "3918297, ../forty-five/.venv/bin/python, 6478\n3921869, ./target/release/examples/bf16_linear_probe, 334"
         },
         "median_us": [
           984.1920137405396,
@@ -6049,11 +6049,11 @@
         },
         "before": {
           "gpu": "NVIDIA GeForce RTX 4080, 81, 7302, 2760, 235.15",
-          "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 6478"
+          "compute_processes": "3918297, ../forty-five/.venv/bin/python, 6478"
         },
         "after": {
           "gpu": "NVIDIA GeForce RTX 4080, 98, 8219, 2745, 204.08",
-          "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 6478\n3922233, /home/taylor/code/tnsr/target/release/examples/bf16_linear_probe, 912"
+          "compute_processes": "3918297, ../forty-five/.venv/bin/python, 6478\n3922233, ./target/release/examples/bf16_linear_probe, 912"
         },
         "median_us": [
           502.78401374816895,
@@ -6481,11 +6481,11 @@
         },
         "before": {
           "gpu": "NVIDIA GeForce RTX 4080, 87, 7302, 2745, 227.31",
-          "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 6478"
+          "compute_processes": "3918297, ../forty-five/.venv/bin/python, 6478"
         },
         "after": {
           "gpu": "NVIDIA GeForce RTX 4080, 100, 7641, 2745, 251.42",
-          "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 6478\n3922476, /home/taylor/code/tnsr/target/release/examples/bf16_linear_probe, 334"
+          "compute_processes": "3918297, ../forty-five/.venv/bin/python, 6478\n3922476, ./target/release/examples/bf16_linear_probe, 334"
         },
         "median_us": [
           1056.607961654663,
@@ -6913,11 +6913,11 @@
         },
         "before": {
           "gpu": "NVIDIA GeForce RTX 4080, 85, 7302, 2760, 229.57",
-          "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 6478"
+          "compute_processes": "3918297, ../forty-five/.venv/bin/python, 6478"
         },
         "after": {
           "gpu": "NVIDIA GeForce RTX 4080, 100, 8264, 2745, 228.43",
-          "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 6550\n3922799, /home/taylor/code/tnsr/target/release/examples/bf16_linear_probe, 912"
+          "compute_processes": "3918297, ../forty-five/.venv/bin/python, 6550\n3922799, ./target/release/examples/bf16_linear_probe, 912"
         },
         "median_us": [
           550.9120225906372,
@@ -7345,11 +7345,11 @@
         },
         "before": {
           "gpu": "NVIDIA GeForce RTX 4080, 86, 7347, 2745, 228.76",
-          "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 6550"
+          "compute_processes": "3918297, ../forty-five/.venv/bin/python, 6550"
         },
         "after": {
           "gpu": "NVIDIA GeForce RTX 4080, 100, 7638, 2745, 247.73",
-          "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 6566\n3922996, /home/taylor/code/tnsr/target/release/examples/bf16_linear_probe, 270"
+          "compute_processes": "3918297, ../forty-five/.venv/bin/python, 6566\n3922996, ./target/release/examples/bf16_linear_probe, 270"
         },
         "median_us": [
           148.56000244617462,
@@ -7777,11 +7777,11 @@
         },
         "before": {
           "gpu": "NVIDIA GeForce RTX 4080, 99, 7363, 2745, 250.52",
-          "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 6566"
+          "compute_processes": "3918297, ../forty-five/.venv/bin/python, 6566"
         },
         "after": {
           "gpu": "NVIDIA GeForce RTX 4080, 94, 8076, 2745, 262.43",
-          "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 6566\n3923082, /home/taylor/code/tnsr/target/release/examples/bf16_linear_probe, 708"
+          "compute_processes": "3918297, ../forty-five/.venv/bin/python, 6566\n3923082, ./target/release/examples/bf16_linear_probe, 708"
         },
         "median_us": [
           81.91999793052673,
@@ -8209,11 +8209,11 @@
         },
         "before": {
           "gpu": "NVIDIA GeForce RTX 4080, 63, 7363, 2760, 240.18",
-          "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 6566"
+          "compute_processes": "3918297, ../forty-five/.venv/bin/python, 6566"
         },
         "after": {
           "gpu": "NVIDIA GeForce RTX 4080, 100, 7638, 2760, 178.06",
-          "compute_processes": "3918297, /home/taylor/code/forty-five/.venv/bin/python, 6566\n3923218, /home/taylor/code/tnsr/target/release/examples/bf16_linear_probe, 270"
+          "compute_processes": "3918297, ../forty-five/.venv/bin/python, 6566\n3923218, ./target/release/examples/bf16_linear_probe, 270"
         },
         "median_us": [
           11.103999800980091,

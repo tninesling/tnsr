@@ -3,7 +3,7 @@
   "baseline_revision": "0ce289e",
   "notes": "Interleaved strict-f32 before/after and original PyTorch cases; 2 warmups excluded, 3 timed samples. Existing GPU work left running; CUDA tests/validation run separately.",
   "paired-micro8": {
-    "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+    "archive": "./target/forty_five_validation/final-driver/initial",
     "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
     "model_source_sha256": "e78ea90e3d48c6db68aaefdcbb1b40f97891c1e55d22f227ef9a847e086b12cb",
     "train_source_sha256": "1f2452ed028d54dab9f85fdc7eddb05acac572bac24ecdda77525d59a45ce827",
@@ -298,7 +298,7 @@
     "worker_sha256": "21c3e519155c3ab8d967c6a700544c3c928186f154f8c1d3e5018271e434fe95"
   },
   "paired-micro64": {
-    "archive": "/home/taylor/code/tnsr/target/forty_five_validation/final-driver/initial",
+    "archive": "./target/forty_five_validation/final-driver/initial",
     "archive_weights_sha256": "b821a77c01972e1ca2cf15941f63b94f21748a40ce70d10378e1ca9c019882c9",
     "model_source_sha256": "e78ea90e3d48c6db68aaefdcbb1b40f97891c1e55d22f227ef9a847e086b12cb",
     "train_source_sha256": "1f2452ed028d54dab9f85fdc7eddb05acac572bac24ecdda77525d59a45ce827",
@@ -599,7 +599,7 @@
   },
   "correctness": {
     "shared": {
-      "source": "/home/taylor/code/forty-five/models/v8.4.onnx",
+      "source": "../forty-five/models/v8.4.onnx",
       "torch_version": "2.11.0+cu130",
       "separate_critic": false,
       "cuda": {
@@ -643,7 +643,7 @@
       }
     },
     "separate": {
-      "source": "/home/taylor/code/forty-five/checkpoints/v9-2x2-20261004/width-256-separate/best.pt",
+      "source": "../forty-five/checkpoints/v9-2x2-20261004/width-256-separate/best.pt",
       "torch_version": "2.11.0+cu130",
       "separate_critic": true,
       "cuda": {

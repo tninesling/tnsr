@@ -18,6 +18,9 @@ use tnsr::{Executor, SimpleExecutor};
 struct Args {
     #[arg(long, default_value = "cpu")]
     backend: String,
+    /// Hardware label for the output rows. Defaults to the selected backend.
+    #[arg(long)]
+    device_label: Option<String>,
     #[arg(long)]
     output: PathBuf,
     #[arg(long, default_value = "8,16,32,64,128,256")]
@@ -335,6 +338,8 @@ fn verify(actual: &[f32], expected: &[f32], family: &str, variant: &str) -> Resu
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    let device = args.device_label.as_deref().unwrap_or(&args.backend).trim();
+    ensure!(!device.is_empty(), "device label cannot be blank");
     ensure!(args.samples >= 4, "need at least four timing samples");
     ensure!(args.block_ms > 0, "block_ms must be positive");
     let sizes = args
@@ -455,7 +460,7 @@ fn main() -> Result<()> {
                 } else {
                     bail!("unknown backend {}", args.backend);
                 };
-                let row = json!({"schema_version":1,"backend":args.backend,"device":if args.backend=="cpu" {"AMD Ryzen 7 3700X"} else {"NVIDIA RTX 4080"},"precision":"strict_f32","family":case.family,"shape_key":format!("n{}",case.n),"case_id":format!("{}/{}",case.family,case.n),"variant":variant,"graph_key":graph_key(&expr),"mean_ns":timing["mean_ns"],"ci95_ns":timing["ci95_ns"],"sample_means_ns":timing["sample_means_ns"],"iterations_per_sample":timing["iterations_per_sample"],"heuristic_cost":heuristic(&expr),"features":f,"shape":expr.shape(),"numerics":format!("{:?}",case.numerics),"order_rotation":rotation,"order_reversed":args.reverse_order});
+                let row = json!({"schema_version":1,"backend":args.backend,"device":device,"precision":"strict_f32","family":case.family,"shape_key":format!("n{}",case.n),"case_id":format!("{}/{}",case.family,case.n),"variant":variant,"graph_key":graph_key(&expr),"mean_ns":timing["mean_ns"],"ci95_ns":timing["ci95_ns"],"sample_means_ns":timing["sample_means_ns"],"iterations_per_sample":timing["iterations_per_sample"],"heuristic_cost":heuristic(&expr),"features":f,"shape":expr.shape(),"numerics":format!("{:?}",case.numerics),"order_rotation":rotation,"order_reversed":args.reverse_order});
                 serde_json::to_writer(&mut writer, &row)?;
                 writeln!(writer)?;
                 writer.flush()?;

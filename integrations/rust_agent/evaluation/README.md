@@ -69,7 +69,7 @@ No commands from task files are executed.
 
 ```sh
 python3 -m integrations.rust_agent.evaluation mine \
-  --repo /home/taylor/code/router --limit 5 --output data/evaluation/dev.jsonl
+  --repo "${ROUTER_REPO:-../router}" --limit 5 --output data/evaluation/dev.jsonl
 python3 -m integrations.rust_agent.evaluation run \
   --tasks data/evaluation/dev.jsonl --tokenizer data/pilot/tokenizer.json \
   --generator /path/to/local-generator --its-options

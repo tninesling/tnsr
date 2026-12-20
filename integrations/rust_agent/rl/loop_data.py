@@ -45,6 +45,14 @@ def window(history, limit, bank):
 
 
 def selected(options):
+    if options.get("bash_bank") is not None:
+        from ..bash import reward as bash
+        tasks, fingerprint = bash.load(options["bash_bank"], "train", options["tokenizer"])
+        require(fingerprint == options["fingerprint"], "changed Bash inputs")
+        start = options["offset"]
+        batch = tasks[start:start + options["limit"]]
+        require(start >= 0 and len(batch) == options["limit"], "outside Bash training pool")
+        return batch
     if options["bridge"]:
         source = bridge.tasks()
     elif options["reward_bank"]:
@@ -59,8 +67,12 @@ def selected(options):
     return rows
 
 
-def verify_trace(group, statuses, temperature, task, codec):
-    request = render(task, codec)
+def verify_trace(group, statuses, temperature, task, codec, *, bash_task=False):
+    if bash_task:
+        from ..bash import reward as bash
+        request = bash.render(task, codec)
+    else:
+        request = render(task, codec)
     require(group["prompt_ids"] == request["prompt_ids"] and group["temperature"] == temperature,
             "wrong prompt or sampling temperature")
     divergences = []
@@ -70,6 +82,14 @@ def verify_trace(group, statuses, temperature, task, codec):
                 0 < len(ids) <= request["max_new_tokens"] and
                 (len(ids) == request["max_new_tokens"] or ids[-1] == SPECIAL["eos"]) and
                 SPECIAL["eos"] not in ids[:-1], "incorrect reward or stop action")
+        if bash_task:
+            require(all(type(i) is int and 0 <= i < codec.vocab_size for i in ids),
+                    "invalid Bash action ID")
+            try:
+                edit = codec.decode(ids[:-1] if ids[-1] == SPECIAL["eos"] else ids).decode()
+            except ValueError:
+                edit = ""
+            require(bash.status(task, edit) == outcome, "Bash action reward mismatch")
         old = candidate["old_logprobs"]
         ref = candidate["ref_logprobs"]
         require(len(ids) == len(old) == len(ref) and
@@ -106,6 +126,7 @@ def audit(folder, report, expected, options, samples, codec):
             group = json.loads(line)
             require(group["id"] in usable, "duplicate or ineligible group")
             task, statuses = usable.pop(group["id"])
-            estimates.extend(verify_trace(group, statuses, report["temperature"], task, codec))
+            estimates.extend(verify_trace(group, statuses, report["temperature"], task, codec,
+                                          bash_task=options.get("bash_bank") is not None))
     require(not usable, "missing training groups")
     return sum(estimates) / len(estimates)

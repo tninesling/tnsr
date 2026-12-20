@@ -2,6 +2,10 @@
 
 A tensor library, written in Rust.
 
+The root `tnsr` package re-exports the public API. The
+[workspace map](docs/workspace.md) covers the eleven implementation crates,
+their dependency graph and package-specific checks.
+
 # Overview
 
 Tensors are core to modern ML. To train a model, you describe a computation which operates on tensors. In `tnsr`, you build a tensor from constants, inputs, and trainable parameters. These can be added, subtracted, etc to build up a tensor expression. Tensor expressions can be evaluated directly, but they are often compiled into kernels that take advantage of specialized hardware.

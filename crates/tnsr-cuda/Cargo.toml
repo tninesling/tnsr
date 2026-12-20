@@ -1,0 +1,33 @@
+[package]
+name = "tnsr-cuda"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+cuda = ["dep:tnsr-cuda-kernels", "dep:tnsr-ptx", "dep:tnsr-training", "dep:cudarc", "tnsr-core/cuda", "tnsr-tile/cuda"]
+parallel = ["tnsr-core/parallel", "tnsr-tile/parallel"]
+fusion = ["tnsr-compiler/fusion", "tnsr-core/fusion", "tnsr-tile/fusion"]
+ptx = []
+decoder-test-support = []
+
+[dependencies]
+tnsr-cuda-kernels = { path = "../tnsr-cuda-kernels", optional = true }
+tnsr-ptx = { path = "../tnsr-ptx", optional = true }
+tnsr-training = { path = "../tnsr-training", optional = true }
+tnsr-compiler = { path = "../tnsr-compiler" }
+tnsr-core = { path = "../tnsr-core", default-features = false }
+tnsr-tile = { path = "../tnsr-tile", default-features = false }
+anyhow = "1.0.100"
+bumpalo = { version = "3.14", features = ["collections", "boxed"] }
+cudarc = { version = "0.17.3", features = ["cuda-12090", "f16"], optional = true }
+half = { version = "2.4", features = ["num-traits"] }
+num-traits = "0.2"
+petgraph = "0.8.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[dev-dependencies]
+tnsr-ptx = { path = "../tnsr-ptx", features = ["test-support"] }
+tnsr-nn = { path = "../tnsr-nn", default-features = false }
+tnsr-tile = { path = "../tnsr-tile", default-features = false, features = ["test-support"] }

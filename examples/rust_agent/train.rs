@@ -1,10 +1,9 @@
 use super::{
-    State,
+    Preset, State,
     checkpoint::{restore, save},
     dataset::{Dataset, Row, split_hash},
     load,
     metrics::Metrics,
-    preset::Preset,
 };
 use anyhow::{Result, ensure};
 use clap::Args;
@@ -12,7 +11,7 @@ use serde_json::{json, to_value};
 use std::{collections::HashMap, fs, io::Write, path::PathBuf, time::Instant};
 use tnsr::{
     graph::{GradientOptions, TensorGraph},
-    nn::{RotaryDecoder, RotaryDecoderConfig},
+    nn::RotaryDecoderConfig,
     ptx::{
         mixed::MixedOptions,
         resident::{AdamGroup, ResidentAdam},
@@ -20,6 +19,7 @@ use tnsr::{
     tensor::{IndexTensor, TensorExpr, ValueDType},
     tile::MatMulPrecision,
 };
+use tnsr_lm::Decoder as RotaryDecoder;
 
 #[derive(Args)]
 pub struct Options {
@@ -45,6 +45,11 @@ pub struct Options {
     /// Study preset with the shared 16,384-token vocabulary.
     #[arg(long, value_enum, conflicts_with = "full")]
     model: Option<Preset>,
+    #[command(flatten)]
+    attention: tnsr_lm::Attention,
+    /// Discard and recompute feed-forward activations during backpropagation.
+    #[arg(long)]
+    checkpoint_ffn: bool,
     #[arg(long)]
     resume: Option<PathBuf>,
     /// Start a fresh optimizer and schedule from a compatible model checkpoint.
@@ -175,10 +180,18 @@ pub fn run(args: Options) -> Result<()> {
         }
     };
     let schedule = Schedule::new(args.peak_lr, args.schedule_targets, data.train_targets())?;
-    let optimizer = json!({
+    let mut optimizer = json!({
         "name":"AdamW", "beta1":0.9, "beta2":0.95, "epsilon":1e-8, "clip":1.0,
         "groups":{"matrix":0.1,"vector":0.0},
     });
+    let config = tnsr_lm::ModelConfig {
+        base: config,
+        attention: args.attention,
+    };
+    config.parameter_count()?;
+    if args.checkpoint_ffn {
+        optimizer["checkpoint_ffn"] = json!(true);
+    }
     let mut rows = data.iter("train");
     let (mut state, model) = if let Some(path) = &args.resume {
         let (mut st, model) = load(path)?;
@@ -213,10 +226,11 @@ pub fn run(args: Options) -> Result<()> {
             let (st, model) = load(path)?;
             ensure!(
                 st.tokenizer_sha256 == data.tokenizer_sha256
-                    && to_value(model.config())? == to_value(config)?,
+                    && to_value(model.config().base)? == to_value(config.base)?
+                    && model.config().kv_heads() == config.kv_heads(),
                 "initial checkpoint tokenizer or model mismatch"
             );
-            model
+            RotaryDecoder::from_parameters(config, model.parameters().clone())?
         } else {
             RotaryDecoder::new(config, args.seed)?
         };
@@ -296,6 +310,16 @@ pub fn run(args: Options) -> Result<()> {
             compact_softmax: true,
         },
     );
+    let graph = if args.checkpoint_ffn {
+        let (graph, info) = model.checkpoint_ffn(graph)?;
+        eprintln!(
+            "checkpoint_ffn recomputed_nodes={} redirected_edges={}",
+            info.recomputed_nodes, info.redirected_edges
+        );
+        graph
+    } else {
+        graph
+    };
     let mut adam = ResidentAdam::new_adamw_with_graph_replay(
         model
             .parameters()

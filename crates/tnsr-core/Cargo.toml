@@ -1,0 +1,28 @@
+[package]
+name = "tnsr-core"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+anyhow = "1.0.100"
+arbitrary = "1.4"
+itertools = "0.14.0"
+petgraph = "0.8.3"
+tracing = "0.1.41"
+tracing-chrome = "0.7.2"
+tracing-subscriber = "0.3.18"
+rayon = { version = "1.11", optional = true }
+egg = "0.10.0"
+half = { version = "2.4", features = ["num-traits"] }
+num-traits = "0.2"
+rand = "0.9.2"
+
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon"]
+fusion = []
+# Exposes device choices on Backend without linking the CUDA driver.
+cuda = []
+ptx = []

@@ -106,7 +106,7 @@ def summarize(groups, samples):
 
 def run(decoder, checkpoint, tokenizer, out, split="dev", limit=12, offset=0,
         samples=8, workers=2, temperature=.8, seed=4080, level=None, reward_bank=None, bridge=False,
-        reference=None):
+        reference=None, bash_bank=None):
     require(split in ("train", "dev") and 2 <= samples <= 32 and 1 <= workers <= 8 and
             1 <= limit <= 512 and offset >= 0 and 0 < temperature <= 5 and
             0 <= seed < 2**64 - samples*limit, "invalid rollout configuration")
@@ -120,7 +120,13 @@ def run(decoder, checkpoint, tokenizer, out, split="dev", limit=12, offset=0,
         require(ref_state["tokenizer_sha256"] == state["tokenizer_sha256"], "reference tokenizer mismatch")
         reference_weights = reference/"model/weights.f32"
         reference_sha = digest(reference_weights)
-    if bridge:
+    make_prompt, scorer = render, score_batch
+    if bash_bank is not None:
+        require(not bridge and reward_bank is None and level is None, "mixed task domains")
+        from ..bash import reward as bash
+        source, bank_digest = bash.load(bash_bank, split, tokenizer)
+        make_prompt, scorer = bash.render, bash.score_batch
+    elif bridge:
         require(split == "train" and reward_bank is None, "bridge uses reserved training pairs only")
         from integrations.rust_agent.expansion import bridge as bridge_tasks
         source = bridge_tasks.tasks()
@@ -142,7 +148,7 @@ def run(decoder, checkpoint, tokenizer, out, split="dev", limit=12, offset=0,
             "batch outside split")
     requests = []
     for task in selected:
-        base = render(task, codec)
+        base = make_prompt(task, codec)
         require(len(base["prompt_ids"])+base["max_new_tokens"] <= state["sequence"],
                 "prompt exceeds checkpoint context")
         if reference is not None:
@@ -159,7 +165,7 @@ def run(decoder, checkpoint, tokenizer, out, split="dev", limit=12, offset=0,
     replies = sample([decoder, "generate", checkpoint, tokenizer, "--cached"], requests, workers)
     edits = [completion(codec, q, a) for q, a in zip(requests, replies, strict=True)]
     generated = monotonic()
-    results = score_batch([(selected[i//samples], edit) for i, edit in enumerate(edits)],
+    results = scorer([(selected[i//samples], edit) for i, edit in enumerate(edits)],
                           workers=workers)
     summaries, updates = [], []
     for n, task in enumerate(selected):
@@ -186,6 +192,8 @@ def run(decoder, checkpoint, tokenizer, out, split="dev", limit=12, offset=0,
                   by_level={k:summarize([g for g in summaries if g["level"] == k], samples)
                             for k in sorted({g["level"] for g in summaries})},
                   groups=summaries)
+    if bash_bank is not None:
+        report["bash_sha256"] = bank_digest
     if bridge:
         report["bridge_sha256"] = digest(Path(bridge_tasks.__file__))
     if reward_bank is not None:
@@ -212,6 +220,7 @@ def run(decoder, checkpoint, tokenizer, out, split="dev", limit=12, offset=0,
 def update(decoder, checkpoint, tokenizer, out, report):
     """Consume the just-sampled training batch once, with the same parent and tokenizer."""
     require(report["split"] == "train", "development rollouts cannot update the policy")
+    require("bash_sha256" not in report, "use the audited loop for Bash updates")
     if not report["eligible_updates"]:
         print("No usable reward variation. Skipping update.")
         return
@@ -239,6 +248,7 @@ if __name__ == "__main__":
         parser.add_argument("--"+field, type=int, default=value)
     parser.add_argument("--level", type=int, choices=range(1, 5))
     parser.add_argument("--temperature", type=float, default=.8)
+    parser.add_argument("--bash-bank", type=Path, help="verified Bash curriculum root")
     parser.add_argument("--bridge", action="store_true", help="intermediate training-only contrasts")
     parser.add_argument("--reward-bank", type=Path, help="verified expanded training-only directory")
     parser.add_argument("--reference", type=Path,
@@ -247,6 +257,7 @@ if __name__ == "__main__":
     options = parser.parse_args()
     apply = vars(options).pop("update")
     require(not apply or options.split == "train", "--update requires --split train")
+    require(not apply or options.bash_bank is None, "use the audited loop for Bash updates")
     report = run(**vars(options))
     if apply:
         update(options.decoder, options.checkpoint, options.tokenizer, options.out, report)

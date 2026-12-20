@@ -54,9 +54,10 @@ def native(args):
     report['measured_worker'] = str(measured_worker.resolve())
     report['git_revision'] = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
     report['activation'] = 'relu' if args.relu else 'silu'
-    source_files = ['src/tensor.rs', 'src/graph/mod.rs', 'src/graph/mixed.rs', 'src/graph/split_k.rs',
-                    'src/lib.rs', 'src/ptx/mixed.rs', 'src/ptx/mixed/planner.rs',
-                    'src/ptx/linear/program.rs', 'src/tile/graph.rs', 'examples/mixed_graph_probe.rs']
+    source_files = ['crates/tnsr-core/src/tensor.rs', 'crates/tnsr-core/src/graph/mod.rs', 'crates/tnsr-core/src/graph/mixed.rs', 'crates/tnsr-core/src/graph/split_k.rs',
+                    'crates/tnsr-core/src/lib.rs', 'crates/tnsr-training/src/mixed.rs', 'crates/tnsr-training/src/memory.rs',
+                    'crates/tnsr-ptx/src/codegen.rs', 'crates/tnsr-cuda/src/ptx/mixed.rs', 'crates/tnsr-cuda/src/ptx/mixed/planner.rs',
+                    'crates/tnsr-cuda/src/ptx/linear/program.rs', 'crates/tnsr-tile/src/tile/graph.rs', 'examples/mixed_graph_probe.rs']
     report['source_sha256'] = {name: hashlib.sha256(Path(name).read_bytes()).hexdigest() for name in source_files}
     report['driver_source'] = Path(__file__).read_text()
     cases = [(4096, 683, 256, 683), (512, 683, 256, 683), (33, 65, 35, 17)]

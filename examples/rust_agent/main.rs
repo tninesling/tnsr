@@ -6,7 +6,7 @@ mod generate;
 mod grpo;
 #[cfg(feature = "cuda")]
 mod metrics;
-mod preset;
+use tnsr_lm::{Decoder as RotaryDecoder, Preset};
 #[cfg(feature = "cuda")]
 mod train;
 use anyhow::{Result, ensure};
@@ -16,7 +16,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
-use tnsr::{nn::RotaryDecoder, parameters::NamedParameters};
+use tnsr::parameters::NamedParameters;
 
 #[derive(Parser)]
 struct Cli {
@@ -79,16 +79,15 @@ struct State {
     optimizer: serde_json::Value,
 }
 
-// Old readers ignore unknown configuration fields. Mark looped checkpoints
-// separately so those readers cannot silently execute a shallower model.
-fn checkpoint_version(config: tnsr::nn::RotaryDecoderConfig) -> u32 {
-    if config.layer_loop.is_some() { 2 } else { 1 }
+// Reject execution by older readers that ignore attention metadata.
+fn checkpoint_version(config: tnsr_lm::ModelConfig) -> u32 {
+    config.checkpoint_version()
 }
 
 fn load(path: &Path) -> Result<(State, RotaryDecoder)> {
     let state: State = serde_json::from_slice(&fs::read(path.join("state.json"))?)?;
     ensure!(
-        matches!(state.version, 1 | 2)
+        matches!(state.version, 1..=3)
             && state.step > 0
             && state.split_sha256 == dataset::split_hash(),
         "incompatible checkpoint"
@@ -97,7 +96,7 @@ fn load(path: &Path) -> Result<(State, RotaryDecoder)> {
     let model = RotaryDecoder::from_parameters(serde_json::from_value(config)?, params)?;
     ensure!(
         state.version == checkpoint_version(model.config()),
-        "checkpoint version and loop configuration disagree"
+        "checkpoint version and model configuration disagree"
     );
     ensure!(
         (2..=model.config().max_sequence).contains(&state.sequence),
@@ -110,7 +109,7 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Models => {
             let mut models = Vec::new();
-            for preset in preset::Preset::value_variants() {
+            for preset in Preset::value_variants() {
                 let config = preset.config();
                 if let Some(name) = preset.to_possible_value() {
                     models.push(serde_json::json!({

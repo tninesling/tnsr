@@ -1,15 +1,11 @@
 //! Disposable synthetic updates. No corpus, files, or checkpoint writes.
 #[path = "transformer_training_bench/memory.rs"]
 mod memory;
-#[path = "rust_agent/preset.rs"]
-mod preset;
 use anyhow::{Result, ensure};
 use clap::Parser;
-use preset::Preset;
 use std::{collections::HashMap, time::Instant};
 use tnsr::{
     graph::{GradientOptions, TensorGraph},
-    nn::RotaryDecoder,
     ptx::{
         mixed::MixedOptions,
         resident::{AdamGroup, ResidentAdam},
@@ -17,6 +13,7 @@ use tnsr::{
     tensor::{IndexTensor, ValueDType},
     tile::MatMulPrecision,
 };
+use tnsr_lm::{Decoder as RotaryDecoder, Preset};
 
 #[derive(Parser)]
 struct Args {
@@ -28,6 +25,14 @@ struct Args {
     streaming_swiglu: bool,
     #[arg(long, value_enum, default_value = "126m")]
     model: Preset,
+    #[command(flatten)]
+    attention: tnsr_lm::Attention,
+    /// Discard and recompute feed-forward activations during backpropagation.
+    #[arg(long)]
+    checkpoint_ffn: bool,
+    /// Check graph patterns on CPU. Never acquire a CUDA context.
+    #[arg(long)]
+    plan_only: bool,
     #[arg(long, default_value_t = 2)]
     steps: usize,
 }
@@ -44,10 +49,11 @@ fn main() -> Result<()> {
             || fused && s == 8192,
         "choose 128, 256, 512, 1024 or 1536 tokens. 2048/3072/4096 require streaming and 8192 requires --streaming-swiglu"
     );
-    let config = args.model.config();
+    let config = tnsr_lm::ModelConfig {
+        base: args.model.config(),
+        attention: args.attention,
+    };
     let depth = config.effective_layers()?;
-    let memory = memory::Memory::new()?;
-    memory.reset_highs()?;
     let start = Instant::now();
     let model = RotaryDecoder::new(config, 42)?;
     let input = |name| IndexTensor::input(name, vec![1, s]);
@@ -65,6 +71,52 @@ fn main() -> Result<()> {
         config.parameter_count()?,
         start.elapsed().as_secs_f64()
     );
+    let graph = if args.checkpoint_ffn {
+        let (graph, info) = model.checkpoint_ffn(graph)?;
+        eprintln!(
+            "checkpoint_ffn recomputed_nodes={} redirected_edges={}",
+            info.recomputed_nodes, info.redirected_edges
+        );
+        graph
+    } else {
+        graph
+    };
+    let options = MixedOptions {
+        swiglu_pair_fusion: fused,
+        streaming_attention_layers: if streaming { depth } else { 0 },
+        incremental_allocation_reuse: true,
+        direct_master_bindings: true,
+        ..Default::default()
+    };
+    if args.plan_only {
+        let planned = tnsr::ptx::mixed::inspect_training_patterns(&graph, options)?;
+        let local = planned.windows.iter().filter(|&&w| w < s).count();
+        println!(
+            "streaming_pairs={} local_pairs={} swiglu_pairs={} fp32_kv_bytes={}",
+            planned.windows.len(),
+            local,
+            planned.swiglu_pairs,
+            config.kv_elements(s)? * size_of::<f32>()
+        );
+        if streaming {
+            let mut expected = config
+                .windows()?
+                .into_iter()
+                .map(|w| w.unwrap_or(s).min(s))
+                .collect::<Vec<_>>();
+            let mut found = planned.windows;
+            found.sort_unstable();
+            expected.sort_unstable();
+            ensure!(expected == found, "streaming windows differ from model");
+        }
+        ensure!(
+            !fused || planned.swiglu_pairs == depth,
+            "incomplete SwiGLU fusion"
+        );
+        return Ok(());
+    }
+    let memory = memory::Memory::new()?;
+    memory.reset_highs()?;
     let mut adam = ResidentAdam::new_adamw_with_graph_replay(
         model
             .parameters()
@@ -90,17 +142,8 @@ fn main() -> Result<()> {
     )?;
     adam.set_update_batch_size(8)?;
     adam.begin_step()?;
-    let mut executor = adam.mixed_executor_with_options(
-        &graph,
-        MatMulPrecision::Tf32x3,
-        MixedOptions {
-            swiglu_pair_fusion: fused,
-            streaming_attention_layers: if streaming { depth } else { 0 },
-            incremental_allocation_reuse: true,
-            direct_master_bindings: true,
-            ..Default::default()
-        },
-    )?;
+    let mut executor =
+        adam.mixed_executor_with_options(&graph, MatMulPrecision::Tf32x3, options)?;
     executor.synchronize()?;
     ensure!(
         !fused
@@ -152,5 +195,66 @@ fn main() -> Result<()> {
             pool.reserved_high >> 20
         );
     }
+    Ok(())
+}
+
+/// Exercise the actual weighted pretraining graph and its FFN selector on
+/// the host, including a repeated layer with different masks on each pass.
+#[test]
+fn hybrid_checkpoint_plan_for_weighted_pretraining() -> Result<()> {
+    use tnsr::{
+        nn::{LayerLoop, RotaryDecoderConfig},
+        tensor::TensorExpr,
+    };
+    let config = tnsr_lm::ModelConfig {
+        base: RotaryDecoderConfig {
+            vocab: 128,
+            width: 128,
+            hidden: 256,
+            heads: 2,
+            layers: 2,
+            layer_loop: Some(LayerLoop {
+                start: 0,
+                end: 1,
+                repeats: 2,
+            }),
+            ..RotaryDecoderConfig::RUST_126M
+        },
+        attention: tnsr_lm::Attention {
+            window: Some(67),
+            global_every: Some(2),
+            kv_heads: Some(1),
+        },
+    };
+    let model = RotaryDecoder::new(config, 42)?;
+    let input = |name| IndexTensor::input(name, vec![1, 192]);
+    let loss = model.weighted_loss(
+        input("tokens"),
+        input("targets"),
+        TensorExpr::input("weights", vec![1, 192]),
+        ValueDType::BF16,
+    )?;
+    let mut graph = TensorGraph::new();
+    let out = graph.add_expr(&loss, false);
+    let graph = graph.with_gradients_with_options(
+        out,
+        GradientOptions {
+            compact_softmax: true,
+        },
+    );
+    let (graph, _) = model.checkpoint_ffn(graph)?;
+    let mut plan = tnsr::ptx::mixed::inspect_training_patterns(
+        &graph,
+        MixedOptions {
+            streaming_attention_layers: 3,
+            swiglu_pair_fusion: true,
+            incremental_allocation_reuse: true,
+            direct_master_bindings: true,
+            ..Default::default()
+        },
+    )?;
+    plan.windows.sort_unstable();
+    assert_eq!(plan.windows, [67, 67, 192]);
+    assert_eq!(plan.swiglu_pairs, 3);
     Ok(())
 }

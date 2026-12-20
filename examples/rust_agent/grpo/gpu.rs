@@ -2,7 +2,6 @@ use super::{Batch, Options, Resume, graph, persistent};
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use tnsr::{
-    nn::RotaryDecoder,
     parameters::NamedParameters,
     ptx::{
         mixed::MixedOptions,
@@ -11,6 +10,7 @@ use tnsr::{
     tensor::ValueDType,
     tile::MatMulPrecision,
 };
+use tnsr_lm::Decoder as RotaryDecoder;
 
 pub(super) fn update(
     model: &RotaryDecoder,

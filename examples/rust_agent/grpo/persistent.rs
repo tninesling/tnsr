@@ -4,7 +4,8 @@ use super::{Options, State, dataset};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
-use tnsr::{nn::RotaryDecoder, parameters::NamedParameters, tensor::Parameter};
+use tnsr::{parameters::NamedParameters, tensor::Parameter};
+use tnsr_lm::Decoder as RotaryDecoder;
 
 #[derive(Default)]
 pub(super) struct Resume<'a> {

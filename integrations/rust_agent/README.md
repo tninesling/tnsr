@@ -3,7 +3,7 @@
 These interfaces connect the [training design](../../docs/rust-coding-agent.md)
 to local tools. Run Python modules from the repo root with Python 3.11+.
 Keep generated artifacts under ignored `data/`. Use UTF-8 JSON and one
-object per line in JSONL. Versioned objects contain integer `version: 1`.
+object per line in JSONL. Versioned JSONL objects contain integer `version: 1`.
 All SHA-256 values are lowercase hex over exact file bytes. Fail on
 incompatible versions, changed digests, invalid IDs and inconsistent shapes.
 The synthetic [fixtures](fixtures/) exercise interchange without any private data.
@@ -74,13 +74,17 @@ supervised targets for scheduling. Record padded positions separately.
 
 Publish immutable checkpoint directories by rename after a successful update.
 Include `model/` as the existing NamedParameters archive with the serialized
-RotaryDecoderConfig, `optimizer/` as an archive with `first.<name>` and
+`tnsr_lm::ModelConfig`, `optimizer/` as an archive with `first.<name>` and
 `second.<name>` FP32 tensors, and `state.json`. State must identify version,
 tokenizer_sha256, dataset_sha256, split_sha256, optimizer settings and groups,
 schedule, sequence, initialization seed, completed step, cumulative valid_tokens
 and the next data cursor. Sequential v1 sampling has no mutable RNG.
 Reject mismatches before continuing. Generation needs only model and state
 plus the matching tokenizer. The early byte-infill checkpoints are separate.
+
+Dense checkpoints use v1, looped checkpoints use v2 and explicit attention
+settings use v3. See the [long-context experiment](../../docs/rust-agent-context.md)
+for model compatibility and the training flags required on resume.
 
 ## Evaluation and generation
 

@@ -4,10 +4,10 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{json, to_value};
 use std::{collections::HashMap, fs, path::Path};
 use tnsr::{
-    nn::RotaryDecoder,
     parameters::NamedParameters,
     ptx::resident::{AdamMoments, ResidentAdam},
 };
+use tnsr_lm::Decoder as RotaryDecoder;
 
 pub fn save(root: &Path, state: &State, model: &RotaryDecoder, adam: &ResidentAdam) -> Result<()> {
     let dest = root.join(format!("step-{}", state.step));

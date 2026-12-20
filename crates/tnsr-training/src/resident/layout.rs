@@ -1,0 +1,186 @@
+//! Stable optimizer layout and checkpoint validation, independent of device allocations.
+use super::{AdamGroup, AdamMoments, parameter_groups};
+use anyhow::{Context, Result, ensure};
+use std::{collections::HashMap, ops::Range};
+use tnsr_core::tensor::Parameter;
+
+/// A single shared weight and its slots in flattened optimizer buffers.
+pub struct ParameterSlot {
+    pub parameter: Parameter<f32>,
+    pub group: usize,
+    pub range: Range<usize>,
+    pub health_range: Range<usize>,
+}
+
+/// Offsets are in elements. Each parameter starts its own set of health reductions.
+pub struct ResidentLayout {
+    pub parameters: Vec<ParameterSlot>,
+    pub padded_len: usize,
+    pub health_len: usize,
+}
+
+impl ResidentLayout {
+    /// Check identities, groups, shapes and combined lengths before opening a device.
+    pub fn new(
+        parameters: Vec<(Parameter<f32>, usize)>,
+        groups: &[AdamGroup],
+        health_width: usize,
+        alignment: usize,
+    ) -> Result<Self> {
+        ensure!(
+            health_width > 0 && alignment > 0,
+            "resident layout requires positive widths"
+        );
+        let unique = parameter_groups(parameters, groups)?;
+        let mut slots = Vec::with_capacity(unique.len());
+        let (mut offset, mut health_offset) = (0usize, 0usize);
+        for (parameter, group) in unique.into_values() {
+            let len = parameter
+                .shape()
+                .iter()
+                .try_fold(1usize, |n, &d| n.checked_mul(d))
+                .context("parameter size overflow")?;
+            ensure!(
+                len > 0,
+                "resident parameter shape/length mismatch or empty parameter"
+            );
+            let end = offset
+                .checked_add(len)
+                .context("resident parameter total overflow")?;
+            let health_end = health_offset
+                .checked_add(len.div_ceil(health_width))
+                .context("resident health partial count overflow")?;
+            slots.push(ParameterSlot {
+                parameter,
+                group,
+                range: offset..end,
+                health_range: health_offset..health_end,
+            });
+            offset = end;
+            health_offset = health_end;
+        }
+        Ok(Self {
+            parameters: slots,
+            padded_len: offset
+                .checked_next_multiple_of(alignment)
+                .context("resident padding overflow")?,
+            health_len: health_offset
+                .checked_next_multiple_of(alignment)
+                .context("resident health padding overflow")?,
+        })
+    }
+}
+
+impl AdamMoments {
+    /// Validate every checkpoint value before either buffer is uploaded.
+    /// Supply parameter IDs and their contiguous ranges in storage order.
+    pub fn pack(
+        timestep: usize,
+        moments: &HashMap<usize, Self>,
+        ranges: impl ExactSizeIterator<Item = (usize, Range<usize>)>,
+        padded_len: usize,
+    ) -> Result<Self> {
+        ensure!(
+            timestep > 0 && i32::try_from(timestep).is_ok(),
+            "invalid Adam timestep"
+        );
+        ensure!(
+            moments.len() == ranges.len(),
+            "Adam parameter count mismatch"
+        );
+        let mut seen = std::collections::HashSet::new();
+        let mut first = Vec::new();
+        let mut second = Vec::new();
+        for (id, range) in ranges {
+            ensure!(
+                seen.insert(id)
+                    && first.len() == range.start
+                    && !range.is_empty()
+                    && range.end <= padded_len,
+                "invalid Adam parameter layout"
+            );
+            let state = moments.get(&id).context("missing Adam parameter state")?;
+            ensure!(
+                state.first.len() == range.len() && state.second.len() == range.len(),
+                "Adam moment length mismatch for parameter {}",
+                id
+            );
+            ensure!(
+                state.first.iter().all(|x| x.is_finite())
+                    && state.second.iter().all(|x| x.is_finite() && *x >= 0.),
+                "invalid Adam moments for parameter {}",
+                id
+            );
+            first.extend_from_slice(&state.first);
+            second.extend_from_slice(&state.second);
+        }
+        first.resize(padded_len, 0.);
+        second.resize(padded_len, 0.);
+        Ok(Self { first, second })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn tied_weights_have_one_padded_range_and_checked_moments() -> Result<()> {
+        let a = Parameter::new(vec![0.; 3], vec![3]);
+        let b = Parameter::new(vec![0.], vec![1]);
+        let layout = ResidentLayout::new(
+            vec![(b.clone(), 0), (a.clone(), 0), (a.clone(), 0)],
+            &[AdamGroup::new(0.1)],
+            2,
+            8,
+        )?;
+        assert_eq!((layout.padded_len, layout.health_len), (8, 8));
+        assert_eq!(layout.parameters.len(), 2);
+        assert_eq!(layout.parameters[0].range, 0..3);
+        assert_eq!(layout.parameters[1].health_range, 2..3);
+        let mut state = HashMap::from([
+            (
+                a.id(),
+                AdamMoments {
+                    first: vec![2.; 3],
+                    second: vec![4.; 3],
+                },
+            ),
+            (
+                b.id(),
+                AdamMoments {
+                    first: vec![1.],
+                    second: vec![1.],
+                },
+            ),
+        ]);
+        let ranges = || {
+            layout
+                .parameters
+                .iter()
+                .map(|s| (s.parameter.id(), s.range.clone()))
+        };
+        let packed = AdamMoments::pack(3, &state, ranges(), layout.padded_len)?;
+        assert_eq!(packed.first, [2., 2., 2., 1., 0., 0., 0., 0.]);
+        assert_eq!(packed.second, [4., 4., 4., 1., 0., 0., 0., 0.]);
+        assert!(AdamMoments::pack(0, &state, ranges(), 8).is_err());
+        state.get_mut(&b.id()).unwrap().second[0] = -1.;
+        assert!(AdamMoments::pack(3, &state, ranges(), 8).is_err());
+        Ok(())
+    }
+    #[test]
+    fn rejects_empty_or_overflowing_shapes_and_bad_widths() {
+        for (shape, width, alignment) in [
+            (vec![0], 256, 1024),
+            (vec![usize::MAX, 2], 256, 1024),
+            (vec![usize::MAX], 256, 1024),
+            (vec![1], 0, 1024),
+            (vec![1], 256, 0),
+        ] {
+            let p = Parameter::new(vec![], shape);
+            assert!(
+                ResidentLayout::new(vec![(p, 0)], &[AdamGroup::new(0.1)], width, alignment)
+                    .is_err()
+            );
+        }
+    }
+}

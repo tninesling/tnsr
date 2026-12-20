@@ -65,5 +65,23 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all --check
 
+      # Check feature wiring before the all-features build can unify dependencies.
+      - name: Check minimal workspace and standalone CUDA backend
+        run: |
+          cargo check --locked --workspace --no-default-features
+          cargo test --locked -p tnsr-compiler --no-default-features
+          cargo test --locked -p tnsr-ptx -p tnsr-runtime -p tnsr-training --no-default-features
+          cargo test --locked -p tnsr --no-default-features --features ptx --test core_boundaries
+          cargo check --locked -p tnsr-cuda --features cuda
+
+      - name: Check CUDA kernel builders without a driver
+        run: |
+          cargo check --locked -p tnsr-cuda-kernels --no-default-features --tests
+          cargo tree --locked -p tnsr-cuda-kernels --edges normal,build --prefix none > kernel-deps.txt
+          if grep -E '^(cudarc|tnsr-cuda|tnsr-runtime) ' kernel-deps.txt; then
+            echo "CUDA kernel builders must build independently of device execution"
+            exit 1
+          fi
+
       - name: Run clippy
         run: cargo clippy --workspace --all-targets --all-features --no-deps -- -D warnings

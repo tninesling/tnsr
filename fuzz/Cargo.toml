@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 arbitrary = "1.4"
 libfuzzer-sys = "0.4"
-tnsr = { path = "..", default-features = false }
+tnsr-core = { path = "../crates/tnsr-core", default-features = false }
 
 [[bin]]
 name = "tensor_expressions"

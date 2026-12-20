@@ -1,0 +1,9 @@
+[package]
+name = "tnsr-cuda-kernels"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tnsr-core = { path = "../tnsr-core", default-features = false }
+tnsr-tile = { path = "../tnsr-tile", default-features = false, features = ["cuda"] }
+anyhow = "1"

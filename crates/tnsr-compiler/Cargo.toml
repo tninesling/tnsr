@@ -1,0 +1,16 @@
+[package]
+name = "tnsr-compiler"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+fusion = ["tnsr-core/fusion", "tnsr-tile/fusion"]
+
+[dependencies]
+tnsr-core = { path = "../tnsr-core", default-features = false }
+tnsr-tile = { path = "../tnsr-tile", default-features = false }
+anyhow = "1.0.100"
+petgraph = "0.8.3"
+
+[dev-dependencies]
+half = "2.4"

@@ -1,0 +1,23 @@
+[package]
+name = "tnsr-nn"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tnsr-core = { path = "../tnsr-core", default-features = false }
+tnsr-cuda = { path = "../tnsr-cuda", default-features = false, optional = true }
+tnsr-tile = { path = "../tnsr-tile", default-features = false, optional = true }
+anyhow = "1.0.100"
+half = { version = "2.4", features = ["num-traits"] }
+rand = "0.9.2"
+serde = { version = "1.0", features = ["derive"] }
+
+[features]
+default = ["parallel"]
+parallel = ["tnsr-core/parallel", "tnsr-tile?/parallel", "tnsr-cuda?/parallel"]
+fusion = ["tnsr-core/fusion", "tnsr-tile?/fusion", "tnsr-cuda?/fusion"]
+cuda = ["tnsr-core/cuda", "dep:tnsr-tile", "tnsr-tile/cuda", "dep:tnsr-cuda", "tnsr-cuda/cuda"]
+
+[dev-dependencies]
+serde_json = "1.0"
+tnsr-cuda = { path = "../tnsr-cuda", default-features = false, features = ["decoder-test-support"] }

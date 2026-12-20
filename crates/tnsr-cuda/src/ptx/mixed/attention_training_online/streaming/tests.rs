@@ -1,0 +1,242 @@
+use super::super::oracle;
+use super::*;
+use crate::{
+    graph::{GradientOptions, WithGrad},
+    nn::{RotaryDecoder, RotaryDecoderConfig, softmax},
+    ptx::{
+        mixed::{MixedOptions, tests::cuda_available},
+        resident::{AdamGroup, ResidentAdam},
+    },
+    tensor::{IndexTensor, Parameter, TensorExpr, ValueDType},
+    tile::MatMulPrecision,
+};
+
+fn rotary(sequence: usize, compact: bool) -> Result<TensorGraph<f32, WithGrad>> {
+    let config = RotaryDecoderConfig {
+        layers: 2,
+        vocab: 128,
+        ..RotaryDecoderConfig::RUST_126M
+    };
+    let model = RotaryDecoder::new(config, 17)?;
+    let ids = |name| IndexTensor::input(name, vec![1, sequence]);
+    let loss = model.weighted_loss(
+        ids("tokens"),
+        ids("targets"),
+        TensorExpr::input("weights", vec![1, sequence]),
+        ValueDType::BF16,
+    )?;
+    let mut graph = TensorGraph::new();
+    let out = graph.add_expr(&loss, false);
+    Ok(graph.with_gradients_with_options(
+        out,
+        GradientOptions {
+            compact_softmax: compact,
+        },
+    ))
+}
+
+#[test]
+fn suppress_all_square_allocations_including_shared_mask() -> Result<()> {
+    let g = rotary(1024, true)?;
+    let mut last = HashMap::new();
+    let plan = Plan::new(&g, 2, &mut last)?;
+    for n in g.graph.node_indices() {
+        if g[n].shape().ends_with(&[1024, 1024]) {
+            assert!(!matches!(g[n], TensorGraphNode::Constant { .. }));
+            assert!(
+                plan.skip.contains(&n),
+                "escaping square node {n:?} {}",
+                g[n].name()
+            );
+        }
+    }
+    for p in &plan.pairs {
+        assert!(p.inputs.iter().all(|n| last[n] >= p.backward_position));
+        assert!(plan.emits(p.outputs[0]) && plan.emits(p.backward_boundary));
+    }
+    assert!(Plan::new(&g, 3, &mut last).is_err());
+    assert!(Plan::new(&rotary(127, true)?, 2, &mut last).is_err());
+    assert!(Plan::new(&rotary(128, false)?, 2, &mut last).is_err());
+    Ok(())
+}
+
+#[test]
+fn streaming_forward_and_gradients_match_independent_oracle() -> Result<()> {
+    if !cuda_available() {
+        return Ok(());
+    }
+    check_against_oracle(192)
+}
+
+#[test]
+fn streaming_window_forward_and_gradients_match_independent_oracle() -> Result<()> {
+    if !cuda_available() {
+        return Ok(());
+    }
+    for w in [1, 64, 67] {
+        check_against_oracle(w)?;
+    }
+    Ok(())
+}
+
+fn check_against_oracle(w: usize) -> Result<()> {
+    // The gradient with respect to the upstream multiplier is O. Reading
+    // that gradient checks every output despite resident lifetime reuse.
+    let (h, s) = (3, 192);
+    let shape = oracle::Shape::new(h, s, 64)?;
+    let n = shape.elements()?;
+    let data = [17, 23, 37, 41].map(|factor| {
+        (0..n)
+            .map(|i| (((i * factor + i / 13) % 127) as f32 - 63.) / 64.)
+            .collect::<Vec<_>>()
+    });
+    let [q, k, v, dy] = data
+        .each_ref()
+        .map(|x| x.iter().copied().map(f64::from).collect::<Vec<_>>());
+    let reference = oracle::evaluate_window(
+        shape,
+        oracle::Inputs {
+            query: &q,
+            key: &k,
+            value: &v,
+            incoming: &dy,
+        },
+        w,
+    )?;
+    check(h, s, w, data, |grads| {
+        for (actual, expected) in grads.iter().zip([
+            &reference.d_query,
+            &reference.d_key,
+            &reference.d_value,
+            &reference.output,
+        ]) {
+            let actual = actual.iter().copied().map(f64::from).collect::<Vec<_>>();
+            let metrics = oracle::error_metrics(expected, &actual)?;
+            assert!(
+                metrics.finite && metrics.relative_l2 < 0.02 && metrics.max_absolute < 0.025,
+                "{metrics:?}"
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn exact_causal_prefix_means_and_gradient_sums_at_8192() -> Result<()> {
+    if !cuda_available() {
+        return Ok(());
+    }
+    // Zero K gives uniform causal probabilities. Two different step
+    // functions expose head-stride, diagonal and last-tile mistakes.
+    let s = 8192;
+    let n = 2 * s * 64;
+    let steps = [s / 2, 3 * s / 4];
+    let mut v = vec![0.; n];
+    let mut dy = vec![0.; n];
+    for (h, &cut) in steps.iter().enumerate() {
+        for row in 0..s {
+            let i = (h * s + row) * 64;
+            v[i] = if row < cut { 1. } else { 0. };
+            dy[i] = 0.25;
+        }
+    }
+    let data = [vec![0.5; n], vec![0.; n], v, dy];
+    check(2, s, s, data, |[dq, dk, dv, output]| {
+        let close = |a: f32, b: f64| {
+            assert!(
+                (f64::from(a) - b).abs() < 0.0003 + 0.012 * b.abs(),
+                "{a} vs {b}"
+            )
+        };
+        assert!(dq.iter().all(|&x| x == 0.));
+        for (h, &cut) in steps.iter().enumerate() {
+            let (mut sum, mut weighted) = (0., 0.);
+            for row in (0..s).rev() {
+                let i = (h * s + row) * 64;
+                let len = (row + 1) as f64;
+                let mean = (cut.min(row + 1) as f64) / len;
+                close(output[i], mean);
+                sum += 0.25 / len;
+                weighted += 0.25 * mean / len;
+                close(dv[i], sum);
+                let key_grad = 0.0625 * ((if row < cut { sum } else { 0. }) - weighted);
+                for &x in &dk[i..i + 64] {
+                    close(x, key_grad);
+                }
+                assert!(
+                    output[i + 1..i + 64]
+                        .iter()
+                        .chain(&dv[i + 1..i + 64])
+                        .all(|&x| x == 0.)
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+fn check(
+    h: usize,
+    s: usize,
+    window: usize,
+    data: [Vec<f32>; 4],
+    verify: impl Fn([&[f32]; 4]) -> Result<()>,
+) -> Result<()> {
+    let n = h * s * 64;
+    let params = data
+        .each_ref()
+        .map(|x| Parameter::new(x.clone(), vec![1, h, s, 64]));
+    let [q, k, v, dy] = params
+        .each_ref()
+        .map(|p| TensorExpr::from(p.clone()).cast(ValueDType::BF16));
+    let mask = if window == s {
+        RotaryDecoder::causal_mask(s)?
+    } else {
+        window::mask(s, window, false)?
+    };
+    let scores = q.matmul(k.transpose()).cast(ValueDType::F32) * 0.125 + mask;
+    let output = softmax(scores, 3).cast(ValueDType::BF16).matmul(v);
+    // Keep a dependency from dO to O, as in the real decoder. A purely
+    // linear objective allows the graph to place dV before the forward pass.
+    let o = output.cast(ValueDType::F32);
+    let loss = (o.clone() * dy.cast(ValueDType::F32) + o.clone() * o * 0.)
+        .reshape(vec![n])
+        .reduce_sum(0);
+    let mut graph = TensorGraph::new();
+    let out = graph.add_expr(&loss, false);
+    let graph = graph.with_gradients_with_options(
+        out,
+        GradientOptions {
+            compact_softmax: true,
+        },
+    );
+    let mut owner = ResidentAdam::new_with_graph_replay(
+        params.iter().cloned().map(|p| (p, 0)).collect(),
+        vec![AdamGroup::new(0.)],
+    )?;
+    owner.begin_step()?;
+    let mut exec = owner.mixed_executor_with_options(
+        &graph,
+        MatMulPrecision::Tf32x3,
+        MixedOptions {
+            incremental_allocation_reuse: true,
+            streaming_attention_layers: 1,
+            direct_master_bindings: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(exec.info().streaming_attention_pairs, 1);
+    assert_eq!(exec.info().streaming_attention_workspace_bytes, h * s * 12);
+    assert!(exec.info().immutable_source_bytes < s * s * 4);
+    for _ in 0..2 {
+        owner.begin_step()?;
+        owner.accumulate_mixed(&mut exec, &graph, HashMap::new(), HashMap::new())?;
+        owner.step(0.)?;
+        let grads = owner.gradients()?;
+        verify(params.each_ref().map(|p| grads[&p.id()].as_slice()))?;
+    }
+    Ok(())
+}
+
+#[path = "window.rs"]
+mod window;

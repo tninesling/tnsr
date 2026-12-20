@@ -19,11 +19,11 @@ The current `MatMulPrecision::StrictF32` selects scalar F32 accumulation and
 disables TF32. Its documentation promises increasing-K scalar accumulation.
 The register lowering additionally comments that each product is multiplied
 then added separately. It calls `Inst::mul_f32` and `Inst::add_f32` in that order.
-See [policy selection](../../src/tile/matmul_schedule.rs#L7),
-[register lowering](../../src/ptx/graph/matmul.rs#L201), and
-[small scalar lowering](../../src/ptx/graph.rs#L1212).
+See [policy selection](../../crates/tnsr-tile/src/tile/matmul_schedule.rs#L7),
+[register lowering](../../crates/tnsr-cuda/src/ptx/graph/matmul.rs#L216), and
+[small scalar lowering](../../crates/tnsr-cuda/src/ptx/graph.rs#L1408).
 
-However, [F32 code generation](../../src/ptx/codegen.rs#L419)
+However, [F32 code generation](../../crates/tnsr-ptx/src/codegen.rs#L421)
 emits `mul.f32` and `add.f32`, without explicit rounding modifiers. The module
 is passed directly to the CUDA driver with `load_module(Ptx::from_src(...))`;
 this call site specifies no option disabling contraction. NVIDIA documents

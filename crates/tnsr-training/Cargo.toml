@@ -1,0 +1,11 @@
+[package]
+name = "tnsr-training"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tnsr-core = { path = "../tnsr-core", default-features = false }
+tnsr-tile = { path = "../tnsr-tile", default-features = false }
+num-traits = "0.2"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }

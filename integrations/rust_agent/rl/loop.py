@@ -18,7 +18,9 @@ def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for field in ("trainer", "checkpoint", "tokenizer", "out"):
         parser.add_argument(field, type=Path)
-    parser.add_argument("--reward-bank", type=Path, help="additional verified training-only tasks")
+    bank = parser.add_mutually_exclusive_group()
+    bank.add_argument("--reward-bank", type=Path, help="additional verified training-only tasks")
+    bank.add_argument("--bash-bank", type=Path, help="Bash training reservation, no shell execution")
     for field, value in (("rounds", 2), ("limit", 32), ("samples", 8), ("workers", 2),
                          ("seed", 1219), ("epochs", 1)):
         parser.add_argument("--"+field, type=int, default=value)
@@ -71,6 +73,11 @@ def plan(args):
     modules = ["rl/loop", "rl/loop_data", "rl/rollouts", "rl/score", "rl/problems", "rl/contrast",
                "rl/curriculum", "expansion/bridge", "expansion/reward", "evaluation/harness",
                "evaluation/runner", "contracts", "night/build", "night/score", "retention/long_score"]
+    if args.bash_bank is not None:
+        from ..bash import reward as bash
+        tasks, inputs["bash"] = bash.load(args.bash_bank, "train", args.tokenizer)
+        require(args.rounds * args.limit <= len(tasks), "Bash reservation exhausted")
+        modules += ["bash/reward", "bash/simulate", "bash/verify", "bash/pack", "bash/exercises/generate"]
     inputs["code"] = {k: digest(root/(k+".py")) for k in modules}
     settings = {k: str(v) if isinstance(v, Path) else v for k,v in vars(args).items()
                 if k not in ("run", "resume", "rounds", "workers")}
@@ -124,7 +131,12 @@ def sample_round(args, inputs, history, codec, folder):
     parent = current(args, history)
     before = history[-1]["archive"] if history else inputs["reference"]
     step = history[-1]["optimizer_step"] if history else 0
-    stage, options = loop_data.window(history, args.limit, args.reward_bank)
+    if args.bash_bank is None:
+        stage, options = loop_data.window(history, args.limit, args.reward_bank)
+    else:
+        stage = "bash"
+        options = dict(limit=args.limit, offset=len(history)*args.limit, bridge=False,
+                       level=None, reward_bank=None, bash_bank=args.bash_bank)
     seed = args.seed + len(history)*args.limit*args.samples
     print(f"Round {len(history)+1} {stage} offset {options['offset']} seed {seed}", flush=True)
     report = rollouts.run(args.trainer, parent, args.tokenizer, folder, split="train",
@@ -138,6 +150,9 @@ def sample_round(args, inputs, history, codec, folder):
         expected["bridge_sha256"] = inputs["code"]["expansion/bridge"]
     if options["reward_bank"]:
         expected["reward_bank_sha256"] = inputs["bank"]
+    if args.bash_bank is not None:
+        expected["bash_sha256"] = inputs["bash"]
+        options.update(tokenizer=args.tokenizer, fingerprint=inputs["bash"])
     kl = loop_data.audit(folder, report, expected, options, args.samples, codec)
     require(archive(args.checkpoint, False) == inputs["reference"]
             and (step == 0 or archive(parent, True) == before)

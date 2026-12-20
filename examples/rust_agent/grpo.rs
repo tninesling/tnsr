@@ -16,11 +16,12 @@ use std::{collections::HashMap, path::PathBuf};
 use tnsr::{
     Executor, SimpleExecutor,
     graph::{GradientOptions, TensorGraph, WithGrad},
-    nn::{self, RotaryDecoder},
+    nn,
     optimizer::Adam,
     parameters::NamedParameters,
     tensor::{IndexTensor, TensorExpr, ValueDType},
 };
+use tnsr_lm::Decoder as RotaryDecoder;
 
 type Tensor = TensorExpr<f32>;
 type Graph = TensorGraph<f32, WithGrad>;

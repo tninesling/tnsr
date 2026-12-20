@@ -1,34 +1,51 @@
+[workspace]
+members = [
+    "crates/tnsr-core",
+    "crates/tnsr-tile",
+    "crates/tnsr-compiler",
+    "crates/tnsr-ptx",
+    "crates/tnsr-cuda",
+    "crates/tnsr-cuda-kernels",
+    "crates/tnsr-runtime",
+    "crates/tnsr-training",
+    "crates/tnsr-nn",
+    "crates/tnsr-lm",
+    "crates/tnsr-inference",
+]
+default-members = [".", "crates/tnsr-*"]
+exclude = ["fuzz"]
+resolver = "3"
+
 [package]
 name = "tnsr"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+tnsr-ptx = { path = "crates/tnsr-ptx", optional = true }
+tnsr-runtime = { path = "crates/tnsr-runtime", default-features = false }
+tnsr-training = { path = "crates/tnsr-training" }
+tnsr-compiler = { path = "crates/tnsr-compiler" }
+tnsr-core = { path = "crates/tnsr-core", default-features = false }
+tnsr-tile = { path = "crates/tnsr-tile", default-features = false }
+tnsr-cuda = { path = "crates/tnsr-cuda", default-features = false, optional = true }
+tnsr-nn = { path = "crates/tnsr-nn", default-features = false }
 anyhow = "1.0.100"
-arbitrary = "1.4"
-bumpalo = { version = "3.14", features = ["collections", "boxed"] }
-itertools = "0.14.0"
-lazy_static = "1.5.0"
 petgraph = "0.8.3"
 tracing = "0.1.41"
-tracing-chrome = "0.7.2"
-tracing-subscriber = "0.3.18"
-cudarc = { version = "0.17.3", features = ["cuda-12090", "f16"], optional = true }
-rayon = { version = "1.11", optional = true }
-egg = "0.10.0"
 half = { version = "2.4", features = ["num-traits"] }
 num-traits = "0.2"
-rand = "0.9.2"
+cudarc = { version = "0.17.3", features = ["cuda-12090", "f16"], optional = true }
 
 [features]
 default = ["parallel"]
-cuda = ["cudarc"]
-fusion = []
-parallel = ["rayon"]
-# Compatibility alias; `cuda` always uses the tiled PTX executor
-ptx = []
+cuda = ["tnsr-runtime/cuda", "cudarc", "tnsr-core/cuda", "tnsr-tile/cuda", "tnsr-cuda/cuda", "tnsr-nn/cuda"]
+fusion = ["tnsr-runtime/fusion", "tnsr-compiler/fusion", "tnsr-core/fusion", "tnsr-tile/fusion", "tnsr-cuda?/fusion", "tnsr-nn/fusion"]
+parallel = ["tnsr-runtime/parallel", "tnsr-core/parallel", "tnsr-tile/parallel", "tnsr-cuda?/parallel", "tnsr-nn/parallel"]
+# Preserve the old optional dependency feature for downstream manifests.
+rayon = ["parallel"]
+# Provide the PTX writer on hosts without a CUDA driver.
+ptx = ["dep:tnsr-ptx"]
 
 [[bench]]
 name = "cpu"
@@ -55,6 +72,13 @@ harness = false
 required-features = ["cuda"]
 
 [dev-dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+arbitrary = "1.4"
+itertools = "0.14.0"
+rand = "0.9.2"
+tnsr-inference = { path = "crates/tnsr-inference", default-features = false }
+tnsr-lm = { path = "crates/tnsr-lm", default-features = false }
 clap = { version = "4.3.7", features = ["derive"] }
 criterion = "0.7.0"
 flate2 = "1.1.5"

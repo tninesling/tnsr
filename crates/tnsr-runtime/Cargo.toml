@@ -1,0 +1,18 @@
+[package]
+name = "tnsr-runtime"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = ["parallel"]
+cuda = ["dep:tnsr-cuda", "tnsr-cuda/cuda", "tnsr-core/cuda", "dep:tracing"]
+parallel = ["tnsr-core/parallel", "tnsr-cuda?/parallel"]
+fusion = ["tnsr-core/fusion", "tnsr-cuda?/fusion"]
+
+[dependencies]
+tnsr-core = { path = "../tnsr-core", default-features = false }
+tnsr-cuda = { path = "../tnsr-cuda", optional = true, default-features = false }
+anyhow = "1"
+half = { version = "2.4", features = ["num-traits"] }
+num-traits = "0.2"
+tracing = { version = "0.1", optional = true }

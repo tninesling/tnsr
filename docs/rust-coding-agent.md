@@ -12,6 +12,19 @@ model sizes on the same GPU. No production run is scheduled.
 See the [versioned interfaces](../integrations/rust_agent/README.md) for the
 shared split, tokenizer, training records, checkpoints and evaluation protocol.
 
+See the [long-context experiment](rust-agent-context.md) for activation
+checkpointing, hybrid attention, grouped queries and cached decoding.
+
+The [diagram research plan](rust-agent-diagrams.md) extends the Rust agent
+with architecture edits, SVG flame graphs and a later experiment on reading
+screenshots. The [persistent tool library proposal](rust-agent-tool-library.md)
+tests whether the agent can save time by finding, reusing and revising
+Rust programs it wrote in earlier requests.
+
+The [Bash curriculum and RL plan](rust-agent-bash-rl.md) starts with
+read-only commands on synthetic filesystems. The [preparation guide](../integrations/rust_agent/bash/README.md)
+covers local reading material, command demonstrations and held-out tasks.
+
 ## What success means
 
 Given a failing Rust test or a concrete change request, retrieve relevant
@@ -45,7 +58,7 @@ Tying saves 12,582,912 weights. Rotary positions allow a different sequence
 length per compiled graph with the same weights. Useful context must still
 be learned and tested at each length.
 
-The [decoder](../src/nn/rotary_decoder.rs) exposes
+The [decoder](../crates/tnsr-nn/src/nn/rotary_decoder.rs) exposes
 `RotaryDecoderConfig::RUST_126M`, `RotaryDecoder::new`, named parameters,
 `forward` and `loss`. Use exact integer IDs shaped `[batch, sequence]`.
 For weights-only restores, deserialize the archive config from
@@ -55,7 +68,7 @@ second model allocation.
 
 The caller shifts labels by one. The current mean loss includes every
 position. Use full sequences until masked training is implemented. The
-[normalization and rotary primitives](../src/nn/rotary.rs) also work in
+[normalization and rotary primitives](../crates/tnsr-nn/src/nn/rotary.rs) also work in
 FP32 reference graphs. The existing GPT has learned positions, LayerNorm
 and a different feed-forward block. Its checkpoints and KV cache layout
 are specific to that architecture.
@@ -115,7 +128,7 @@ including compilation took 9.02 seconds on that run. With the compact
 position mask, the 8K probe reached 9,496 tokens/s on update two, with
 the same displayed losses and peak pool usage. Each mask now needs two
 position vectors and one scalar on the host (64 KiB plus four bytes at 8K).
-[CUDA tests](../src/ptx/mixed/attention_training_online/streaming/tests.rs)
+[CUDA tests](../crates/tnsr-cuda/src/ptx/mixed/attention_training_online/streaming/tests.rs)
 compare O, dQ, dK and dV with an independent FP64 reference at 192 tokens
 and analytic prefix means and gradient sums at 8,192. The latter uses
 two heads with uniform causal probabilities. The tests also check that
@@ -165,7 +178,7 @@ would occupy 384 MiB per sequence for this model.
    equations. AdamW rejects experimental borrowed BF16 gradients and BF16
    master shadows because those paths generate their own Adam kernels.
 2. **Implemented for the 126M decoder.** The
-   [early streaming planner](../src/ptx/mixed/attention_training_online/streaming.rs)
+   [early streaming planner](../crates/tnsr-cuda/src/ptx/mixed/attention_training_online/streaming.rs)
    extends [issue #30](https://github.com/tninesling/tnsr/issues/30).
    It recognizes a complete pair before allocating the ordinary graph and
    reuses the existing generated online forward, dQ and dK/dV kernels.

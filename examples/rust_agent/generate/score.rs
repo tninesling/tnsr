@@ -49,7 +49,7 @@ pub fn score_next(checkpoint: &Path, tokenizer: &Path) -> Result<()> {
     let (state, model) = load(checkpoint)?;
     let vocab = model.config().vocab;
     dataset::check_tokenizer(tokenizer, &state.tokenizer_sha256, vocab)?;
-    let mut decoder = cached::Decoder::new(&model)?;
+    let mut decoder = super::cache(&model)?;
     drop(model);
     let mut output = io::stdout().lock();
     for line in io::stdin().lock().lines() {
@@ -104,7 +104,7 @@ fn serve_scores(checkpoint: &Path, tokenizer: &Path, actions: bool) -> Result<()
     let (state, model) = load(checkpoint)?;
     let vocab = model.config().vocab;
     dataset::check_tokenizer(tokenizer, &state.tokenizer_sha256, vocab)?;
-    let mut decoder = cached::Decoder::new(&model)?;
+    let mut decoder = super::cache(&model)?;
     drop(model);
     let mut output = io::stdout().lock();
     for line in io::stdin().lock().lines() {
@@ -175,7 +175,8 @@ fn action_scores(
 
 #[test]
 fn looped_teacher_forcing_matches_independent_prefixes() -> Result<()> {
-    use tnsr::nn::{LayerLoop, RotaryDecoder, RotaryDecoderConfig};
+    use tnsr::nn::{LayerLoop, RotaryDecoderConfig};
+    use tnsr_lm::Decoder as RotaryDecoder;
     let config = RotaryDecoderConfig {
         vocab: 11,
         width: 8,
@@ -191,7 +192,7 @@ fn looped_teacher_forcing_matches_independent_prefixes() -> Result<()> {
         ..RotaryDecoderConfig::RUST_126M
     };
     let model = RotaryDecoder::new(config, 42)?;
-    let mut decoder = cached::Decoder::new(&model)?;
+    let mut decoder = super::cache(&model)?;
     let prompt = [5, 3, 7];
     let targets = [9, 2, 10];
     let scores = action_scores(&mut decoder, &prompt, &targets, 1.)?;
@@ -209,7 +210,8 @@ fn looped_teacher_forcing_matches_independent_prefixes() -> Result<()> {
 #[test]
 fn action_alignment_eos_and_prefix_reuse() -> Result<()> {
     use super::{Backend, Request, Sampling, generate};
-    use tnsr::nn::{RotaryDecoder, RotaryDecoderConfig};
+    use tnsr::nn::RotaryDecoderConfig;
+    use tnsr_lm::Decoder as RotaryDecoder;
     let model = RotaryDecoder::new(
         RotaryDecoderConfig {
             vocab: 269,
@@ -222,8 +224,8 @@ fn action_alignment_eos_and_prefix_reuse() -> Result<()> {
         },
         42,
     )?;
-    let mut sampler = Backend::Cached(Box::new(cached::Decoder::new(&model)?));
-    let mut frozen = cached::Decoder::new(&model)?;
+    let mut sampler = Backend::Cached(Box::new(super::cache(&model)?));
+    let mut frozen = super::cache(&model)?;
     let a = [257, 261, 268];
     let b = [257, 260, 268];
     for (seed, prompt, temperature) in [(42, a, 0.8), (4, a, 0.4), (77, b, 1.2), (42, a, 0.8)] {

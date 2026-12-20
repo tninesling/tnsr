@@ -4,9 +4,9 @@ use std::collections::HashMap;
 
 use arbitrary::{Arbitrary, Unstructured};
 use libfuzzer_sys::fuzz_target;
-use tnsr::graph::TensorGraph;
-use tnsr::tensor::{BinaryOp, ExprKind, TensorExpr, UnaryOp};
-use tnsr::{Executor, SimpleExecutor};
+use tnsr_core::graph::TensorGraph;
+use tnsr_core::tensor::{BinaryOp, ExprKind, TensorExpr, UnaryOp};
+use tnsr_core::{Executor, SimpleExecutor};
 
 fn evaluate(expr: &TensorExpr<f32>, inputs: &HashMap<String, Vec<f32>>) -> Vec<f32> {
     match expr.kind() {

@@ -1,0 +1,18 @@
+[package]
+name = "tnsr-lm"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tnsr-core = { path = "../tnsr-core", default-features = false }
+tnsr-nn = { path = "../tnsr-nn", default-features = false }
+anyhow = "1.0"
+clap = { version = "4.3.7", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+
+[features]
+default = ["parallel"]
+parallel = ["tnsr-core/parallel", "tnsr-nn/parallel"]
+
+[dev-dependencies]
+serde_json = "1.0"

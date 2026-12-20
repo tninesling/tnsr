@@ -13,4 +13,4 @@
 - Unsafe: minimize and isolate; gate SIMD with `#[cfg(target_arch = "x86_64")]` and `is_x86_feature_detected!("avx2")`; document safety invariants.
 - Features: CUDA is optional; enable via `--features cuda` for GPU paths/benches.
 - Tests style: colocate under `#[cfg(test)]`; use epsilon comparisons for floats.
-- CUDA kernels: lower Tile IR to generated PTX via `src/ptx`; loaded and launched by `src/ptx/executor.rs`.
+- CUDA kernels: build device-independent descriptions of NVIDIA kernels in `crates/tnsr-cuda-kernels/src`, lower Tile IR in `crates/tnsr-cuda/src/ptx/graph.rs` and emit PTX via `crates/tnsr-ptx/src`; loaded and launched by `crates/tnsr-cuda/src/ptx/executor.rs`.

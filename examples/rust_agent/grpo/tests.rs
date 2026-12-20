@@ -121,25 +121,42 @@ fn decoder_update_raises_rewarded_log_odds_and_loads_checkpoint() -> Result<()> 
             repeats: 2,
         }),
     ] {
-        check_checkpoint_update(layer_loop)?;
+        check_checkpoint_update(layer_loop, tnsr_lm::Attention::default())?;
     }
     Ok(())
 }
 
-fn check_checkpoint_update(layer_loop: Option<tnsr::nn::LayerLoop>) -> Result<()> {
-    let model = RotaryDecoder::new(
-        RotaryDecoderConfig {
-            vocab: 269,
-            layer_loop,
-            layers: 1,
-            width: 8,
-            heads: 1,
-            hidden: 16,
-            max_sequence: 8,
-            ..RotaryDecoderConfig::RUST_126M
+#[test]
+fn grouped_window_policy_survives_checkpoint_and_update() -> Result<()> {
+    check_checkpoint_update(
+        Some(tnsr::nn::LayerLoop {
+            start: 0,
+            end: 1,
+            repeats: 2,
+        }),
+        tnsr_lm::Attention {
+            window: Some(1),
+            global_every: Some(2),
+            kv_heads: Some(1),
         },
-        42,
-    )?;
+    )
+}
+
+fn check_checkpoint_update(
+    layer_loop: Option<tnsr::nn::LayerLoop>,
+    attention: tnsr_lm::Attention,
+) -> Result<()> {
+    let base = RotaryDecoderConfig {
+        vocab: 269,
+        layer_loop,
+        layers: 1,
+        width: 8,
+        heads: if attention.kv_heads.is_some() { 2 } else { 1 },
+        hidden: 16,
+        max_sequence: 8,
+        ..RotaryDecoderConfig::RUST_126M
+    };
+    let model = RotaryDecoder::new(tnsr_lm::ModelConfig { base, attention }, 42)?;
     let before = logs(&model)?;
     let root = PathBuf::from("target").join(format!("grpo-test-{}", rand::random::<u64>()));
     let checkpoint = root.join("start");
@@ -193,9 +210,19 @@ fn check_checkpoint_update(layer_loop: Option<tnsr::nn::LayerLoop>) -> Result<()
         (2, 4, 2)
     );
     assert_eq!(restored.config().layer_loop, layer_loop);
+    assert_eq!(restored.config().attention, attention);
     assert_eq!(state.version, crate::checkpoint_version(model.config()));
     let after = logs(&restored)?;
     assert!(after[98] - after[99] > before[98] - before[99]);
+    if state.version == 3 {
+        let mut wrong_version = state;
+        wrong_version.version = 2;
+        fs::write(
+            output.join("state.json"),
+            serde_json::to_vec(&wrong_version)?,
+        )?;
+        assert!(load(&output).is_err());
+    }
     fs::remove_dir_all(root)?;
     Ok(())
 }

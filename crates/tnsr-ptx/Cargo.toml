@@ -1,0 +1,12 @@
+[package]
+name = "tnsr-ptx"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+test-support = []
+
+[dependencies]
+tnsr-tile = { path = "../tnsr-tile", default-features = false }
+bumpalo = { version = "3.14", features = ["collections", "boxed"] }
+itertools = "0.14.0"

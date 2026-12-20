@@ -137,9 +137,10 @@ def main():
         "source_sha256": {str(p): digest(p) for p in sorted([
             Path("Cargo.toml"), Path("Cargo.lock"),
             Path("examples/shared_memory_probe.rs"), Path("examples/online_weight_probe.rs"),
-            Path("src/ptx/executor.rs"), Path("src/tile/graph.rs"),
-            Path("src/tile/matmul_schedule.rs"), Path("src/tile/normalized_schedule.rs"),
-            Path("src/ptx/graph.rs"), Path("src/tile/layout.rs"),
+            Path("crates/tnsr-cuda/src/ptx/executor.rs"), Path("crates/tnsr-tile/src/tile/graph.rs"),
+            Path("crates/tnsr-tile/src/tile/matmul_schedule.rs"), Path("crates/tnsr-tile/src/tile/normalized_schedule.rs"),
+            Path("crates/tnsr-cuda/src/ptx/graph.rs"), Path("crates/tnsr-tile/src/tile/layout.rs"),
+            Path("crates/tnsr-ptx/src/codegen.rs"), Path("crates/tnsr-ptx/src/instructions.rs"),
         ])},
         "started_unix": time.time(), "cases": [],
     }

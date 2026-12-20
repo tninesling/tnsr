@@ -1,5 +1,4 @@
-mod cached;
-mod linear;
+use tnsr_inference as cached;
 mod score;
 use super::{dataset, load};
 use anyhow::{Context, Result, ensure};
@@ -17,9 +16,9 @@ use std::{
 };
 use tnsr::{
     Executor, SimpleExecutor,
-    nn::RotaryDecoder,
     tensor::{IndexTensor, ValueDType},
 };
+use tnsr_lm::Decoder as RotaryDecoder;
 
 #[derive(Deserialize)]
 struct Request {
@@ -60,8 +59,18 @@ fn choose(values: &[f32], sampler: Option<&mut (f64, StdRng)>) -> Result<usize> 
     Ok(WeightedIndex::new(weights)?.sample(rng))
 }
 
+fn cache(model: &RotaryDecoder) -> Result<cached::Decoder> {
+    let cfg = model.config();
+    cached::Decoder::from_grouped_parameters(
+        cfg.base,
+        model.parameters(),
+        cfg.kv_heads(),
+        &cfg.windows()?,
+    )
+}
+
 enum Backend {
-    Reference(RotaryDecoder),
+    Reference(Box<RotaryDecoder>),
     Cached(Box<cached::Decoder>),
 }
 
@@ -137,11 +146,11 @@ pub fn serve(checkpoint: &Path, tokenizer: &Path, cached: bool) -> Result<()> {
     dataset::check_tokenizer(tokenizer, &state.tokenizer_sha256, model.config().vocab)?;
     let vocab = model.config().vocab;
     let mut backend = if cached {
-        let packed = cached::Decoder::new(&model)?;
+        let packed = cache(&model)?;
         drop(model);
         Backend::Cached(Box::new(packed))
     } else {
-        Backend::Reference(model)
+        Backend::Reference(Box::new(model))
     };
     let mut output = io::stdout().lock();
     for line in io::stdin().lock().lines() {
@@ -181,7 +190,7 @@ fn greedy_stop_and_budget() -> Result<()> {
         sampling: None,
         return_logprobs: false,
     };
-    let mut backend = Backend::Reference(model);
+    let mut backend = Backend::Reference(Box::new(model));
     let reply = generate(&mut backend, 269, 3, req(vec![]))?;
     let ids: Vec<u32> = serde_json::from_value(reply["generated_ids"].clone())?;
     assert_eq!(ids.len(), 1);
@@ -231,7 +240,7 @@ fn cached_prefill_and_decode_match_graph_after_reset() -> Result<()> {
         let expected = (1..=ids.len())
             .map(|n| reference(&model, &ids[..n]))
             .collect::<Result<Vec<_>>>()?;
-        let mut decoder = cached::Decoder::new(&model)?;
+        let mut decoder = cache(&model)?;
         for prefill in [1, 4, 6, ids.len()] {
             decoder.reset();
             let mut start = 0;
@@ -269,5 +278,52 @@ fn sampling_repeats_with_seed_and_rejects_zero_temperature() -> Result<()> {
     assert_eq!(draws, sample(1.)?);
     assert!(draws.contains(&1) && draws.contains(&0) && !draws.contains(&2));
     assert!(sample(0.).is_err());
+    Ok(())
+}
+
+/// Exercise serialization and both executors together, including ring wraparound.
+#[test]
+fn hybrid_grouped_cache_matches_full_prefixes() -> Result<()> {
+    use tnsr::nn::{LayerLoop, RotaryDecoderConfig};
+    use tnsr_lm::{Attention, ModelConfig};
+    for kv_heads in [None, Some(1), Some(2)] {
+        let config = ModelConfig {
+            base: RotaryDecoderConfig {
+                vocab: 23,
+                width: 16,
+                heads: 4,
+                layers: 3,
+                hidden: 32,
+                max_sequence: 12,
+                layer_loop: Some(LayerLoop {
+                    start: 0,
+                    end: 1,
+                    repeats: 2,
+                }),
+                ..RotaryDecoderConfig::RUST_126M
+            },
+            attention: Attention {
+                window: Some(3),
+                global_every: Some(2),
+                kv_heads,
+            },
+        };
+        let source = RotaryDecoder::new(config, 17)?;
+        let model = RotaryDecoder::from_parameters(
+            serde_json::from_value(serde_json::to_value(source.config())?)?,
+            source.parameters().clone(),
+        )?;
+        let mut cached = cache(&model)?;
+        let ids = [2, 7, 1, 5, 6, 4, 8, 5, 11, 8];
+        for n in 1..=ids.len() {
+            let expected = reference(&model, &ids[..n])?;
+            let actual = cached.append(&ids[n - 1..n])?;
+            assert_eq!(actual.len(), expected.len());
+            for (x, y) in expected.iter().zip(actual) {
+                assert!((x - y).abs() < 2e-5, "{kv_heads:?} at {n}: {x} != {y}");
+            }
+            assert_eq!(cached.cache_bytes(), config.kv_elements(n)? * 4);
+        }
+    }
     Ok(())
 }

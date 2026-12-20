@@ -3,14 +3,14 @@
 mod checkpoint;
 mod dataset;
 mod generate;
+mod grpo;
 #[cfg(feature = "cuda")]
 mod metrics;
-#[cfg(feature = "cuda")]
 mod preset;
 #[cfg(feature = "cuda")]
 mod train;
 use anyhow::{Result, ensure};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -26,8 +26,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Print preset sizes and zero-based physical layer execution orders as JSON.
+    Models,
+    /// Score each target in order using cached FP32 decoding. JSONL [id, prompt_ids, target_ids].
+    ScoreTargets {
+        checkpoint: PathBuf,
+        tokenizer: PathBuf,
+    },
+    /// Sampled-action log probabilities at the request temperature, including any stop action.
+    ScoreActions {
+        checkpoint: PathBuf,
+        tokenizer: PathBuf,
+    },
     /// Verify every row and digest offline, without constructing a model.
     Inspect { dataset: PathBuf },
+    /// Apply grouped, clipped policy gradients to a batch of scored rollouts.
+    Grpo(grpo::Options),
     /// Score candidate next tokens for each JSONL prompt using the cached CPU decoder.
     ScoreNext {
         checkpoint: PathBuf,
@@ -65,14 +79,26 @@ struct State {
     optimizer: serde_json::Value,
 }
 
+// Old readers ignore unknown configuration fields. Mark looped checkpoints
+// separately so those readers cannot silently execute a shallower model.
+fn checkpoint_version(config: tnsr::nn::RotaryDecoderConfig) -> u32 {
+    if config.layer_loop.is_some() { 2 } else { 1 }
+}
+
 fn load(path: &Path) -> Result<(State, RotaryDecoder)> {
     let state: State = serde_json::from_slice(&fs::read(path.join("state.json"))?)?;
     ensure!(
-        state.version == 1 && state.step > 0 && state.split_sha256 == dataset::split_hash(),
+        matches!(state.version, 1 | 2)
+            && state.step > 0
+            && state.split_sha256 == dataset::split_hash(),
         "incompatible checkpoint"
     );
     let (params, config) = NamedParameters::load(path.join("model"))?;
     let model = RotaryDecoder::from_parameters(serde_json::from_value(config)?, params)?;
+    ensure!(
+        state.version == checkpoint_version(model.config()),
+        "checkpoint version and loop configuration disagree"
+    );
     ensure!(
         (2..=model.config().max_sequence).contains(&state.sequence),
         "invalid context"
@@ -82,6 +108,32 @@ fn load(path: &Path) -> Result<(State, RotaryDecoder)> {
 
 fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::Models => {
+            let mut models = Vec::new();
+            for preset in preset::Preset::value_variants() {
+                let config = preset.config();
+                if let Some(name) = preset.to_possible_value() {
+                    models.push(serde_json::json!({
+                        "name": name.get_name(),
+                        "parameters": config.parameter_count()?,
+                        "physical_layers": config.layers,
+                        "effective_layers": config.effective_layers()?,
+                        "layer_order": config.layer_order()?,
+                    }));
+                }
+            }
+            println!("{}", serde_json::to_string(&models)?);
+            Ok(())
+        }
+        Command::ScoreTargets {
+            checkpoint,
+            tokenizer,
+        } => generate::score_targets(&checkpoint, &tokenizer),
+        Command::ScoreActions {
+            checkpoint,
+            tokenizer,
+        } => generate::score_actions(&checkpoint, &tokenizer),
+        Command::Grpo(opts) => grpo::run(opts),
         Command::Inspect { dataset } => {
             let data = dataset::Dataset::open(&dataset)?;
             println!(

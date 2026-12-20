@@ -591,9 +591,12 @@ def lengths_report(codec, rows):
 
 
 def prepare(prior, out):
+    write_bank(prior, out, make_splits())
+
+
+def write_bank(prior, out, splits):
     tokenizer = prior / "tokenizer.json"
     codec = Tokenizer.load(tokenizer)
-    splits = make_splits()
     manifest = dict(version=VERSION, sequence=SEQUENCE, tokenizer_sha256=digest(tokenizer),
                     prior_sha256=check_overlap(prior, splits))
     require(not out.exists(), "choose a new output directory")

@@ -9,6 +9,7 @@ from ..contracts import digest, require
 from ..evaluation.runner import Checker
 from ..night.build import read_tasks, source
 from ..night.score import admissible, predictions
+from . import wording
 
 
 def valid_body(body):
@@ -22,11 +23,7 @@ def valid_body(body):
     return admissible(syntax)
 
 
-def score(day, bank, cp, split):
-    out = cp/f"long-{split}.json"
-    require(not out.exists(), "scores already present")
-    checker = Checker(True, 5)
-    tasks = read_tasks(bank, split)
+def evaluate(day, cp, tasks, checker):
     rows = []
     for t, body, count in predictions(day, cp, tasks):
         status = "invalid"
@@ -39,11 +36,34 @@ def score(day, bank, cp, split):
                 status = "timeout"
             else:
                 status = "assertion" if "E0080" in error else "compile"
-        rows.append(dict(id=t["id"],family=t["family"],status=status,tokens=count,
+        rows.append(dict(id=t["id"],family=t["family"],domain=t.get("domain", "algorithm"),
+                         status=status,tokens=count,
                          exact=body==t["answer"],generated=body))
+    return rows
+
+
+def score(day, bank, cp, split, paired=False):
+    out = cp/f"long-{split}.json"
+    require(not out.exists(), "scores already present")
+    require(not paired or split == "test", "wording panel is test only")
+    tasks = read_tasks(bank, split)
+    panel = wording.variants(tasks) if paired else []
+    checker = Checker(True, 5)
+    rows = evaluate(day, cp, tasks, checker)
     results = dict(counts=Counter(r["status"] for r in rows),rows=rows,
                    tasks=digest(bank/f"{split}.jsonl"),model=digest(cp/"model/weights.f32"),
                    decoder=digest(day/"eval_cpu"))
+    results["by_domain"] = {
+        domain: Counter(r["status"] for r in rows if r["domain"] == domain)
+        for domain in sorted({r["domain"] for r in rows})
+    }
+    if paired:
+        revised = evaluate(day, cp, panel, checker)
+        for task, row in zip(panel, revised, strict=True):
+            require(row["id"] == task["id"], "reordered wording panel")
+            row["prompt"] = task["prompt"]
+        results["wording"] = dict(counts=wording.comparison(rows, revised), rows=revised)
+        print("Wording pairs", results["wording"]["counts"])
     with out.open("x") as f:
         json.dump(results,f,indent=2)
     print(results["counts"])
@@ -55,4 +75,5 @@ if __name__=="__main__":
     parser.add_argument("bank",type=Path)
     parser.add_argument("cp",type=Path)
     parser.add_argument("--split",choices=["dev","test"],default="dev")
+    parser.add_argument("--paired", action="store_true", help="also score the 32 test paraphrases")
     score(**vars(parser.parse_args()))

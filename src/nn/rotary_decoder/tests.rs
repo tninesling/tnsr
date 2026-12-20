@@ -320,3 +320,5 @@ fn mixed_decoder_matches_cpu_loss_and_gradients() -> Result<()> {
     }
     Ok(())
 }
+
+mod loops;

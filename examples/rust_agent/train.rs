@@ -59,6 +59,9 @@ pub struct Options {
     /// Cumulative training time milestones. Stop after crossing the last one.
     #[arg(long, value_delimiter = ',')]
     checkpoint_seconds: Vec<u32>,
+    /// Save at active training time milestones and continue until --steps.
+    #[arg(long, value_delimiter = ',', conflicts_with = "checkpoint_seconds")]
+    snapshot_seconds: Vec<u32>,
     /// Fixed validation prefix, independent of the training cursor.
     #[arg(long, default_value_t = 4)]
     validation_rows: usize,
@@ -126,10 +129,16 @@ impl Schedule {
 }
 
 pub fn run(args: Options) -> Result<()> {
-    let timed = !args.checkpoint_seconds.is_empty();
+    let stop_at_deadline = !args.checkpoint_seconds.is_empty();
+    let milestones = if stop_at_deadline {
+        &args.checkpoint_seconds
+    } else {
+        &args.snapshot_seconds
+    };
+    let timed = !milestones.is_empty();
     ensure!(
-        args.checkpoint_seconds.iter().all(|&v| v > 0)
-            && args.checkpoint_seconds.windows(2).all(|w| w[0] < w[1])
+        milestones.iter().all(|&v| v > 0)
+            && milestones.windows(2).all(|w| w[0] < w[1])
             && !args.checkpoint_steps.contains(&0),
         "invalid checkpoint milestones"
     );
@@ -213,7 +222,7 @@ pub fn run(args: Options) -> Result<()> {
         };
         (
             State {
-                version: 1,
+                version: super::checkpoint_version(config),
                 tokenizer_sha256: data.tokenizer_sha256.clone(),
                 dataset_sha256: data.digest.clone(),
                 split_sha256: split_hash(),
@@ -240,15 +249,14 @@ pub fn run(args: Options) -> Result<()> {
         "cannot switch time accounting during resume"
     );
     let resumed_at = state.training_seconds.unwrap_or_default();
-    let mut deadlines = args
-        .checkpoint_seconds
+    let mut deadlines = milestones
         .iter()
         .copied()
         .map(f64::from)
         .filter(|&t| t > resumed_at)
         .peekable();
     ensure!(
-        !timed || deadlines.peek().is_some(),
+        !stop_at_deadline || deadlines.peek().is_some(),
         "training time budget exhausted"
     );
     let last = state.step + args.steps;
@@ -316,7 +324,7 @@ pub fn run(args: Options) -> Result<()> {
         &graph,
         MatMulPrecision::Tf32x3,
         MixedOptions {
-            streaming_attention_layers: config.layers,
+            streaming_attention_layers: config.effective_layers()?,
             swiglu_pair_fusion: true,
             incremental_allocation_reuse: true,
             direct_master_bindings: true,
@@ -359,7 +367,7 @@ pub fn run(args: Options) -> Result<()> {
             crossed = true;
             deadlines.next();
         }
-        let done = state.step == last || (timed && deadlines.peek().is_none());
+        let done = state.step == last || (stop_at_deadline && deadlines.peek().is_none());
         let checkpoint = state.step > first
             && (done
                 || crossed
@@ -460,6 +468,28 @@ mod tests {
             panic!("expected train")
         };
         *args
+    }
+
+    #[test]
+    fn snapshots_do_not_set_a_stop_deadline() {
+        let args = parse(&["--snapshot-seconds", "10,20"]);
+        assert_eq!(args.snapshot_seconds, [10, 20]);
+        assert!(args.checkpoint_seconds.is_empty());
+        assert!(
+            Cli::try_parse_from([
+                "rust_agent",
+                "train",
+                "data",
+                "output",
+                "--steps",
+                "1",
+                "--snapshot-seconds",
+                "5",
+                "--checkpoint-seconds",
+                "10"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

@@ -8,7 +8,7 @@ use rand::{
     distr::{Distribution, weighted::WeightedIndex},
     rngs::StdRng,
 };
-pub use score::score_next;
+pub use score::{score_actions, score_next, score_targets};
 use serde::Deserialize;
 use std::{
     collections::HashMap,
@@ -29,6 +29,9 @@ struct Request {
     max_new_tokens: usize,
     stop_ids: Vec<u32>,
     sampling: Option<Sampling>,
+    /// Include all sampled actions and log probabilities, even the hidden stop token.
+    #[serde(default)]
+    return_logprobs: bool,
 }
 
 #[derive(Deserialize)]
@@ -93,27 +96,40 @@ fn generate(
             .all(|&i| (i as usize) < vocab),
         "out of range ID"
     );
-    if let Backend::Cached(decoder) = backend {
-        decoder.reset();
-    }
+    ensure!(
+        !request.return_logprobs || request.sampling.is_some(),
+        "behavior log probabilities require sampling"
+    );
+    let mut response = Vec::new();
+    let mut logprobs = Vec::new();
     let mut sampler = request
         .sampling
         .map(|options| (options.temperature, StdRng::seed_from_u64(options.seed)));
     for i in 0..request.max_new_tokens {
         let values = match backend {
             Backend::Reference(model) => reference(model, &ids)?,
-            Backend::Cached(decoder) => {
-                decoder.append(if i == 0 { &ids } else { &ids[ids.len() - 1..] })?
-            }
+            Backend::Cached(decoder) if i == 0 => decoder.prefill(&ids)?,
+            Backend::Cached(decoder) => decoder.append(&ids[ids.len() - 1..])?,
         };
         ensure!(values.iter().all(|x| x.is_finite()), "nonfinite logits");
-        let token = u32::try_from(choose(&values, sampler.as_mut())?)?;
+        let action = choose(&values, sampler.as_mut())?;
+        let token = u32::try_from(action)?;
+        if request.return_logprobs {
+            let temperature = sampler.as_ref().context("sampling required")?.0;
+            logprobs.push(score::log_probs(&values, &[token], temperature)?[0]);
+            response.push(token);
+        }
         if request.stop_ids.contains(&token) {
             break;
         }
         ids.push(token);
     }
-    Ok(serde_json::json!({"version":1,"id":request.id,"generated_ids":&ids[n..]}))
+    let mut reply = serde_json::json!({"version":1,"id":request.id,"generated_ids":&ids[n..]});
+    if request.return_logprobs {
+        reply["response_ids"] = serde_json::json!(response);
+        reply["old_logprobs"] = serde_json::json!(logprobs);
+    }
+    Ok(reply)
 }
 
 pub fn serve(checkpoint: &Path, tokenizer: &Path, cached: bool) -> Result<()> {
@@ -163,6 +179,7 @@ fn greedy_stop_and_budget() -> Result<()> {
         max_new_tokens: 1,
         stop_ids,
         sampling: None,
+        return_logprobs: false,
     };
     let mut backend = Backend::Reference(model);
     let reply = generate(&mut backend, 269, 3, req(vec![]))?;
@@ -173,6 +190,24 @@ fn greedy_stop_and_budget() -> Result<()> {
         serde_json::json!([])
     );
     assert!(generate(&mut backend, 269, 2, req(vec![])).is_err());
+    let mut sampled = req((0..269).collect());
+    sampled.return_logprobs = true;
+    sampled.sampling = Some(Sampling {
+        temperature: 0.8,
+        seed: 42,
+    });
+    let logits = match &backend {
+        Backend::Reference(model) => reference(model, &sampled.prompt_ids)?,
+        _ => unreachable!(),
+    };
+    let stopped = generate(&mut backend, 269, 3, sampled)?;
+    assert_eq!(stopped["generated_ids"], serde_json::json!([]));
+    let actions: Vec<usize> = serde_json::from_value(stopped["response_ids"].clone())?;
+    let logs: Vec<f64> = serde_json::from_value(stopped["old_logprobs"].clone())?;
+    assert_eq!((actions.len(), logs.len()), (1, 1));
+    let p = |i: usize| (f64::from(logits[i]) / 0.8).exp();
+    let expected = p(actions[0]) / (0..269).map(p).sum::<f64>();
+    assert!((logs[0].exp() - expected).abs() < 1e-10);
     Ok(())
 }
 

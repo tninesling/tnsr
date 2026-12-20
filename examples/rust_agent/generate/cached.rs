@@ -1,5 +1,6 @@
 //! Batch-one CPU evaluation. Cache rotated keys and values by absolute
-//! position within each request. Weights are shared across requests.
+//! position within each request. Each logical depth has independent state,
+//! even when multiple passes use the same physical layer weights.
 use super::linear::Linear;
 use anyhow::{Result, ensure};
 use tnsr::nn::{RotaryDecoder, RotaryDecoderConfig};
@@ -12,6 +13,10 @@ struct Layer {
     gate: Linear,
     up: Linear,
     down: Linear,
+}
+
+#[derive(Default)]
+struct KvCache {
     keys: Vec<f32>,
     values: Vec<f32>,
 }
@@ -21,9 +26,12 @@ pub(super) struct Decoder {
     embeddings: Vec<f32>,
     output: Linear,
     layers: Vec<Layer>,
+    steps: Vec<(usize, KvCache)>,
     final_norm: Vec<f32>,
     rotations: Vec<(f32, f32)>,
     position: usize,
+    prompt: Vec<u32>,
+    prompt_logits: Vec<f32>,
 }
 
 fn norm(x: &[f32], scale: &[f32], epsilon: f32) -> Vec<f32> {
@@ -47,7 +55,7 @@ fn rotate(x: &mut [f32], table: &[(f32, f32)]) {
     }
 }
 
-impl Layer {
+impl KvCache {
     fn attention(
         &mut self,
         packed: &mut [f32],
@@ -95,10 +103,18 @@ impl Layer {
         }
         context
     }
+}
 
-    fn apply(&mut self, x: &mut [f32], c: RotaryDecoderConfig, rotations: &[(f32, f32)]) {
+impl Layer {
+    fn apply(
+        &self,
+        cache: &mut KvCache,
+        x: &mut [f32],
+        c: RotaryDecoderConfig,
+        rotations: &[(f32, f32)],
+    ) {
         let mut qkv = self.qkv.project(&norm(x, &self.attention_norm, c.epsilon));
-        let context = self.attention(&mut qkv, c, rotations);
+        let context = cache.attention(&mut qkv, c, rotations);
         for (v, y) in x.iter_mut().zip(self.out.project(&context)) {
             *v += y;
         }
@@ -118,6 +134,10 @@ impl Layer {
 impl Decoder {
     pub fn new(model: &RotaryDecoder) -> Result<Self> {
         let config = model.config();
+        let order = config.layer_order()?;
+        let mut steps = Vec::new();
+        steps.try_reserve_exact(order.len())?;
+        steps.extend(order.into_iter().map(|index| (index, KvCache::default())));
         let w = config.width;
         let hidden = config.hidden;
         let params = model.parameters();
@@ -142,8 +162,6 @@ impl Decoder {
                 gate: linear("gate", hidden, w)?,
                 up: linear("up", hidden, w)?,
                 down: linear("down", w, hidden)?,
-                keys: Vec::new(),
-                values: Vec::new(),
             });
         }
         let half = w / config.heads / 2;
@@ -160,18 +178,42 @@ impl Decoder {
             embeddings,
             output,
             layers,
+            steps,
             final_norm,
             rotations,
             position: 0,
+            prompt: Vec::new(),
+            prompt_logits: Vec::new(),
         })
     }
 
     pub fn reset(&mut self) {
         self.position = 0;
-        for layer in &mut self.layers {
-            layer.keys.clear();
-            layer.values.clear();
+        self.prompt.clear();
+        self.prompt_logits.clear();
+        for (_, cache) in &mut self.steps {
+            cache.keys.clear();
+            cache.values.clear();
         }
+    }
+
+    /// Rewind to the exact same prefix when sampling multiple answers. Only
+    /// prompt state survives. Neither response tokens nor RNG state are shared.
+    pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        if !tokens.is_empty() && tokens == self.prompt {
+            self.position = tokens.len();
+            let len = self.position * self.config.width;
+            for (_, cache) in &mut self.steps {
+                cache.keys.truncate(len);
+                cache.values.truncate(len);
+            }
+            return Ok(self.prompt_logits.clone());
+        }
+        self.reset();
+        let logits = self.append(tokens)?;
+        self.prompt.extend_from_slice(tokens);
+        self.prompt_logits.clone_from(&logits);
+        Ok(logits)
     }
 
     pub fn append(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
@@ -187,8 +229,8 @@ impl Decoder {
             let start = token as usize * c.width;
             x.extend_from_slice(&self.embeddings[start..start + c.width]);
         }
-        for layer in &mut self.layers {
-            layer.apply(&mut x, c, &self.rotations);
+        for (index, cache) in &mut self.steps {
+            self.layers[*index].apply(cache, &mut x, c, &self.rotations);
         }
         self.position += tokens.len();
         let last = &x[x.len() - c.width..];
@@ -196,4 +238,60 @@ impl Decoder {
             .output
             .project(&norm(last, &self.final_norm, c.epsilon)))
     }
+}
+
+#[test]
+fn looped_checkpoint_matches_graph_after_chunking_and_reset() -> Result<()> {
+    use super::reference;
+    use std::{fs, path::PathBuf};
+    use tnsr::{nn::LayerLoop, parameters::NamedParameters};
+
+    let config = RotaryDecoderConfig {
+        vocab: 37,
+        width: 12,
+        heads: 3,
+        hidden: 27,
+        layers: 4,
+        layer_loop: Some(LayerLoop {
+            start: 1,
+            end: 3,
+            repeats: 3,
+        }),
+        max_sequence: 8,
+        ..RotaryDecoderConfig::RUST_126M
+    };
+    let model = RotaryDecoder::new(config, 42)?;
+    let path = PathBuf::from("target").join(format!("cached-loop-{}", rand::random::<u64>()));
+    model
+        .parameters()
+        .save(&path, serde_json::to_value(config)?)?;
+    let (params, metadata) = NamedParameters::load(&path)?;
+    fs::remove_dir_all(path)?;
+    let restored = RotaryDecoder::from_parameters(serde_json::from_value(metadata)?, params)?;
+    let mut decoder = Decoder::new(&restored)?;
+    assert_eq!(decoder.layers.len(), config.layers);
+    assert_eq!(
+        decoder.steps.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
+        [0, 1, 2, 1, 2, 1, 2, 3]
+    );
+    let ids = [2, 9, 11, 15, 2, 6, 21, 30];
+    for ends in [&[4, 7, 8][..], &[1, 2, 3, 8], &[8]] {
+        decoder.reset();
+        let mut start = 0;
+        for &end in ends {
+            let actual = decoder.append(&ids[start..end])?;
+            let expected = reference(&model, &ids[..end])?;
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(&expected) {
+                assert!((a - b).abs() < 1e-5, "prefix={end} cached={a} graph={b}");
+            }
+            for (_, cache) in &decoder.steps {
+                assert_eq!(cache.keys.len(), end * config.width);
+                assert_eq!(cache.values.len(), end * config.width);
+            }
+            start = end;
+        }
+        assert!(decoder.append(&[0]).is_err());
+    }
+    Ok(())
 }

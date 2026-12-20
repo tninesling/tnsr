@@ -56,3 +56,43 @@ done
 The verified bank covers 16 training algorithms and four reserved algorithms. Development reserves parameter pairs, while the 128 test prompts are excluded from both training and validation. The answers include a concise explanatory comment. All 2,304 references passed 46,374 compile-time assertions with sandboxed rustc. These are parameterized variants of 20 algorithms. The task generator checks normalized answers against the prior banks. The 512-position packer masks inputs and never puts check cases into the model prompt.
 
 The optional longer replay packs preserve every supervised example and insert causal rows, rounding the added row count up to whole batches. This changes the number of updates per epoch. Both have six validation groups of 128 rows each, comprising long Rust tasks and five source probes. The original supervised pack has only the 128 long development rows. Use `--init-from` with the desired weights and a fresh schedule when changing dataset and sequence length. Evaluate a 512-position checkpoint with `python3 -m "$mod.long_score" "$day" data/long-tasks CHECKPOINT --split dev`. The scorer accepts a restricted Rust body with comments, runs metadata-only checks in bubblewrap and never executes generated binaries.
+
+## Instruction-dependent Rust data
+
+Use `data/grounded-512-10` for the next comparison. The earlier `long-tasks` generator remains available as a control. Preparation is CPU only and uses the prior tokenizer, training banks and held-out source probes. Run from the worktree root with the same dependencies as above. Choose unused output paths.
+
+```bash
+set -eu
+day="$PWD/data/rust-day"
+mod=integrations.rust_agent.retention
+python3 -m "$mod.instructions" "$day" data/grounded
+python3 -m "$mod.pack" data/grounded "$day/tokenizer.json" data/grounded-512
+python3 -m "$mod.replay512" "$day" data/grounded-512 data/grounded-512-10 --percent 10
+python3 -m "$mod.check_instructions" "$day" data/grounded data/grounded-512-10
+target/release/examples/rust_agent inspect data/grounded-512-10
+```
+
+The old function names identified the algorithm. A lookup fitted to the most common training family per exact function header picked the right family on all 128 development cases. Renaming every function to `solve` reduced that to 64/128 on the same problems. Input and return types still carry information. On the expanded development set the lookup got 68/352. This measures how much the header gives away. It does not measure generated code quality.
+
+| Partition | Existing algorithms with neutral names | New combinations | Total | Rust assertions |
+|---|---:|---:|---:|---:|
+| Train | 2,048 | 3,584 | 5,632 | 97,681 |
+| Development | 128 | 224 | 352 | 6,112 |
+| Test | 128 | 256 | 384 | 6,589 |
+
+Every new training group fixes the signature, numeric parameters and hidden inputs. Each of its 56 requests must produce a distinct vector of expected results. For example, changing “below 5” to “at most 5” matters on the input 5. The four input types are integers, optional integers, results and slices. Each combines eight conditions with eight actions. Eight condition/action pairs per type are reserved across all constants. The development tasks use alternative wording and reserved parameters. Test uses familiar constants with unseen combinations, plus four unseen algorithms. The 240 training families include combinations across types and share code patterns. They do not represent 240 independently designed algorithms.
+
+The build checks normalized Rust bodies against earlier task banks, rejects duplicate inputs, verifies all reference functions with sandboxed rustc and keeps checks outside the prompt. The audit regenerates the training interleave including text replay, checks decoded supervision, excludes test IDs and verifies the 32 paired examples. In the negative control, all 32 rotated answers compiled with the same signature and all failed hidden assertions. The original 21 handwritten problems remain separate.
+
+The December 18 pack has 5,728 training rows including 96 replay rows, 478,492 supervised tokens and 358 updates at 16 rows each. The longest training prompt plus body spans 195 of 512 positions. The manifest SHA-256 is `fd94ec8679c417b9d34e470540baef7b38093198ec369e479fdf47a5d3812e6b`. This is one pass. Repeated passes require a longer shuffled stream. No training is performed by the commands above.
+
+### Evaluate a future checkpoint
+
+Use development results for selection. Run the second command only on a locked checkpoint from this pack. Both commands use CPU decoding and isolated metadata-only Rust checks. Use a fresh checkpoint directory for each experiment because scores are written once.
+
+```bash
+python3 -m "$mod.long_score" "$day" data/grounded "$checkpoint" --split dev
+python3 -m "$mod.long_score" "$day" data/grounded "$checkpoint" --split test --paired
+```
+
+Report the four novel algorithms separately from the combination tests using `by_domain`. The 32 independently worded requests reuse test signatures, answers and assertions. Report both-pass, original-only, reworded-only and neither counts separately from the 384 test scores. A drop on rewording signals sensitivity to phrasing. These synthetic tasks still do not measure open-ended repository editing.

@@ -10,10 +10,27 @@ use serde::{Deserialize, Serialize};
 
 type Tensor = TensorExpr<f32>;
 
+/// Reuse the parameters of a contiguous block of decoder layers. Each pass
+/// receives the preceding hidden state, including its full gradient history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerLoop {
+    /// First physical layer in the block (zero-based, inclusive).
+    pub start: usize,
+    /// First physical layer after the block (exclusive).
+    pub end: usize,
+    /// Total number of passes through the block. One preserves dense execution.
+    pub repeats: usize,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct RotaryDecoderConfig {
     pub vocab: usize,
+    /// Number of distinct parameter sets for the transformer layers.
     pub layers: usize,
+    /// Fixed-depth recurrence, omitted in dense model archives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_loop: Option<LayerLoop>,
     pub width: usize,
     pub heads: usize,
     pub hidden: usize,
@@ -27,6 +44,7 @@ impl RotaryDecoderConfig {
     pub const RUST_126M: Self = Self {
         vocab: 16_384,
         layers: 16,
+        layer_loop: None,
         width: 768,
         heads: 12,
         hidden: 2048,
@@ -35,7 +53,47 @@ impl RotaryDecoderConfig {
         epsilon: 1e-5,
     };
 
+    /// Number of layer applications, including every pass of a shared block.
+    pub fn effective_layers(self) -> Result<usize> {
+        ensure!(self.layers > 0, "decoder needs at least one layer");
+        let mut depth = self.layers;
+        if let Some(block) = self.layer_loop {
+            ensure!(
+                block.start < block.end && block.end <= self.layers,
+                "loop range {}..{} must be nonempty and within {} layers",
+                block.start,
+                block.end,
+                self.layers
+            );
+            ensure!(block.repeats > 0, "loop needs at least one pass");
+            depth = (block.end - block.start)
+                .checked_mul(block.repeats - 1)
+                .and_then(|extra| self.layers.checked_add(extra))
+                .context("effective decoder depth overflow")?;
+        }
+        std::alloc::Layout::array::<usize>(depth).context("decoder layer order too large")?;
+        Ok(depth)
+    }
+
+    /// Physical parameter index at each logical depth. Each entry needs its
+    /// own KV cache even when its parameters are reused at other depths.
+    pub fn layer_order(self) -> Result<Vec<usize>> {
+        let mut order = Vec::new();
+        order.try_reserve_exact(self.effective_layers()?)?;
+        if let Some(block) = self.layer_loop {
+            order.extend(0..block.start);
+            for _ in 0..block.repeats {
+                order.extend(block.start..block.end);
+            }
+            order.extend(block.end..self.layers);
+        } else {
+            order.extend(0..self.layers);
+        }
+        Ok(order)
+    }
+
     fn specs(self) -> Result<Vec<(String, Shape)>> {
+        self.effective_layers()?;
         let w = self.width;
         ensure!(
             self.heads > 0
@@ -45,8 +103,7 @@ impl RotaryDecoderConfig {
             "need an even number of features per head"
         );
         ensure!(
-            self.layers > 0
-                && self.hidden > 0
+            self.hidden > 0
                 && self.max_sequence > 0
                 && self.vocab > 1
                 && u32::try_from(self.vocab).is_ok(),
@@ -206,7 +263,7 @@ impl RotaryDecoder {
                 .reshape(vec![b, s, output])
         };
         let norm = |x, name: &str| rms_norm(x, self.parameters.get(name, &[w])?, c.epsilon);
-        for i in 0..c.layers {
+        for i in c.layer_order()? {
             let name = |part: &str| format!("layer.{i}.{part}.weight");
             let linear = |x, part: &str, input, output| -> Result<Tensor> {
                 Ok(project(

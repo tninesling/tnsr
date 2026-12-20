@@ -45,6 +45,7 @@ fn main() -> Result<()> {
         "choose 128, 256, 512, 1024 or 1536 tokens. 2048/3072/4096 require streaming and 8192 requires --streaming-swiglu"
     );
     let config = args.model.config();
+    let depth = config.effective_layers()?;
     let memory = memory::Memory::new()?;
     memory.reset_highs()?;
     let start = Instant::now();
@@ -94,7 +95,7 @@ fn main() -> Result<()> {
         MatMulPrecision::Tf32x3,
         MixedOptions {
             swiglu_pair_fusion: fused,
-            streaming_attention_layers: if streaming { config.layers } else { 0 },
+            streaming_attention_layers: if streaming { depth } else { 0 },
             incremental_allocation_reuse: true,
             direct_master_bindings: true,
             ..Default::default()
@@ -103,8 +104,8 @@ fn main() -> Result<()> {
     executor.synchronize()?;
     ensure!(
         !fused
-            || (executor.info().swiglu_pair_backward_regions == config.layers
-                && executor.info().swiglu_pair_forward_regions == config.layers),
+            || (executor.info().swiglu_pair_backward_regions == depth
+                && executor.info().swiglu_pair_forward_regions == depth),
         "incomplete SwiGLU fusion"
     );
     println!(

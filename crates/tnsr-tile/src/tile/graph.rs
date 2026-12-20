@@ -1419,59 +1419,46 @@ impl TileGraph {
         builder.finish()
     }
 
-    #[allow(dead_code)]
     fn lower_reindex(
         dtype: DType,
         input_shape: Vec<usize>,
         output_shape: &[usize],
         axes: Vec<usize>,
     ) -> TileIR {
-        let mut builder = TileIRBuilder::new();
-        builder.start_kernel("reindex");
-        builder.add_param("input", dtype, true);
-        builder.add_param("output", dtype, false);
-
-        let total_elements: usize = output_shape.iter().product();
-        builder.bounds_check(total_elements);
-        let tile_in = builder.alloc_register(dtype, 1, 1);
-        let tile_out = builder.alloc_register(dtype, 1, 1);
-
-        // Don't load here - Transpose will load directly from global memory with transposed addressing
-        // Each thread handles one output element
-        builder.reindex(tile_out, tile_in, input_shape, output_shape.to_vec(), axes);
-
-        // Each thread writes its result using its thread index
-        let offset = Self::global_tid();
-        builder.store("output", tile_out, offset, Expr::Const(0));
-
-        builder.finish()
+        let input_strides = layout_strides(&input_shape);
+        let strides = axes.into_iter().map(|axis| input_strides[axis]);
+        Self::lower_layout("reindex", dtype, output_shape, strides)
     }
 
-    #[allow(dead_code)]
     fn lower_broadcast_axis(
         dtype: DType,
         axis: usize,
         input_shape: Vec<usize>,
         output_shape: &[usize],
     ) -> TileIR {
+        let mut strides = layout_strides(&input_shape);
+        strides[axis] = 0;
+        Self::lower_layout("broadcast_axis", dtype, output_shape, strides)
+    }
+
+    // Express standalone copies as ordinary indexed loads. This exposes the
+    // address to the same strength reduction and sharing as fused view reads.
+    fn lower_layout(
+        name: &str,
+        dtype: DType,
+        shape: &[usize],
+        strides: impl IntoIterator<Item = usize>,
+    ) -> TileIR {
         let mut builder = TileIRBuilder::new();
-        builder.start_kernel("broadcast_axis");
+        builder.start_kernel(name);
         builder.add_param("input", dtype, true);
         builder.add_param("output", dtype, false);
-
-        let total_elements: usize = output_shape.iter().product();
-        builder.bounds_check(total_elements);
-        let tile_in = builder.alloc_register(dtype, 1, 1);
-        let tile_out = builder.alloc_register(dtype, 1, 1);
-
-        // Don't load here - BroadcastAxis will load directly from global memory
-        // Each thread handles one output element
-        builder.broadcast_axis(tile_out, tile_in, axis, input_shape, output_shape.to_vec());
-
-        // Each thread writes its result using its thread index
-        let offset = Self::global_tid();
-        builder.store("output", tile_out, offset, Expr::Const(0));
-
+        builder.bounds_check(shape.iter().product());
+        let value = builder.alloc_register(dtype, 1, 1);
+        let linear = Self::global_tid();
+        let offset = layout_offset(shape, strides, &linear);
+        builder.load_global_to_shared(value, "input", offset, Expr::Const(0));
+        builder.store("output", value, linear, Expr::Const(0));
         builder.finish()
     }
 
@@ -1579,6 +1566,53 @@ impl TileGraph {
             Box::new(Expr::ThreadIdx(Dim::X)),
         )
     }
+}
+
+fn layout_strides(shape: &[usize]) -> Vec<usize> {
+    let mut strides = vec![1; shape.len()];
+    for axis in (1..shape.len()).rev() {
+        strides[axis - 1] = strides[axis] * shape[axis];
+    }
+    strides
+}
+
+/// Decode contiguous runs once. A zero input stride repeats the same source
+/// element and separates the runs on either side of a broadcast.
+fn layout_offset(shape: &[usize], strides: impl IntoIterator<Item = usize>, linear: &Expr) -> Expr {
+    let elements: usize = shape.iter().product();
+    if elements == 0 {
+        return Expr::Const(0);
+    }
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (&extent, stride) in shape.iter().zip(strides) {
+        if extent == 1 {
+            continue;
+        }
+        if let Some((length, step)) = runs.last_mut()
+            && *step == stride * extent
+        {
+            *length *= extent;
+            *step = stride;
+        } else {
+            runs.push((extent, stride));
+        }
+    }
+    let mut offset = Expr::Const(0);
+    let mut span = elements;
+    for (extent, stride) in runs {
+        let outermost = span == elements;
+        span /= extent;
+        if stride == 0 {
+            continue;
+        }
+        let mut coordinate = Expr::FloorDiv(Box::new(linear.clone()), span);
+        // The kernel bounds check already limits the outermost coordinate.
+        if !outermost {
+            coordinate = Expr::Mod(Box::new(coordinate), extent);
+        }
+        offset = offset + coordinate * stride;
+    }
+    offset
 }
 
 fn with_k_tile(expr: &Expr, k_tile: &Expr) -> Expr {

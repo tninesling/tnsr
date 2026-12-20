@@ -6,6 +6,8 @@ mod indexed_loss;
 #[cfg(test)]
 mod large_tiles;
 #[cfg(test)]
+mod layout_tests;
+#[cfg(test)]
 mod shared_reuse;
 #[cfg(test)]
 mod square128_streamed;

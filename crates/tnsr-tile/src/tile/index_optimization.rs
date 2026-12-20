@@ -379,8 +379,8 @@ mod tests {
         match expr {
             Expr::Const(v) => *v as u64,
             Expr::Var(name) => env[name],
-            Expr::BlockIdx(_) => 7,
-            Expr::ThreadIdx(_) => 1,
+            Expr::BlockIdx(_) => env.get("block").copied().unwrap_or(7),
+            Expr::ThreadIdx(_) => env.get("lane").copied().unwrap_or(1),
             Expr::BlockDim(_) => 16,
             Expr::Add(a, b) => evaluate(a, env).wrapping_add(evaluate(b, env)),
             Expr::Sub(a, b) => evaluate(a, env).wrapping_sub(evaluate(b, env)),
@@ -416,6 +416,56 @@ mod tests {
         }
         *env = outer;
     }
+    #[test]
+    fn standalone_layout_offsets_match_row_major_addressing() {
+        use crate::{TileGraph, graph::TensorGraph, tensor::TensorExpr};
+
+        fn check(expression: TensorExpr<f32>, expected: impl Fn(u64) -> u64) {
+            let elements: usize = expression.shape().iter().product();
+            let graph: TensorGraph<f32> = expression.into();
+            let mut tiles = TileGraph::from_graph(&graph);
+            let ir = tiles
+                .graph
+                .node_weights_mut()
+                .find(|ir| matches!(ir.kernel_name.as_str(), "reindex" | "broadcast_axis"))
+                .unwrap();
+            for optimized in [false, true] {
+                if optimized {
+                    ir.optimize_indices().unwrap();
+                }
+                let mut offsets = Vec::new();
+                for i in 0..u64::try_from(elements).unwrap() {
+                    // Include both sides of each axis boundary on large tensors.
+                    if elements > 4096 && !matches!(i % 64, 0 | 1 | 63) {
+                        continue;
+                    }
+                    let mut env =
+                        HashMap::from([("block".into(), i / 16), ("lane".into(), i % 16)]);
+                    offsets.clear();
+                    execute(&ir.body, &mut env, &mut offsets);
+                    assert_eq!(offsets, [expected(i)], "i={i}, optimized={optimized}");
+                }
+            }
+        }
+
+        let input = |shape| TensorExpr::<f32>::input("x", shape);
+        check(input(vec![1, 1024, 8, 64]).permute(vec![0, 2, 1, 3]), |i| {
+            ((i / 64 % 1024) * 8 + i / 65536) * 64 + i % 64
+        });
+        check(input(vec![2, 3, 5]).permute(vec![2, 0, 1]), |i| {
+            i % 6 * 5 + i / 6
+        });
+        check(input(vec![2, 1, 3, 5]).broadcast_axis(1, 7), |i| {
+            i / 105 * 15 + i % 15
+        });
+        check(input(vec![1, 8, 1, 64]).broadcast_axis(2, 1024), |i| {
+            i / 65536 * 64 + i % 64
+        });
+        check(input(vec![1, 1024, 1]).broadcast_axis(2, 512), |i| i / 512);
+        check(input(vec![1, 1]).broadcast_axis(0, 23), |_| 0);
+        check(input(vec![1, 3]).broadcast_axis(0, 0), |_| unreachable!());
+    }
+
     #[test]
     fn places_non_power_of_two_division_outside_nested_loops() {
         let batch = Expr::FloorDiv(Box::new(Expr::BlockIdx(Dim::Z)), 3);

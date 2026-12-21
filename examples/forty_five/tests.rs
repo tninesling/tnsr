@@ -313,3 +313,79 @@ fn auxiliary_match_value_uses_real_rows_and_preserves_hand_predictions() {
             > 0.5
     );
 }
+
+#[test]
+fn match_prior_changes_only_match_predictions_and_residual_loss() -> Result<()> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/forty_five/fixtures/tiny");
+    let reference: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("ppo.json"))?)?;
+    let mut batch: forty_five::ppo::Batch = serde_json::from_value(reference["batch"].clone())?;
+    let mut settings: forty_five::ppo::Settings =
+        serde_json::from_value(reference["settings"].clone())?;
+    settings.match_value_coef = 0.2;
+    settings.pad_microbatches = true;
+    let mut model = Model::load(&dir)?;
+    assert!(
+        serde_json::to_value(&model.config)?
+            .get("match_prior")
+            .is_none()
+    );
+
+    // Expand the fixture's vocabulary and zero the residual projection.
+    model.config.token_vocab_size = 638;
+    model.config.use_match_value = true;
+    let mut parameters = tnsr::parameters::NamedParameters::default();
+    for (name, entry) in model.parameters.iter() {
+        let mut values = entry.parameter.values()?;
+        let mut shape = entry.parameter.shape().clone();
+        if name == "token_encoder.token_embedding.weight" {
+            shape[0] = model.config.token_vocab_size;
+            values.resize(shape[0] * shape[1], 0.);
+        }
+        parameters.insert(name.into(), values, shape, entry.group.clone())?;
+    }
+    let width = model.config.token_dim / 2;
+    parameters.insert(
+        "match_value.weight".into(),
+        vec![0.; width],
+        vec![1, width],
+        "value".into(),
+    )?;
+    parameters.insert("match_value.bias".into(), vec![0.], vec![1], "value".into())?;
+    model.parameters = parameters;
+    model.validate()?;
+    let mut worker = Worker {
+        model,
+        backend: "cpu".into(),
+        predictions: HashMap::new(),
+        trainer: None,
+    };
+    let n = batch.actions.len();
+    for (i, ids) in batch.observations.token_ids.iter_mut().enumerate() {
+        ids[2] = 8 + (i % 4) as u32;
+        ids[4..6].copy_from_slice(if i % 2 == 0 { &[637, 632] } else { &[632, 637] });
+    }
+    let neutral = worker.infer(&batch.observations)?;
+    worker.predictions.clear();
+    let mut table = vec![0.5; 59 * 59];
+    let slot = 58 * 59 + 53;
+    table[slot] = 1.;
+    worker.model.config.match_prior = Some(table.clone());
+    assert!(worker.model.validate().is_err());
+    table[slot] = 0.75;
+    worker.model.config.match_prior = Some(table);
+    worker.model.validate()?;
+    let predicted = worker.infer(&batch.observations)?;
+    assert_eq!(neutral["logits"], predicted["logits"]);
+    assert_eq!(neutral["values"], predicted["values"]);
+    let targets: Vec<_> = (0..n).map(|i| if i % 2 == 0 { 1. } else { 0. }).collect();
+    for (i, &target) in targets.iter().enumerate() {
+        let expected = 0.25 + 0.5 * f64::from(target);
+        assert!((predicted["match_values"][i].as_f64().unwrap() - expected).abs() < 1e-6);
+    }
+    batch.match_targets = Some(targets);
+    let mut trainer = forty_five::ppo::Trainer::new(&settings, "cpu".into())?;
+    let result = trainer.step(&worker.model, &batch, &settings, true)?;
+    assert!((result["metrics"]["match_value_loss"].as_f64().unwrap() - 0.0625).abs() < 1e-6);
+    Ok(())
+}

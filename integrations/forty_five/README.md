@@ -316,3 +316,16 @@ before using it for performance or learning comparisons. Use
 `validate_mixed_ppo.py` for original CUDA losses, every named clipped gradient,
 moment and saved weight; `benchmark_native_pair.py --mixed-bf16` and
 `benchmark_training.py --mixed-bf16` time complete warm updates.
+
+### Optional score prior for the match head
+
+With `use_match_value=true`, exact-score archives can include `config.match_prior`.
+Supply 3,481 row-major dealer-team win probabilities strictly between zero and
+one. Rows index dealer score, columns index opposing score, both from −145 to
+145 by five. Token 2 is the relative dealer (8–11). Tokens 4 and 5 are actor
+and opponent totals (579–637). The worker swaps axes and reverses log-odds for
+the opposing team. On both training and inference it adds those fixed log-odds
+to the learned match logit before the sigmoid. A zero projection reproduces
+the table. Continue to pass unmodified actor-relative outcome probabilities as
+`match_targets`. The table travels with the model and restart archives. Policy
+export still omits the critic. Existing archives without this field are unchanged.

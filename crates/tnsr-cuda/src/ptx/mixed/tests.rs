@@ -1584,3 +1584,77 @@ fn checkpointed_ffn_preserves_paired_streaming_plan() -> Result<()> {
 
 #[path = "../../../../tnsr-core/tests/support/fanout.rs"]
 mod fanout;
+
+#[test]
+fn mixed_upload_cache_tracks_changed_masters_and_retries_failed_feeds() -> Result<()> {
+    if !cuda_available() {
+        return Ok(());
+    }
+    for replay in [false, true] {
+        let p = Parameter::new(vec![1., 2.], vec![2]);
+        let q = Parameter::new(vec![4., 8.], vec![2]);
+        let y = (TensorExpr::from(p.clone())
+            + TensorExpr::from(q.clone())
+            + TensorExpr::input("x", vec![2]))
+        .cast(ValueDType::BF16)
+        .cast(ValueDType::F32);
+        let mut graph = TensorGraph::new();
+        let output = graph.add_expr(&y, false);
+        let mut executor = MixedExecutor::new(&graph, MatMulPrecision::Tf32x3, replay)?;
+        let feed = |v| HashMap::from([("x".into(), vec![v; 2])]);
+        // Constructor warmup populated both master buffers. Only x changes.
+        executor.upload(feed(1.))?;
+        assert_eq!(executor.transfers().f32_uploads, 1);
+        executor.run()?;
+        assert_eq!(executor.read(output)?, vec![6., 11.]);
+        p.set_values(vec![2., 3.])?;
+        assert!(executor.upload(HashMap::new()).is_err());
+        executor.run()?;
+        assert_eq!(executor.read(output)?, vec![6., 11.]);
+        executor.upload(feed(2.))?;
+        assert_eq!(executor.transfers().f32_uploads, 2);
+        executor.run()?;
+        assert_eq!(executor.read(output)?, vec![8., 13.]);
+        executor.upload(feed(3.))?;
+        assert_eq!(executor.transfers().f32_uploads, 1);
+        executor.run()?;
+        assert_eq!(executor.read(output)?, vec![9., 14.]);
+    }
+    Ok(())
+}
+
+#[test]
+fn mixed_upload_cache_observes_resident_adam_publication() -> Result<()> {
+    use crate::ptx::resident::{AdamGroup, ResidentAdam};
+    if !cuda_available() {
+        return Ok(());
+    }
+    let p = Parameter::new(vec![1., 2.], vec![2]);
+    let y = TensorExpr::from(p.clone())
+        .cast(ValueDType::BF16)
+        .cast(ValueDType::F32)
+        .reduce_sum(0);
+    let mut graph = TensorGraph::new();
+    let output = graph.add_expr(&y, false);
+    let mut inference = MixedExecutor::new(&graph, MatMulPrecision::Tf32x3, true)?;
+    inference.upload(HashMap::new())?;
+    assert_eq!(inference.transfers().f32_uploads, 0);
+    inference.run()?;
+    assert_eq!(inference.read(output)?, vec![3.]);
+
+    let training = graph.with_gradients(output);
+    let mut owner = ResidentAdam::new_with_graph_replay(vec![(p, 0)], vec![AdamGroup::new(0.25)])?;
+    owner.begin_step()?;
+    let mut executor = owner.mixed_executor(&training, MatMulPrecision::Tf32x3)?;
+    owner.accumulate_mixed(&mut executor, &training, HashMap::new(), HashMap::new())?;
+    owner.step(1.)?;
+
+    // No host parameter read between device publication and reusing the actor.
+    for uploads in [1, 0] {
+        inference.upload(HashMap::new())?;
+        assert_eq!(inference.transfers().f32_uploads, uploads);
+        inference.run()?;
+        assert_eq!(inference.read(output)?, vec![2.5]);
+    }
+    Ok(())
+}

@@ -1,5 +1,6 @@
 use super::*;
-use crate::ptx::mixed::{MixedExecutor, MixedOptions, ResidentBindings};
+use crate::graph::NodeIndex;
+use crate::ptx::mixed::{MixedExecutor, MixedOptions, ResidentBindings, ScalarHistory};
 use crate::tile::MatMulPrecision;
 
 impl ResidentAdam {
@@ -118,6 +119,60 @@ impl ResidentAdam {
         )
     }
 
+    /// Build a training executor which can also launch the forward dependency
+    /// closure alone. This may split fused F32 regions at derivative boundaries.
+    /// Supports resident default options plus streaming attention, SwiGLU pair
+    /// fusion, direct master bindings and incremental allocation reuse.
+    pub fn mixed_executor_with_validation(
+        &self,
+        graph: &TensorGraph<f32, WithGrad>,
+        precision: MatMulPrecision,
+        options: MixedOptions,
+        output: NodeIndex,
+    ) -> Result<MixedExecutor> {
+        ensure!(self.active, "begin_step must precede mixed compilation");
+        ensure!(
+            !self.bf16_master_shadows.enabled,
+            "validation does not support master shadows"
+        );
+        MixedExecutor::for_validation(
+            graph,
+            precision,
+            self.replay,
+            ResidentBindings {
+                #[cfg(test)]
+                forced: Default::default(),
+                stream: self.stream.clone(),
+                gate: self.stream_gate.clone(),
+                parameters: self.mixed_bindings(graph)?,
+            },
+            options,
+            output,
+        )
+    }
+
+    /// Run a validation pass without accumulating gradients or publishing
+    /// optimizer state. Use a fresh begin_step before training again. This
+    /// executes the forward kernels directly, bypassing full training replay.
+    pub fn validate_mixed(
+        &mut self,
+        executor: &mut MixedExecutor,
+        graph: &TensorGraph<f32, WithGrad>,
+        inputs: HashMap<String, Vec<f32>>,
+        indices: crate::tensor::IndexInputs,
+        output: NodeIndex,
+        history: &mut ScalarHistory,
+    ) -> Result<()> {
+        ensure!(
+            self.active && !self.accumulation_failed,
+            "begin_step must precede validation"
+        );
+        self.borrowed_bf16.invalidate();
+        self.bind_mixed(executor, graph, inputs, indices)?;
+        self.kernel_launches += executor.run_validation(output, history)?;
+        Ok(())
+    }
+
     /// Execute mixed graph autograd and accumulate promoted f32 gradients into
     /// the same clipping, finite-check and grouped Adam path as homogeneous f32.
     pub fn accumulate_mixed(
@@ -151,7 +206,7 @@ impl ResidentAdam {
         result
     }
 
-    fn accumulate_mixed_inner(
+    fn bind_mixed(
         &mut self,
         executor: &mut MixedExecutor,
         graph: &TensorGraph<f32, WithGrad>,
@@ -173,6 +228,17 @@ impl ResidentAdam {
             let retired = executor.refresh_parameters(&bindings)?;
             self.reclaim_mixed_masters(graph, retired)?;
         }
+        Ok(())
+    }
+
+    fn accumulate_mixed_inner(
+        &mut self,
+        executor: &mut MixedExecutor,
+        graph: &TensorGraph<f32, WithGrad>,
+        inputs: HashMap<String, Vec<f32>>,
+        indices: crate::tensor::IndexInputs,
+    ) -> Result<()> {
+        self.bind_mixed(executor, graph, inputs, indices)?;
         executor.run()?;
         if self.bf16_master_shadows.enabled {
             self.bf16_master_shadows.status.bound_cast_aliases =

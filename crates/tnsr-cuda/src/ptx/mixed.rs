@@ -19,6 +19,9 @@ mod attention_training_forward;
 mod attention_training_online;
 mod borrowed_gradient;
 mod direct;
+mod metrics;
+mod validation;
+pub use metrics::ScalarHistory;
 mod shadows;
 pub(crate) use borrowed_gradient::CompletedRunStamp;
 pub(crate) use shadows::{
@@ -127,6 +130,7 @@ enum SourceStorage {
 }
 
 pub struct MixedExecutor {
+    validation: Option<validation::Plan>,
     freshness: borrowed_gradient::Freshness,
     borrowed_prefixes: borrowed_gradient::PrefixCache,
     #[cfg(test)]
@@ -272,6 +276,7 @@ impl MixedExecutor {
             resident,
             options,
             HashMap::new(),
+            None,
         )
     }
 
@@ -285,6 +290,7 @@ impl MixedExecutor {
         resident: Option<ResidentBindings>,
         options: MixedOptions,
         shadow_bindings: HashMap<NodeIndex, ShadowBinding>,
+        validation: Option<validation::Plan>,
     ) -> Result<Self> {
         ensure!(!graph.is_empty(), "mixed graph is empty");
         ensure!(
@@ -358,6 +364,7 @@ impl MixedExecutor {
                 )
             });
         let mut result = Self {
+            validation,
             freshness: borrowed_gradient::Freshness::default(),
             borrowed_prefixes: borrowed_gradient::PrefixCache::default(),
             #[cfg(test)]
@@ -659,6 +666,19 @@ impl MixedExecutor {
         let mut previously_retained_bytes = 0;
         let mut direct_master_addresses = std::collections::HashSet::new();
         for (ordinal, node) in topo.into_iter().enumerate() {
+            // Keep fused regions on one side of each primal/adjoint boundary.
+            // The topological order may interleave the two arbitrarily.
+            if result
+                .validation
+                .as_ref()
+                .is_some_and(|plan| plan.switching(node))
+            {
+                result.f32_region(graph, &f32_region, precision)?;
+                f32_region.clear();
+                if let Some(plan) = &mut result.validation {
+                    plan.transition(result.kernels.len());
+                }
+            }
             if streaming.skip.contains(&node) {
                 if streaming.emits(node) {
                     result.f32_region(graph, &f32_region, precision)?;
@@ -1009,6 +1029,9 @@ impl MixedExecutor {
             }
         }
         result.f32_region(graph, &f32_region, precision)?;
+        if let Some(plan) = &mut result.validation {
+            plan.finish(result.kernels.len());
+        }
         if fused_f32 {
             let mut plain = TensorGraph::new();
             plain.graph = graph.graph.clone();
@@ -1171,6 +1194,12 @@ impl MixedExecutor {
         nt128_bias::ldmatrix::apply(&mut result);
         nn128x64_ldmatrix::apply(&mut result);
         result.info.kernels = result.kernels.len();
+        if let Some(plan) = &result.validation {
+            ensure!(
+                plan.total() == result.kernels.len(),
+                "late rewrite changed validation schedule"
+            );
+        }
         ensure!(
             result.info.bf16_master_shadow_cast_aliases == shadow_bindings.len(),
             "not every declared BF16 shadow cast was imported"
@@ -1517,6 +1546,7 @@ impl MixedExecutor {
             Some(bindings),
             options,
             shadows,
+            None,
         )
     }
     pub(crate) fn device_binding(
@@ -1767,6 +1797,20 @@ impl MixedExecutor {
             .lock()
             .map_err(|_| anyhow::anyhow!("mixed stream lock poisoned"))?;
         ensure!(self.has_run, "mixed graph has not run");
+        self.materialize_readback(node, |buffer| {
+            let mut host = vec![0.; buffer.len()];
+            self.stream.memcpy_dtoh(buffer, &mut host)?;
+            self.synchronize()?;
+            Ok(host)
+        })
+    }
+
+    // Caller holds the stream gate through materialization and the copy.
+    fn materialize_readback<T>(
+        &self,
+        node: NodeIndex,
+        copy: impl FnOnce(&CudaSlice<f32>) -> Result<T>,
+    ) -> Result<T> {
         let value = self
             .values
             .get(&node)
@@ -1791,10 +1835,7 @@ impl MixedExecutor {
             .get(&node)
             .context("mixed readback cache missing")?;
         readback.kernel.run(&self.stream)?;
-        let mut host = vec![0.; readback.buffer.len()];
-        self.stream.memcpy_dtoh(&readback.buffer, &mut host)?;
-        self.synchronize()?;
-        Ok(host)
+        copy(&readback.buffer)
     }
     pub fn gradients(
         &self,

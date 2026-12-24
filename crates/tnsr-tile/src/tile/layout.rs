@@ -600,7 +600,7 @@ fn validate(
                 let old_window = *fragment_shape == (1, 2)
                     && fragment_origin.0 < warp_fragments.0
                     && matches!(fragment_origin.1, 0 | 2);
-                let wide_diagnostic = cfg!(test)
+                let wide_diagnostic = cfg!(any(test, feature = "test-support"))
                     && warp_topology == (2, 2)
                     && warp_fragments == (4, 4)
                     && *fragment_shape == (2, 4)

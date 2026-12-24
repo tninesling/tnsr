@@ -1,5 +1,7 @@
 # Incremental GPT decoding with a KV cache
 
+See [inference architectures](inference-architectures.md) for the shared single-request API.
+
 `GptDecoder` implements [#50](https://github.com/tninesling/tnsr/issues/50):
 per-layer projected keys and values are retained while new tokens advance the
 learned position offset. CPU and generated Tile IR/PTX support batched prompt

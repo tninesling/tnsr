@@ -161,17 +161,63 @@ retain their dataset semantics. Keep the same microbatch width on resume
 because it affects floating-point reduction order. Older checkpoints use
 width one. Wider batches consume additional device memory.
 
-The schedule uses the total supervised tokens in a single pass. Requests
-that exceed the remaining complete batches fail. There is no reshuffling,
-cycling or automatic change of sequence length. Resume requires the same
-configuration, split, dataset and tokenizer.
+By default the cosine schedule uses the supervised targets in a single pass.
+Use `--schedule-targets` to give a short pilot the same horizon as a longer
+run. The trainer rejects requests that exceed the remaining complete batches.
+Resume requires the same configuration, split, dataset and tokenizer.
+
+### Opt-in execution settings
+
+For a dataset of width 1,024, try `--sequence-buckets 512,1024`. Each
+microbatch runs at the smallest listed length that fits its longest segment.
+This removes trailing padding while preserving order and segment boundaries.
+Lengths must increase in multiples of 64 and end at the dataset width. Every
+length gets its own compiled executor and workspace. All share one optimizer.
+Start with two lengths and check peak memory before adding more.
 
 At each checkpoint the trainer reports loss on the first four validation
-rows if available. Set `--validation-rows` to change the prefix. For now
-validation reuses the training graph and discards its gradients before the
-next update. This costs a backward pass. Generation reads JSONL and
-recomputes the entire prefix in FP32 on CPU. This is a reference for short
-checks. Set the evaluator's context to the checkpoint sequence length.
+rows if available. Set `--validation-rows` to change the prefix.
+
+| Flag | Effect |
+| --- | --- |
+| `--defer-loss-readback` | Collect losses on the device. Read them together and check finiteness before the optimizer update or at the end of a validation group. |
+| `--forward-only-validation` | Run the kernels needed for validation loss and defer its readback. By default validation also runs backward and discards gradients. |
+| `--async-checkpoint` | Allow one detached snapshot to publish on a background thread. Copying state to the host stays synchronous. The trainer waits for outstanding writes before exiting. |
+
+Keep the same bucket list and forward-only setting on resume. Both can affect
+graph lowering. Readback and publication timing can change independently.
+When qualifying these options, keep the seed, dataset prefix, rows per
+update and validation examples fixed. Compare target counts, losses, gradient
+norms and resumed weights before comparing supervised targets per second.
+
+### Estimate memory before running
+
+This command builds with CUDA support and only plans a graph on the host.
+
+```sh
+cargo run --features cuda --example rotary_decoder_probe -- 1024 --model 126m \
+  --plan-only --streaming-swiglu --window 512 --global-every 4 \
+  --budget-mib 16384 --reserve-mib 2048
+```
+
+Repeat with `--checkpoint-blocks 2 --packed-moments` to estimate the
+combined effect of replay and lower-precision optimizer storage. The budget
+covers logical tensors for one graph. Actual device memory also depends on
+kernel fusion, allocation reuse, extra bucket workspaces and runtime overhead.
+Packed moments change optimizer numerics. Compare validation loss separately.
+
+The experimental `tnsr_lm::Decoder::chunked_weighted_loss` API splits the
+vocabulary projection along the token axis. Apply
+`tnsr_nn::checkpoint_linear_logits` after differentiation to replay logits for backward.
+It uses a separate replay schedule and cannot yet be combined with FFN or
+block replay. The trainer still uses the standard weighted loss.
+
+### Generation
+
+`generate` reads JSONL. The default CPU FP32 reference recomputes the prefix.
+Use `--cached` for incremental CPU decoding or `--cuda --batch-size 8` for
+batched GPU decoding in a CUDA build. Set the evaluator context to the
+checkpoint sequence length. See the [inference interfaces](../../docs/inference-architectures.md).
 
 ## Measuring real-data pilots
 

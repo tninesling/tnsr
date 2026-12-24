@@ -257,10 +257,30 @@ mod tests {
                 assert!((x - y).abs() <= 1e-7, "{name} {x} vs {y}");
             }
         }
-        assert_eq!(
-            trainer.optimizer_state(&model)?,
-            resumed.optimizer_state(&new_model)?
-        );
+        // The restored state above must be exact. After a fresh CUDA step,
+        // repeated embedding IDs use atom.global.add.f32 in an unspecified
+        // order. Bound only those moment differences on this tiny fixture.
+        assert_eq!(trainer.steps, resumed.steps);
+        let mut expected = std::collections::BTreeMap::new();
+        trainer.visit_moments(&model, |name, _, m, v| {
+            expected.insert(name.to_owned(), (m.to_vec(), v.to_vec()));
+            Ok(())
+        })?;
+        resumed.visit_moments(&new_model, |name, _, m, v| {
+            let (first, second) = expected.remove(name).context("unexpected parameter")?;
+            for (kind, a, b, limit) in [("first", first, m, 1e-9), ("second", second, v, 1e-14)] {
+                if backend == "cuda" && name.ends_with("_embedding.weight") {
+                    assert_eq!(a.len(), b.len());
+                    for (i, (x, y)) in a.iter().zip(b).enumerate() {
+                        assert!((x - y).abs() <= limit, "{name} {kind}[{i}] {x} vs {y}");
+                    }
+                } else {
+                    assert_eq!(a, b, "{name} {kind}");
+                }
+            }
+            Ok(())
+        })?;
+        assert!(expected.is_empty());
         assert_eq!(trainer.advance_schedule(2)?, resumed.advance_schedule(2)?);
         let optimizer = directory.join("optimizer/weights.f32");
         let mut data = fs::read(&optimizer)?;

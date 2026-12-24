@@ -1,0 +1,598 @@
+{
+  "binary_sha256": "62904fd3a380f01f8b00a3f316a643c3cdba607fa498610d761092bae5ba6fe8",
+  "models": {
+    "fp32": {
+      "export": [
+        {
+          "wall_ms": 2113.393,
+          "peak_kib": 1864136
+        },
+        {
+          "wall_ms": 1891.804,
+          "peak_kib": 1864140
+        },
+        {
+          "wall_ms": 1856.575,
+          "peak_kib": 1864216
+        }
+      ],
+      "generate": [
+        {
+          "wall_ms": 1454.54,
+          "peak_kib": 557828,
+          "load_ms": 613,
+          "prefill_ms": 169,
+          "decode_ms": 607
+        },
+        {
+          "wall_ms": 1475.026,
+          "peak_kib": 557736,
+          "load_ms": 628,
+          "prefill_ms": 166,
+          "decode_ms": 610
+        },
+        {
+          "wall_ms": 1457.641,
+          "peak_kib": 557904,
+          "load_ms": 619,
+          "prefill_ms": 169,
+          "decode_ms": 600
+        },
+        {
+          "wall_ms": 1518.292,
+          "peak_kib": 557864,
+          "load_ms": 620,
+          "prefill_ms": 174,
+          "decode_ms": 656
+        },
+        {
+          "wall_ms": 1449.745,
+          "peak_kib": 557964,
+          "load_ms": 623,
+          "prefill_ms": 165,
+          "decode_ms": 594
+        }
+      ],
+      "sha256": "31f37dc1b6fb07f35f6c2aad688cbec8bf91dacff5bf78a15367a417e909cd4f",
+      "storage": {
+        "elements": {
+          "F32": 134515008,
+          "Q8_0": 0
+        },
+        "scales": 0,
+        "payload_bytes": 538060032,
+        "file_bytes": 538077184,
+        "allocated_bytes": 538083328
+      }
+    },
+    "q8": {
+      "export": [
+        {
+          "wall_ms": 1332.185,
+          "peak_kib": 1092648
+        },
+        {
+          "wall_ms": 1223.101,
+          "peak_kib": 1092764
+        },
+        {
+          "wall_ms": 1267.317,
+          "peak_kib": 1093004
+        }
+      ],
+      "generate": [
+        {
+          "wall_ms": 729.205,
+          "peak_kib": 172408,
+          "load_ms": 222,
+          "prefill_ms": 145,
+          "decode_ms": 335
+        },
+        {
+          "wall_ms": 730.785,
+          "peak_kib": 172144,
+          "load_ms": 223,
+          "prefill_ms": 142,
+          "decode_ms": 337
+        },
+        {
+          "wall_ms": 736.799,
+          "peak_kib": 172168,
+          "load_ms": 223,
+          "prefill_ms": 129,
+          "decode_ms": 346
+        },
+        {
+          "wall_ms": 759.993,
+          "peak_kib": 172080,
+          "load_ms": 224,
+          "prefill_ms": 128,
+          "decode_ms": 371
+        },
+        {
+          "wall_ms": 732.539,
+          "peak_kib": 172304,
+          "load_ms": 221,
+          "prefill_ms": 139,
+          "decode_ms": 348
+        }
+      ],
+      "sha256": "3a6a4b6c667f9570d706a2a59d6d8b609dd170beb6cadd2733f4e5063ed02688",
+      "storage": {
+        "elements": {
+          "F32": 35136,
+          "Q8_0": 134479872
+        },
+        "scales": 4202496,
+        "payload_bytes": 143025408,
+        "file_bytes": 143042624,
+        "allocated_bytes": 143044608
+      }
+    }
+  },
+  "chat_ids": [
+    [
+      1,
+      9690,
+      198,
+      2683,
+      359,
+      253,
+      5356,
+      5646,
+      11173,
+      3365,
+      3511,
+      308,
+      34519,
+      28,
+      7018,
+      411,
+      407,
+      19712,
+      8182,
+      2,
+      198,
+      1,
+      4093,
+      198,
+      504,
+      3575,
+      282,
+      4649,
+      314,
+      2,
+      198,
+      1,
+      520,
+      9531,
+      198
+    ],
+    [
+      504,
+      3575,
+      282,
+      4649,
+      314,
+      7042,
+      30
+    ]
+  ],
+  "reference": {
+    "fp32": "tokens=35 max_abs=4.7824097e-05 mean_abs=9.000855e-06\nExact prompt, input and continuation IDs [504, 3575, 282, 4649, 314, 7042, 30]",
+    "q8": "tokens=35 max_abs=7.6691895e-05 mean_abs=3.2306805e-05\nExact prompt, input and continuation IDs [504, 3575, 282, 4649, 314, 7042, 30]"
+  },
+  "cloze": {
+    "summary": {
+      "count": 12,
+      "top_agreement": 12,
+      "greedy_agreement": 11,
+      "rmse": 0.19429828791597226,
+      "max_abs": 0.860868,
+      "mean_kl": 0.0015282713601586205,
+      "fp32": {
+        "correct": 8,
+        "mean_nll": 1.3467723694807443
+      },
+      "q8": {
+        "correct": 8,
+        "mean_nll": 1.3476472595231044
+      }
+    },
+    "cases": [
+      {
+        "prompt": "The capital of France is",
+        "answer": " Paris",
+        "label": 7042,
+        "fp32": {
+          "top": 7042,
+          "correct": true,
+          "generated": [
+            7042,
+            30,
+            7042,
+            314
+          ],
+          "response": " Paris. Paris is",
+          "nll": 0.75648720698915
+        },
+        "q8": {
+          "top": 7042,
+          "correct": true,
+          "generated": [
+            7042,
+            30,
+            7042,
+            314
+          ],
+          "response": " Paris. Paris is",
+          "nll": 0.7592272537028053
+        },
+        "max_abs": 0.6039220000000007,
+        "mse": 0.02424788009236793,
+        "kl": 0.0012115388247629275
+      },
+      {
+        "prompt": "Japan\u2019s capital city is",
+        "answer": " Tokyo",
+        "label": 19081,
+        "fp32": {
+          "top": 260,
+          "correct": false,
+          "generated": [
+            260,
+            2240,
+            282,
+            19081
+          ],
+          "response": " the city of Tokyo",
+          "nll": 2.338548770826653
+        },
+        "q8": {
+          "top": 260,
+          "correct": false,
+          "generated": [
+            260,
+            2240,
+            282,
+            19081
+          ],
+          "response": " the city of Tokyo",
+          "nll": 2.4152180983093388
+        },
+        "max_abs": 0.5809715999999998,
+        "mse": 0.0094410953988143,
+        "kl": 0.004012126965422672
+      },
+      {
+        "prompt": "The chemical symbol for oxygen is",
+        "answer": " O",
+        "label": 492,
+        "fp32": {
+          "top": 492,
+          "correct": true,
+          "generated": [
+            492,
+            30,
+            198,
+            198
+          ],
+          "response": " O.\n\n",
+          "nll": 0.09675866888405935
+        },
+        "q8": {
+          "top": 492,
+          "correct": true,
+          "generated": [
+            492,
+            30,
+            198,
+            198
+          ],
+          "response": " O.\n\n",
+          "nll": 0.0951286560723018
+        },
+        "max_abs": 0.4556092999999999,
+        "mse": 0.01080256487817592,
+        "kl": 8.224416155192611e-05
+      },
+      {
+        "prompt": "Water freezes at zero degrees",
+        "answer": " Celsius",
+        "label": 20590,
+        "fp32": {
+          "top": 20590,
+          "correct": true,
+          "generated": [
+            20590,
+            30,
+            198,
+            198
+          ],
+          "response": " Celsius.\n\n",
+          "nll": 0.4183526541235246
+        },
+        "q8": {
+          "top": 20590,
+          "correct": true,
+          "generated": [
+            20590,
+            30,
+            198,
+            198
+          ],
+          "response": " Celsius.\n\n",
+          "nll": 0.40325695713254445
+        },
+        "max_abs": 0.7190115000000006,
+        "mse": 0.04310782658594587,
+        "kl": 0.000708777913872463
+      },
+      {
+        "prompt": "The largest planet in our solar system is",
+        "answer": " Jupiter",
+        "label": 14713,
+        "fp32": {
+          "top": 14713,
+          "correct": true,
+          "generated": [
+            14713,
+            28,
+            527,
+            314
+          ],
+          "response": " Jupiter, which is",
+          "nll": 0.8646711099920374
+        },
+        "q8": {
+          "top": 14713,
+          "correct": true,
+          "generated": [
+            14713,
+            28,
+            351,
+            253
+          ],
+          "response": " Jupiter, with a",
+          "nll": 0.8334840766212358
+        },
+        "max_abs": 0.6566280000000013,
+        "mse": 0.02579567655808751,
+        "kl": 0.0022589792438287857
+      },
+      {
+        "prompt": "Two plus two equals",
+        "answer": " four",
+        "label": 1876,
+        "fp32": {
+          "top": 216,
+          "correct": false,
+          "generated": [
+            216,
+            33,
+            32,
+            30
+          ],
+          "response": " 10.",
+          "nll": 2.3527574725804152
+        },
+        "q8": {
+          "top": 216,
+          "correct": false,
+          "generated": [
+            216,
+            33,
+            32,
+            30
+          ],
+          "response": " 10.",
+          "nll": 2.3595099143828957
+        },
+        "max_abs": 0.50503276,
+        "mse": 0.030883009841763707,
+        "kl": 0.001335336120093743
+      },
+      {
+        "prompt": "The day after Monday is",
+        "answer": " Tuesday",
+        "label": 14801,
+        "fp32": {
+          "top": 216,
+          "correct": false,
+          "generated": [
+            216,
+            33,
+            34,
+            42
+          ],
+          "response": " 12:",
+          "nll": 2.2870190374083146
+        },
+        "q8": {
+          "top": 216,
+          "correct": false,
+          "generated": [
+            216,
+            33,
+            34,
+            42
+          ],
+          "response": " 12:",
+          "nll": 2.281357880181605
+        },
+        "max_abs": 0.513834000000001,
+        "mse": 0.015119827838259742,
+        "kl": 0.0017968506317818781
+      },
+      {
+        "prompt": "The opposite of hot is",
+        "answer": " cold",
+        "label": 4011,
+        "fp32": {
+          "top": 4011,
+          "correct": true,
+          "generated": [
+            4011,
+            30,
+            198,
+            198
+          ],
+          "response": " cold.\n\n",
+          "nll": 0.13433174612925297
+        },
+        "q8": {
+          "top": 4011,
+          "correct": true,
+          "generated": [
+            4011,
+            30,
+            198,
+            198
+          ],
+          "response": " cold.\n\n",
+          "nll": 0.1443828652630114
+        },
+        "max_abs": 0.5318192000000002,
+        "mse": 0.033131306230119145,
+        "kl": 0.0005221245280230024
+      },
+      {
+        "prompt": "A standard chessboard has 64",
+        "answer": " squares",
+        "label": 16207,
+        "fp32": {
+          "top": 16207,
+          "correct": true,
+          "generated": [
+            16207,
+            28,
+            971,
+            351
+          ],
+          "response": " squares, each with",
+          "nll": 0.4676477870937653
+        },
+        "q8": {
+          "top": 16207,
+          "correct": true,
+          "generated": [
+            16207,
+            28,
+            971,
+            351
+          ],
+          "response": " squares, each with",
+          "nll": 0.48020876895028797
+        },
+        "max_abs": 0.860868,
+        "mse": 0.18064202366688073,
+        "kl": 0.001019187728283049
+      },
+      {
+        "prompt": "Red, orange, yellow, green,",
+        "answer": " blue",
+        "label": 4461,
+        "fp32": {
+          "top": 4461,
+          "correct": true,
+          "generated": [
+            4461,
+            28,
+            2382,
+            28
+          ],
+          "response": " blue, red,",
+          "nll": 1.0510983145197264
+        },
+        "q8": {
+          "top": 4461,
+          "correct": true,
+          "generated": [
+            4461,
+            28,
+            2382,
+            28
+          ],
+          "response": " blue, red,",
+          "nll": 1.1515501404143098
+        },
+        "max_abs": 0.5622284999999998,
+        "mse": 0.030382748510969355,
+        "kl": 0.003384867551154498
+      },
+      {
+        "prompt": "In Python, a function starts with the keyword",
+        "answer": " def",
+        "label": 753,
+        "fp32": {
+          "top": 2179,
+          "correct": false,
+          "generated": [
+            2179,
+            1604,
+            80,
+            284
+          ],
+          "response": " `def` and",
+          "nll": 5.349434001057032
+        },
+        "q8": {
+          "top": 2179,
+          "correct": false,
+          "generated": [
+            2179,
+            1604,
+            80,
+            284
+          ],
+          "response": " `def` and",
+          "nll": 5.207036082748747
+        },
+        "max_abs": 0.5239079999999996,
+        "mse": 0.02056681194724141,
+        "kl": 0.0014061744957467814
+      },
+      {
+        "prompt": "To append an element to a Python list, use list.",
+        "answer": "append",
+        "label": 3137,
+        "fp32": {
+          "top": 3137,
+          "correct": true,
+          "generated": [
+            3137,
+            1000,
+            355,
+            260
+          ],
+          "response": "append() or the",
+          "nll": 0.044161664164999434
+        },
+        "q8": {
+          "top": 3137,
+          "correct": true,
+          "generated": [
+            3137,
+            1000,
+            355,
+            260
+          ],
+          "response": "append() or the",
+          "nll": 0.041406420498167784
+        },
+        "max_abs": 0.5724602999999995,
+        "mse": 0.028901124696311006,
+        "kl": 0.0006010481573817203
+      }
+    ]
+  },
+  "exports": {
+    "dense_exact_bits": true,
+    "gguf_tensors": 272,
+    "q8_exact_reference_bytes": true,
+    "q8_tensors": 211,
+    "quantization_max_abs": 0.03564453125,
+    "quantization_rmse": 0.0010446728964737253,
+    "quantized_elements": 134479872
+  }
+}

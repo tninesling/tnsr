@@ -69,7 +69,8 @@ separate Python-generated FP32/U32 fixture.
 ## Current interfaces
 
 - [`tnsr-io`](../crates/tnsr-io/src/lib.rs) provides `decode` and `encode`
-  for dense FP32, U32, FP16 and BF16. Training uses FP32 and packed U32. `TensorSource::view` returns a shared immutable
+  for dense FP32, U32, FP16 and BF16. Training uses FP32 and packed U32.
+  `TensorSource::view` returns a shared immutable
   `TensorView`. `Snapshot::capture` detaches canonical FP32 parameters.
   `Snapshot::load_weights` creates fresh parameters and restores tied handles.
 - [`Bundle::publish`](../crates/tnsr-io/src/bundle.rs) verifies a staged
@@ -254,6 +255,37 @@ tnsr-checkpoint verify --source OLD_STEP --candidate NEW_STEP
    map. Never disable parent verification. Roll back with the recorded old
    paths and compatible binary if needed.
 
+## Verified recovery revision
+
+The working converter was rebuilt from clean commit
+`c54b16af7cf2b1dc3ce53e8aa0d4a983f631a562`, package `tnsr`, example
+binary `tnsr-checkpoint`. Its family adapters cover the migration map
+above, including generic named weights with no recognized optimizer.
+This revision is a recovery point while legacy readers are still in use.
+Reconfirm the final revision before any retirement.
+
+From a checkout of that commit, run the following with a fresh
+`target/recovery` directory.
+
+```sh
+TNSR_CONVERTER_REVISION="$(git rev-parse HEAD)" cargo build --locked --release --example tnsr-checkpoint
+cli=target/release/examples/tnsr-checkpoint
+for name in tiny tiny-separate
+do
+    old=examples/forty_five/fixtures/$name
+    new=target/recovery/$name
+    "$cli" convert --from "$old" --to "$new" --dry-run
+    "$cli" convert --from "$old" --to "$new"
+    "$cli" verify --source "$old" --candidate "$new"
+    diff -qr "$new" "examples/forty_five/fixtures/safetensors/$name"
+done
+```
+
+Both recovered directories matched their tracked Safetensors copies byte
+for byte. The same binary reverified all six disposable conversions in
+the inventory report against unchanged source fingerprints and candidate
+identities. These comparisons are separate from the CPU update tests.
+
 ## Release checks
 
 Run the existing CPU tests on the baseline and repeat them against the new
@@ -298,7 +330,7 @@ machine paths or datasets.
 - [ ] All active writers use Safetensors. All active consumers and fixtures
       pass without the old format. The inventory has no unexplained gaps or
       failed conversions. Every blocked run has been resolved.
-- [ ] Build the converter from a clean, committed revision and use it to
+- [x] Build the converter from a clean, committed revision and use it to
       restore a saved legacy fixture. Record the full Git SHA, package and
       binary name, locked build command, supported families and verified
       recovery invocation in this document **before** removing any code.

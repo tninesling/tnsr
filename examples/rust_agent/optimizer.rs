@@ -11,8 +11,20 @@ enum Optimizer {
     Muon,
 }
 
+#[derive(clap::Args, Clone, Copy, Default)]
+pub(super) struct ExecutionOptions {
+    /// Collect scalar losses on device until the end of an update or validation group.
+    #[arg(long)]
+    pub(super) defer_loss_readback: bool,
+    /// Evaluate the forward loss without computing gradients. Includes deferred readback.
+    #[arg(long)]
+    pub(super) forward_only_validation: bool,
+}
+
 #[derive(Args)]
 pub struct OptimizerArgs {
+    #[command(flatten)]
+    execution: ExecutionOptions,
     /// Ascending execution lengths (multiples of 64) ending at the dataset width.
     /// Each selected length keeps its own compiled executor and workspace.
     #[arg(long, value_delimiter = ',')]
@@ -39,6 +51,7 @@ pub struct OptimizerArgs {
 }
 
 pub struct Settings {
+    pub(super) execution: ExecutionOptions,
     sequence_buckets: Vec<usize>,
     pub microbatch_rows: NonZeroUsize,
     muon: Option<MuonConfig>,
@@ -70,6 +83,7 @@ impl OptimizerArgs {
             }
         };
         Ok(Settings {
+            execution: self.execution,
             sequence_buckets: self.sequence_buckets.clone(),
             microbatch_rows: self.microbatch_rows,
             muon,
@@ -105,6 +119,11 @@ impl Settings {
             "groups":{"matrix":0.1,"vector":0.0},
         });
         // A different grouping can change floating-point reduction order.
+        // Forward-only validation can split a mixed F32 fusion region during lowering.
+        // Lock the lowering policy on resume. Readback timing alone is interchangeable.
+        if self.execution.forward_only_validation {
+            meta["forward_only_validation"] = json!(true);
+        }
         if !self.sequence_buckets.is_empty() {
             meta["sequence_buckets"] = json!(self.sequence_buckets);
         }
@@ -221,6 +240,16 @@ mod tests {
                 .check_resume(&mut legacy.clone())
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn execution_policy_resume_preserves_lowering() -> Result<()> {
+        let mut legacy = parse(&[])?.metadata();
+        parse(&["--defer-loss-readback"])?.check_resume(&mut legacy)?;
+        let validation = parse(&["--forward-only-validation"])?;
+        assert!(validation.check_resume(&mut legacy).is_err());
+        validation.check_resume(&mut validation.metadata())?;
         Ok(())
     }
 

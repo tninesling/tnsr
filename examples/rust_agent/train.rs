@@ -133,6 +133,15 @@ pub fn run(args: Options) -> Result<()> {
     let s = data.sequence;
     let buckets = optimizer.buckets(s)?;
     ensure!(
+        optimizer
+            .microbatch_rows
+            .get()
+            .checked_mul(s)
+            .and_then(|n| n.checked_mul(data.vocab_size))
+            .is_some_and(|n| u32::try_from(n).is_ok()),
+        "microbatch logits exceed device index range"
+    );
+    ensure!(
         s.is_multiple_of(64) && args.steps > 0 && args.rows_per_update > 0,
         "need sequence multiple of 64 and positive update limits"
     );
@@ -271,7 +280,14 @@ pub fn run(args: Options) -> Result<()> {
         restore(path, state.step, &model, &mut adam)?;
     }
     adam.begin_step()?;
-    let mut plans = execution::Plans::new(&adam, &model, args.activation, buckets, width)?;
+    let mut plans = execution::Plans::new(
+        &adam,
+        &model,
+        args.activation,
+        buckets,
+        width,
+        optimizer.execution,
+    )?;
     // Snapshot before reading the next batch. Validation never advances the cursor.
     let mut writer = tnsr::training::checkpoint::CheckpointWriter::default();
     let first = state.step;
@@ -288,11 +304,11 @@ pub fn run(args: Options) -> Result<()> {
         }
         if !validation.is_empty() && (checkpoint || (state.step == first && args.validate_initial))
         {
-            // The following begin_step discards all validation gradients.
+            // The next begin_step discards any gradients from the legacy validation path.
             for (group, rows) in validation.chunks(group_size).enumerate() {
                 let started = Instant::now();
                 let count = rows.iter().map(Row::targets).sum();
-                let val = plans.accumulate(&mut adam, rows, count)?;
+                let val = plans.run(&mut adam, rows, count, execution::Pass::Validate)?;
                 println!(
                     "validation_targets={count} loss={:.8} step={}",
                     val.loss(),
@@ -326,7 +342,7 @@ pub fn run(args: Options) -> Result<()> {
         let lr = session.next_rate(n)?;
         adam.set_learning_rate(0, lr)?;
         adam.set_learning_rate(1, lr)?;
-        let metrics = plans.accumulate(&mut adam, &batch, n)?;
+        let metrics = plans.run(&mut adam, &batch, n, execution::Pass::Train)?;
         let loss = metrics.loss();
         let update = adam.step(1.)?;
         if timed || args.cooldown_percent > 0 {
@@ -380,6 +396,33 @@ mod tests {
             panic!("expected train")
         };
         *args
+    }
+
+    #[test]
+    fn execution_options_compose_without_changing_defaults() -> Result<()> {
+        let default = parse(&[]);
+        let baseline = default.optimizer.settings(default.activation)?;
+        assert!(!default.async_checkpoint);
+        assert!(!baseline.execution.forward_only_validation);
+        assert!(!baseline.execution.defer_loss_readback);
+        assert_eq!(baseline.buckets(1024)?.lengths(), &[1024]);
+
+        let args = parse(&[
+            "--sequence-buckets",
+            "256,512,1024",
+            "--microbatch-rows",
+            "2",
+            "--async-checkpoint",
+            "--defer-loss-readback",
+            "--forward-only-validation",
+        ]);
+        let settings = args.optimizer.settings(args.activation)?;
+        assert!(args.async_checkpoint);
+        assert!(settings.execution.forward_only_validation);
+        assert!(settings.execution.defer_loss_readback);
+        assert_eq!(settings.microbatch_rows.get(), 2);
+        assert_eq!(settings.buckets(1024)?.lengths(), &[256, 512, 1024]);
+        Ok(())
     }
 
     #[test]

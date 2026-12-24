@@ -355,7 +355,6 @@ pub enum Stmt {
         output_shape: Vec<usize>,
     },
 
-    /// Assign an f32 scalar expression, including loop-state updates.
     /// Byte offset into packed U32 storage, sign or zero extended to F32.
     LoadByte {
         dest: TileVar,
@@ -370,6 +369,7 @@ pub enum Stmt {
         index: Expr,
         value: TileVar,
     },
+    /// Assign an f32 scalar expression, including loop-state updates.
     SetScalar {
         dest: TileVar,
         value: super::ScalarExpr,

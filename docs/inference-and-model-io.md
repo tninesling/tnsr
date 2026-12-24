@@ -2,12 +2,12 @@
 
 **Status** — Implementation started from `codex/framework-1222` at `1afd4b3`.
 New checkpoints use Safetensors. The [migration report](safetensors-migration.md)
-records CPU restart evidence and the outstanding retirement gates.
+records CPU and CUDA restart evidence and the outstanding retirement gates.
 [Local model qualification](local-model-qualification.md) covers loading,
 export, serving and measured CPU performance. The
 [packed CUDA path](local-model-qualification.md#packed-qwen-on-cuda)
-supports Qwen Q4_K_M generation and serving. Its device checks and
-performance measurements are pending.
+passed Qwen Q4_K_M generation, cache parity and an SDK tool round trip
+on the RTX 4080.
 
 ## Decisions and order of work
 
@@ -19,9 +19,9 @@ performance measurements are pending.
 | **4. Local serving** | OpenAI Chat Completions, streaming, function tools and model listing. | An unmodified client completes a chat and a tool round trip against a local base URL. |
 | **5. Performance** | Optimize the workloads that measured worst. | Reproducible comparisons for local chat, shared repository prompts and parallel rollouts. |
 
-**Next** — Qualify device restarts and complete the inventory cutover
-before removing any legacy reader. The open-model and server work can run
-independently on CPU while the GPU is occupied.
+**Next** — Complete the inventory cutover and verify each active run
+before removing any legacy reader. Profile long-prompt prefill and decode
+separately before changing the CUDA kernels.
 
 These milestones separate training recovery from deployment. A model-only
 export can initialize a run. Only a complete checkpoint with matching state can

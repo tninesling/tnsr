@@ -13,7 +13,7 @@ For the Qwen2.5-Coder-7B-Instruct Q4_K_M GGUF, opt in to CUDA with
 the build feature and runtime flag. The context includes prompt and
 completion. CUDA errors stop startup. See the
 [qualification checks](../../docs/local-model-qualification.md#packed-qwen-on-cuda)
-for the memory estimate and pending device tests.
+for the memory budget, device measurements and SDK tool test.
 
 ```sh
 cargo run --release --locked -p tnsr-serve --features cuda -- \

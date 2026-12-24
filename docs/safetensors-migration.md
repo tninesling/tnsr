@@ -22,7 +22,7 @@ JSONL data file. Host paths and individual hashes stay in local reports.
 | Rust LM | 123 | One real step converted into a disposable directory and compared exactly. CPU tests cover dense conversion and a packed next update with AdamW and mixed Muon. |
 | Forty-Five | 8 | Both tracked tiny models converted. Six other copies were inventoried. The parity tests load the new [weights](../examples/forty_five/fixtures/safetensors) and use the original JSON oracles. |
 | Coding agent | 2 | Both model-only archives compared exactly in disposable directories. |
-| GPT infill | 1 | Real model, state and both moment sets compared exactly. CUDA next-update replay remains pending. |
+| GPT infill | 1 | Real model, state and both moment sets compared exactly. A reduced CUDA fixture also matched the next update. |
 
 Persistent GRPO and the transformer benchmark were tested on separate
 fixtures. GRPO's legacy, converted and uninterrupted CPU updates agreed,
@@ -33,9 +33,43 @@ payload check alone cannot establish next-update parity.
 
 **Retirement remains blocked.** The inventory is larger than available
 space for a second complete copy on this host. No active path was changed.
-The RTX 4080 was occupied by another training job. CUDA compilation passed,
-but CUDA restart tests and replay of each active run are outstanding. Keep
-the original files and converter until the checklist below is complete.
+The CUDA checks below exercise disposable fixtures. Each active run still
+needs its own verified conversion and replay. Keep the original files and
+converter until the checklist below is complete.
+
+## CUDA fixture verification
+
+The following release checks use a single RTX 4080 and temporary
+checkpoints. Run them serially from the workspace root.
+
+```sh
+export TNSR_REQUIRE_CUDA=1
+cargo build --release --locked --features cuda --example rust_agent
+python3 -m integrations.rust_agent.qualify target/release/examples/rust_agent
+cargo test --release --locked --features cuda --example rust_agent -- --ignored --test-threads=1
+cargo test --release --locked --features cuda --example coding_agent infill_cuda_next_step_restart_parity -- --ignored
+cargo test --release --locked --features cuda --example forty_five_worker resident_restart_restores_both_adam_groups_and_schedule
+```
+
+- The Rust LM trainer's step-two model, config and state matched after a
+  process restart. Both Adam moment sets matched exactly in this run, with
+  the existing absolute limit of 1e-9. Generation, cumulative training time,
+  incompatible-resume rejection and shard corruption checks also passed.
+- Persistent GRPO matched the uninterrupted two-step reference within its
+  existing CUDA tolerance. The persistent worker also matched resumed
+  execution across different padding widths. The rewarded log-odds check
+  passed.
+- The GPT infill test uses one layer, a width of eight and a synthetic
+  256-token window with the training sampler, loss and resident Adam.
+  Legacy and Safetensors restores matched uninterrupted training exactly
+  on the next loss, gradient norm, state, weights and both moment sets.
+  This comparison uses fresh models and optimizers within one process.
+- Resident PPO restored both Adam groups and the schedule exactly on
+  `tiny`. The subsequent update matched the existing
+  [CUDA bounds for repeated embedding IDs](framework-qualification.md#correctness-checks).
+  A separate CPU test preserved all 3,481 score-prior probabilities through
+  both model-only and training checkpoints. The uninterrupted and resumed
+  next updates produced identical checkpoint identities.
 
 ## CPU fixture verification
 
@@ -314,7 +348,7 @@ python3 examples/tnsr-checkpoint/test_cli.py
 | Standard format | Independent reader opens the model and optimizer. Rust loads a fixture produced outside tnsr. Validate FP32, U32, empty/invalid inputs and a nontrivial group mapping. |
 | Exact conversion | No changed model or optimizer bits. Preserve all application state. Exercise both tied and independent parameters and both tiny PPO fixtures. |
 | Next update | Compare uninterrupted, legacy restart and converted restart on identical inputs. Include loss, gradient norm, parameters, moments, scheduler, counters and subsequent checkpoint. Compare deterministic CPU results exactly. |
-| CUDA qualification | After obtaining the device, run the existing resident PPO and persistent GRPO tests and [Rust trainer qualification](../integrations/rust_agent/qualify.py) with the new paths. Preserve existing tolerances, including the Rust fixture's Adam moment limit of 1e-9. Record backend, feature flags and actual results. A skipped test is pending. |
+| CUDA qualification | Run the existing resident PPO and persistent GRPO tests and [Rust trainer qualification](../integrations/rust_agent/qualify.py) with the new paths. Preserve existing tolerances, including the Rust fixture's Adam moment limit of 1e-9. Record backend, feature flags and actual results. A skipped test is pending. |
 | Failure and recovery | Reject changed data, seed, backend, schedule, mismatched parents, swapped payloads, invalid packing and incomplete writes. Simulate writer failure and cancellation. A failed save leaves the prior generation usable. |
 | Consumers | Exercise the [Forty-Five bridge](../integrations/forty_five/export.py), policy export, [GRPO loop](../integrations/rust_agent/rl/loop.py), evaluation, benchmark and qualification tooling. Check downstream projects before retiring the reader. |
 

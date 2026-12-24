@@ -324,8 +324,7 @@ fn auxiliary_match_value_uses_real_rows_and_preserves_hand_predictions() {
     );
 }
 
-#[test]
-fn match_prior_changes_only_match_predictions_and_residual_loss() -> Result<()> {
+fn match_fixture() -> Result<(Worker, forty_five::ppo::Batch, forty_five::ppo::Settings)> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/forty_five/fixtures/tiny");
     let reference: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("ppo.json"))?)?;
@@ -364,17 +363,23 @@ fn match_prior_changes_only_match_predictions_and_residual_loss() -> Result<()> 
     parameters.insert("match_value.bias".into(), vec![0.], vec![1], "value".into())?;
     model.parameters = parameters;
     model.validate()?;
-    let mut worker = Worker {
+    let worker = Worker {
         model,
         backend: "cpu".into(),
         predictions: HashMap::new(),
         trainer: None,
     };
-    let n = batch.actions.len();
     for (i, ids) in batch.observations.token_ids.iter_mut().enumerate() {
         ids[2] = 8 + (i % 4) as u32;
         ids[4..6].copy_from_slice(if i % 2 == 0 { &[637, 632] } else { &[632, 637] });
     }
+    Ok((worker, batch, settings))
+}
+
+#[test]
+fn match_prior_changes_only_match_predictions_and_residual_loss() -> Result<()> {
+    let (mut worker, mut batch, settings) = match_fixture()?;
+    let n = batch.actions.len();
     let neutral = worker.infer(&batch.observations)?;
     worker.predictions.clear();
     let mut table = vec![0.5; 59 * 59];
@@ -397,5 +402,51 @@ fn match_prior_changes_only_match_predictions_and_residual_loss() -> Result<()> 
     let mut trainer = forty_five::ppo::Trainer::new(&settings, "cpu".into())?;
     let result = trainer.step(&worker.model, &batch, &settings, true)?;
     assert!((result["metrics"]["match_value_loss"].as_f64().unwrap() - 0.0625).abs() < 1e-6);
+    Ok(())
+}
+
+#[test]
+fn match_prior_survives_weights_and_ppo_restart() -> Result<()> {
+    use forty_five::ppo::Trainer;
+
+    let (mut worker, mut batch, settings) = match_fixture()?;
+    // Distinct interior probabilities catch rounding and axis swaps, even in
+    // cells that the small training batch never visits.
+    let prior: Vec<f32> = (1u16..=59 * 59).map(|i| f32::from(i) / 3482.).collect();
+    worker.model.config.match_prior = Some(prior.clone());
+    batch.match_targets = Some(vec![0.5; batch.actions.len()]);
+    let root = tempfile::tempdir()?;
+    let weights = root.path().join("weights");
+    worker.model.weights()?.publish(&weights)?;
+    let model = Model::load(&weights)?;
+    assert_eq!(model.config.match_prior.as_ref(), Some(&prior));
+
+    let mut trainer = Trainer::new(&settings, "cpu".into())?;
+    trainer.step(&model, &batch, &settings, false)?;
+    trainer.advance_schedule(1)?;
+    let checkpoint = root.path().join("checkpoint");
+    trainer.checkpoint(&model, &checkpoint)?;
+    let (restored, mut resumed) = Trainer::resume(&checkpoint, "cpu", Some(&settings))?;
+    assert_eq!(restored.config.match_prior.as_ref(), Some(&prior));
+    assert_eq!(trainer.checkpoint_status(), resumed.checkpoint_status());
+    assert_eq!(
+        trainer.optimizer_state(&model)?,
+        resumed.optimizer_state(&restored)?
+    );
+
+    let expected = trainer.step(&model, &batch, &settings, false)?;
+    let actual = resumed.step(&restored, &batch, &settings, false)?;
+    assert!(expected["metrics"]["match_value_loss"].is_number());
+    assert_eq!(expected["metrics"], actual["metrics"]);
+    // The descriptor binds all weights, both Adam moment groups and the
+    // serialized prior and trainer settings after the next update.
+    let uninterrupted = root.path().join("uninterrupted");
+    let restarted = root.path().join("restarted");
+    trainer.checkpoint(&model, &uninterrupted)?;
+    resumed.checkpoint(&restored, &restarted)?;
+    assert_eq!(
+        std::fs::read(uninterrupted.join("checkpoint.sha256"))?,
+        std::fs::read(restarted.join("checkpoint.sha256"))?
+    );
     Ok(())
 }

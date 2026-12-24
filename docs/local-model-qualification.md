@@ -114,9 +114,8 @@ See the [prefill and projection measurements](../crates/tnsr-inference/benches/R
 for the 512, 8,192 and shared 12,000 + 1,000 token traces. The
 [page scheduler](../crates/tnsr-inference/src/scheduler.rs) is a CPU
 ownership and fairness reference. The server still uses a per-session
-KV cache and a bounded queue. Device sampling, paged CUDA execution,
-peak VRAM and full comparisons
-with llama.cpp, SGLang, vLLM and the rollout worker remain open.
+KV cache and a bounded queue. Device sampling, paged CUDA execution and
+full comparisons with llama.cpp, SGLang, vLLM and the rollout worker remain open.
 
 ## Packed Qwen on CUDA
 
@@ -162,7 +161,12 @@ allocation sizes. The KV cache grows by 112 KiB per token.
 Admission checks free memory against the total plus `--reserve-mib`
 (default 1,024 MiB) before allocating model buffers. The reserve provides
 headroom for the driver, modules, allocation rounding and other workloads.
-Actual peak VRAM and numerical parity on the RTX 4080 still need measurement.
+On the RTX 4080, the highest sampled process memory was 5,712 MiB with
+the default context. Sampling used `nvidia-smi` at roughly 200 ms intervals
+and may miss short peaks. A raw prompt containing 8,191 repetitions of
+` x` occupied 8,191 token positions and returned one token. Prefill took
+117.004 s, about 70 tokens/s. This checks capacity and finite output.
+The CPU comparison below used a shorter prompt.
 
 ### Device checks
 
@@ -179,6 +183,19 @@ cargo test --release --locked -p tnsr-hf --features cuda --lib qwen_cuda_cache_m
 python integrations/inference/check_cuda.py target/release/tnsr-hf "$TNSR_QWEN_GGUF"
 python integrations/inference/check_tools.py target/release/tnsr-serve "$TNSR_QWEN_GGUF" --cuda
 ```
+
+All four checks passed on the 16 GiB RTX 4080 with the pinned GGUF. The
+projection test matched the CPU GGUF decoder exactly. In the CLI check,
+all eight greedy tokens matched. Across 152,064 logits after the 37-token
+prompt, maximum absolute error was 0.0000345 and mean absolute error was
+0.00000407. The CUDA server returned the requested weather call for Paris
+and streamed the answer with the client's 17°C value. Usage matched the
+CPU tool run above.
+
+In that single CLI run, CUDA prefill took 392 ms and the seven additional
+decode steps took 554 ms. Loading the model and initializing the device
+took 11.67 s. Host compilation was running concurrently, so these are
+smoke-test timings. Use an idle host and repeated trials for comparisons.
 
 For an interactive smoke test, run either command below.
 

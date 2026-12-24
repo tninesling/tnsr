@@ -233,3 +233,7 @@ fn infill_split_preserves_state_and_moments() -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(all(test, feature = "cuda"))]
+#[path = "checkpoint/cuda.rs"]
+mod cuda;

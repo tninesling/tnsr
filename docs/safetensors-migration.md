@@ -1,28 +1,61 @@
 # Safetensors checkpoint migration
 
 Implementation plan for milestones 1 and 2 of [local inference and model I/O](inference-and-model-io.md).
-**Start here.** This document specifies future behavior. The current writers
-still produce [named parameter archives](parameter-archive.md).
+The production writers still produce [named parameter archives](parameter-archive.md).
+The first patch from `1afd4b3` covers the codec and CPU PPO fixtures. All
+conversion and replay in these tests uses temporary directories.
 
-## First implementation session
+## CPU fixture verification
 
-Work in a separate worktree based on the design commit. Check for changes
-from concurrent Forty-Five work before editing its integration. Keep the
-initial patch small enough to review independently.
+Run from the workspace root with Rust 1.90, default features and no CUDA.
 
-1. Add `tnsr-io` to the workspace, with CPU-only tests and a named FP32
-   parameter bridge. Use a tiny standard Safetensors fixture. Test that
-   two parameters with identical shapes and different groups retain their
-   identities and that repeated lookup shares the same storage.
-2. Reuse the existing tiny PPO models in the
-   [restart test](../examples/forty_five/ppo/checkpoint.rs). At step two,
-   snapshot the same state through both writers into temporary directories.
-   Load the new directory in a fresh process, take step three and compare
-   with the uninterrupted run. Exercise the separate critic fixture too.
-3. Deliver the codec, bundle validation, test data and measured comparison.
-   The next patches can add packed moments, persistent GRPO and application
-   adapters before the default switch. No production conversion in the
-   fixture PR.
+```sh
+cargo test --locked -p tnsr-io
+cargo test --locked --example forty_five_worker safetensors_cold_restart -- --nocapture
+```
+
+The [restart test](../examples/forty_five/ppo/checkpoint/migration.rs) writes
+both formats after Adam step two and schedule update one. A new process
+verifies the legacy four-file checksum, restores the trainer, exports a
+Safetensors bundle and takes step three. A second new process resumes that
+bundle and repeats the same step. Both runs use the same saved batch as the
+uninterrupted reference. This tests optimizer recovery. The legacy PPO
+checkpoint contains no game sampler or environment RNG state.
+
+| CPU fixture | Model tensors | Adam tensors | Step 3 loss | Pre-clip gradient norm |
+| --- | ---: | ---: | ---: | ---: |
+| `tiny` | 70 | 140 | 0.11726602390863494 | 760.6621015982713 |
+| `tiny-separate` | 89 | 178 | 0.022650351331006513 | 334.66937108091366 |
+
+On Linux x86-64 the three paths produced byte-identical bundles at both
+steps. All metrics, gradient norm, clip scale, schedule update two and both
+learning rates matched exactly. The upstream Rust Safetensors reader also
+checked every model and Adam tensor's name, shape, dtype and bytes against
+the live trainer. The [codec tests](../crates/tnsr-io/src/codec.rs) read a
+separate Python-generated FP32/U32 fixture.
+
+## Current interfaces
+
+- [`tnsr-io`](../crates/tnsr-io/src/lib.rs) provides `decode` and `encode`
+  for dense FP32 and U32. `TensorSource::view` returns a shared immutable
+  `TensorView`. `Snapshot::capture` detaches canonical FP32 parameters.
+  `Snapshot::load_weights` creates fresh parameters and restores tied handles.
+- [`Bundle::publish`](../crates/tnsr-io/src/bundle.rs) verifies a staged
+  generation and uses atomic no-replace rename on Linux and macOS. Other
+  platforms return an error. `Bundle::open` checks the entire file set.
+  `Bundle::resume` additionally requires training state and the expected
+  application. Trainers validate the configuration, settings, groups and
+  optimizer semantics before using the result.
+- The v1 descriptor has separate `model` and optional `optimizer` layouts.
+  Each has `groups` keyed by canonical name, optional `aliases` mapping
+  additional names directly to canonical names, and optional `order` listing
+  all canonical names once. Each `files` entry has `length` and `sha256`.
+  Tokenizer payloads and packed optimizer adapters remain pending.
+
+Next steps include the other application adapters, persistent GRPO, packed
+moments, converter and consumer checks below. GPU restart qualification and
+production conversion remain pending. Keep the legacy paths until the
+retirement checklist passes.
 
 ## Rollout contract
 
@@ -202,8 +235,9 @@ cargo test --locked --example rust_agent session_rejects_another_valid_grpo_chec
 cargo test --locked --example rust_agent checkpoint::packed::tests
 ```
 
-At baseline `8ab5427`, the four commands above passed six CPU tests.
-They exercise the original format. New-format parity is a future release gate.
+The four commands above passed six CPU tests at `1afd4b3` and after this
+patch. They exercise the original format. The CPU fixture results above cover
+the new format only for Forty-Five PPO.
 
 | Gate | Required evidence |
 | --- | --- |

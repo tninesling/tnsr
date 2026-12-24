@@ -1,9 +1,8 @@
 # From training checkpoints to local inference
 
-**Status** — Design for implementation. The code baseline is `codex/framework-1222`
-at `8ab5427`. The new crates, file layouts, CLI and HTTP routes below are proposals.
-Start the implementation from the commit containing this document, which includes
-the baseline's inference and training changes.
+**Status** — Implementation started from `codex/framework-1222` at `1afd4b3`.
+The [CPU checkpoint fixture](safetensors-migration.md#cpu-fixture-verification)
+is implemented. Production migration, open model import and serving remain planned.
 
 ## Decisions and order of work
 
@@ -15,11 +14,9 @@ the baseline's inference and training changes.
 | **4. Local serving** | OpenAI Chat Completions, streaming, function tools and model listing. | An unmodified client completes a chat and a tool round trip against a local base URL. |
 | **5. Performance** | Optimize the workloads that measured worst. | Reproducible comparisons for local chat, shared repository prompts and parallel rollouts. |
 
-**Next session** — Start with the [checkpoint design and migration procedure](safetensors-migration.md).
-The first PR should make a tiny model and optimizer round-trip through a standard
-Safetensors reader and reproduce a CPU PPO update. Do that before changing the
-default writer. Model downloads, CUDA kernels and an HTTP server are off the
-critical path for this PR.
+**Next** — Follow the [checkpoint migration procedure](safetensors-migration.md).
+Extend the fixture coverage to packed moments, persistent GRPO and the other
+checkpoint families before switching the default writer.
 
 These milestones separate training recovery from deployment. A model-only
 export can initialize a run. Only a complete checkpoint with matching state can
@@ -59,7 +56,7 @@ different generation loop.
 | Owner | Responsibility and dependency rule |
 | --- | --- |
 | [`tnsr-core`](../crates/tnsr-core/src/parameters.rs) | Keep `NamedParameters`, shape checks, parameter identity and revision tracking. Remove its legacy disk codec at retirement. Keep core independent of files, Hub clients and HTTP. |
-| **`tnsr-io`** (new) | Depend on core. Provide format readers and writers, validated host tensor views, named parameter import/export and atomic bundle I/O. Start with the Rust Safetensors library. Add GGUF as a separate module. No CUDA, model routing or optimizer policy. |
+| [`tnsr-io`](../crates/tnsr-io/src/lib.rs) | Depend on core. Provide format readers and writers, validated host tensor views, named parameter import/export and atomic bundle I/O. Start with the Rust Safetensors library. Add GGUF as a separate module. No CUDA, model routing or optimizer policy. |
 | [`tnsr-training`](../crates/tnsr-training/src/checkpoint.rs) and trainers | Own snapshot timing, restore policy and optimizer semantics. Use `tnsr-io` for storage. Applications own their state schemas and checks. |
 | [`tnsr-nn`](../crates/tnsr-nn/src/nn/rotary_decoder.rs) and [`tnsr-lm`](../crates/tnsr-lm/src/lib.rs) | Own layers and decoder semantics. Put normalized decoder descriptions and role validation in `tnsr-lm`. Keep game-specific policy and value heads in their application. |
 | **`tnsr-hf`** (new) | Resolve local or pinned Hub files. Map HF config, tensor names, tokenizer and prompt templates using `tnsr-io` and `tnsr-lm`. Isolate network access behind an optional feature. |
@@ -74,8 +71,8 @@ dependencies into training via the root facade.
 
 ### Shared contracts to settle before parallel work
 
-The following names describe interfaces. Final Rust signatures belong in the
-first implementation PR with a small in-memory fixture.
+The [storage contracts](../crates/tnsr-io/src/lib.rs) currently cover dense FP32
+and U32. Block encodings and the model and generation interfaces remain proposals.
 
 | Contract | Invariant |
 | --- | --- |

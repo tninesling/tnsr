@@ -15,6 +15,7 @@ pub struct NamedParameter {
 #[derive(Default, Clone)]
 pub struct NamedParameters {
     entries: BTreeMap<String, NamedParameter>,
+    aliases: BTreeMap<String, String>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +42,31 @@ fn count(shape: &[usize]) -> Result<usize> {
         .context("parameter shape overflows usize")
 }
 impl NamedParameters {
+    fn check_new_name(&self, name: &str) -> Result<()> {
+        ensure!(
+            !name.is_empty()
+                && !self.entries.contains_key(name)
+                && !self.aliases.contains_key(name),
+            "empty or duplicate parameter name: {name}"
+        );
+        Ok(())
+    }
+
+    /// Give a tied parameter another name without adding an optimizer entry.
+    pub fn insert_alias(&mut self, name: String, canonical: &str) -> Result<()> {
+        self.check_new_name(&name)?;
+        ensure!(
+            self.entries.contains_key(canonical),
+            "{name}: missing canonical parameter {canonical}"
+        );
+        self.aliases.insert(name, canonical.to_owned());
+        Ok(())
+    }
+
+    pub fn aliases(&self) -> &BTreeMap<String, String> {
+        &self.aliases
+    }
+
     pub fn insert(
         &mut self,
         name: String,
@@ -48,10 +74,7 @@ impl NamedParameters {
         shape: Shape,
         group: String,
     ) -> Result<()> {
-        ensure!(
-            !name.is_empty() && !self.entries.contains_key(&name),
-            "empty or duplicate parameter name: {name}"
-        );
+        self.check_new_name(&name)?;
         ensure!(
             values.len() == count(&shape)?,
             "{name}: parameter length disagrees with shape"
@@ -71,9 +94,10 @@ impl NamedParameters {
         Ok(())
     }
     pub fn get(&self, name: &str, shape: &[usize]) -> Result<Parameter<f32>> {
+        let canonical = self.aliases.get(name).map_or(name, String::as_str);
         let entry = self
             .entries
-            .get(name)
+            .get(canonical)
             .with_context(|| format!("missing parameter {name}"))?;
         ensure!(
             entry.parameter.shape() == shape,
@@ -82,13 +106,20 @@ impl NamedParameters {
         );
         Ok(entry.parameter.clone())
     }
+    /// Iterate each canonical parameter once, excluding aliases.
     pub fn iter(&self) -> impl Iterator<Item = (&str, &NamedParameter)> {
         self.entries
             .iter()
             .map(|(name, parameter)| (name.as_str(), parameter))
     }
+    /// Validate the full logical name set, including tied weights.
     pub fn validate_names(&self, expected: &HashSet<String>) -> Result<()> {
-        let actual: HashSet<_> = self.entries.keys().cloned().collect();
+        let actual: HashSet<_> = self
+            .entries
+            .keys()
+            .chain(self.aliases.keys())
+            .cloned()
+            .collect();
         ensure!(
             actual == *expected,
             "parameter keys mismatch; missing: {:?}; unexpected: {:?}",
@@ -150,6 +181,10 @@ impl NamedParameters {
     }
     pub fn save(&self, directory: impl AsRef<Path>, config: serde_json::Value) -> Result<()> {
         let directory = directory.as_ref();
+        ensure!(
+            self.aliases.is_empty(),
+            "legacy parameter archives cannot preserve aliases"
+        );
         fs::create_dir_all(directory).context("create parameter archive directory")?;
         let mut writer = BufWriter::new(
             File::create(directory.join("weights.f32.tmp")).context("create parameter data")?,
@@ -209,6 +244,25 @@ mod tests {
     use crate::tensor::TensorExpr;
     use crate::{Executor, SimpleExecutor};
     use std::collections::HashMap;
+
+    #[test]
+    fn aliases_require_unique_names_and_direct_targets() -> Result<()> {
+        let mut weights = NamedParameters::default();
+        weights.insert("weight".into(), vec![1.], vec![1], "policy".into())?;
+        weights.insert_alias("head".into(), "weight")?;
+        weights.validate_names(&HashSet::from(["head".into(), "weight".into()]))?;
+        assert!(weights.insert_alias("head".into(), "weight").is_err());
+        assert!(weights.insert_alias("weight".into(), "weight").is_err());
+        assert!(weights.insert_alias("other".into(), "head").is_err());
+        assert!(
+            weights
+                .insert("head".into(), vec![2.], vec![1], "policy".into())
+                .is_err()
+        );
+        assert!(weights.get("head", &[2]).is_err());
+        Ok(())
+    }
+
     #[test]
     fn named_parameter_roundtrip_and_live_updates() {
         let mut parameters = NamedParameters::default();

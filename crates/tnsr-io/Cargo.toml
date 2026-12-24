@@ -1,0 +1,16 @@
+[package]
+name = "tnsr-io"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+tnsr-core = { path = "../tnsr-core", default-features = false }
+anyhow = "1"
+ring = "0.17"
+safetensors = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tempfile = "3"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }

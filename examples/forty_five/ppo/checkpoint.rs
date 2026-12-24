@@ -103,11 +103,7 @@ impl Trainer {
         Ok(json!({"step":self.steps, "moments":moments}))
     }
 
-    pub fn checkpoint(&self, model: &Model, directory: &Path) -> Result<Value> {
-        ensure!(
-            !directory.try_exists()?,
-            "checkpoint directory already exists"
-        );
+    fn optimizer_snapshot(&self, model: &Model) -> Result<(NamedParameters, State)> {
         let mut archive = NamedParameters::default();
         self.visit_moments(model, |name, entry, first, second| {
             ensure!(
@@ -131,6 +127,15 @@ impl Trainer {
             schedule_update: self.schedule_update,
             settings: self.initial.clone(),
         };
+        Ok((archive, state))
+    }
+
+    pub fn checkpoint(&self, model: &Model, directory: &Path) -> Result<Value> {
+        ensure!(
+            !directory.try_exists()?,
+            "checkpoint directory already exists"
+        );
+        let (archive, state) = self.optimizer_snapshot(model)?;
         let parent = directory.parent().context("missing checkpoint parent")?;
         fs::create_dir_all(parent)?;
         let staging = parent.join(format!(".ppo-{:016x}.tmp", rand::random::<u64>()));
@@ -153,6 +158,18 @@ impl Trainer {
     }
 
     pub fn resume(directory: &Path, backend: &str) -> Result<(Model, Self)> {
+        // Never fall back to a legacy checkpoint underneath a damaged bundle.
+        for file in [
+            "checkpoint.json",
+            "model.safetensors",
+            "optimizer.safetensors",
+        ] {
+            match fs::symlink_metadata(directory.join(file)) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error.into()),
+                Ok(_) => anyhow::bail!("unexpected {file} in legacy PPO checkpoint"),
+            }
+        }
         let expected = fs::read_to_string(directory.join("checkpoint.sha256"))
             .context("resume requires a PPO checkpoint")?;
         ensure!(
@@ -161,7 +178,15 @@ impl Trainer {
         );
         let model = Model::load(directory)?;
         let (archive, config) = NamedParameters::load(directory.join("optimizer"))?;
-        let state: State = serde_json::from_value(config)?;
+        Self::restore(model, archive, serde_json::from_value(config)?, backend)
+    }
+
+    fn restore(
+        model: Model,
+        archive: NamedParameters,
+        state: State,
+        backend: &str,
+    ) -> Result<(Model, Self)> {
         ensure!(
             state.version == 1 && state.backend == backend,
             "incompatible PPO checkpoint version/backend"
@@ -176,12 +201,19 @@ impl Trainer {
             archive.iter().count() == 2 * model.parameters.iter().count(),
             "Adam tensor count mismatch"
         );
+        let moment_groups: std::collections::BTreeMap<_, _> = archive
+            .iter()
+            .map(|(name, entry)| (name, entry.group.as_str()))
+            .collect();
         let mut groups = [Vec::new(), Vec::new()];
         for (name, entry) in model.parameters.iter() {
             let values = |prefix| {
-                archive
-                    .get(&format!("{prefix}.{name}"), entry.parameter.shape())?
-                    .values()
+                let key = format!("{prefix}.{name}");
+                ensure!(
+                    moment_groups.get(key.as_str()).copied() == Some(entry.group.as_str()),
+                    "missing or misgrouped Adam tensor {key}"
+                );
+                archive.get(&key, entry.parameter.shape())?.values()
             };
             let group = usize::from(entry.group != "policy");
             groups[group].push((&entry.parameter, values("first")?, values("second")?));
@@ -213,16 +245,30 @@ impl Trainer {
 }
 
 #[cfg(test)]
+use super::Batch;
+
+#[cfg(test)]
+fn fixture(name: &str) -> Result<(std::path::PathBuf, Batch, Settings)> {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("examples/forty_five/fixtures")
+        .join(name);
+    let data: Value = serde_json::from_slice(&fs::read(source.join("ppo.json"))?)?;
+    Ok((
+        source,
+        serde_json::from_value(data["batch"].clone())?,
+        serde_json::from_value(data["settings"].clone())?,
+    ))
+}
+
+#[cfg(test)]
+mod migration;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
-    fn round_trip(backend: &str, fixture: &str) -> Result<()> {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("examples/forty_five/fixtures")
-            .join(fixture);
-        let data: Value = serde_json::from_slice(&fs::read(source.join("ppo.json"))?)?;
-        let batch = serde_json::from_value(data["batch"].clone())?;
-        let settings: Settings = serde_json::from_value(data["settings"].clone())?;
+    fn round_trip(backend: &str, name: &str) -> Result<()> {
+        let (source, batch, settings) = fixture(name)?;
         let model = Model::load(&source)?;
         let mut trainer = Trainer::new(&settings, backend.into())?;
         let directory =

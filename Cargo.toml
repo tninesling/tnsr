@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/tnsr-core",
+    "crates/tnsr-io",
     "crates/tnsr-tile",
     "crates/tnsr-compiler",
     "crates/tnsr-ptx",
@@ -72,6 +73,9 @@ harness = false
 required-features = ["cuda"]
 
 [dev-dependencies]
+tnsr-io = { path = "crates/tnsr-io" }
+tempfile = "3"
+safetensors = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 arbitrary = "1.4"

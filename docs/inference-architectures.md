@@ -1,5 +1,8 @@
 # Extending tnsr-inference
 
+For the implementation order, model formats and serving API, see the
+[local inference and model I/O design](inference-and-model-io.md).
+
 ## Available today
 
 [TokenSession](../crates/tnsr-inference/src/session.rs) lets one caller drive

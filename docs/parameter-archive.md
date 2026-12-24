@@ -1,5 +1,8 @@
 # Named parameter archives
 
+This describes the current format. For the planned transition, see the
+[Safetensors checkpoint migration](safetensors-migration.md).
+
 `parameters::NamedParameters` stores f32 parameters under stable names and group
 labels. Repeated `get` calls share parameter storage; `Parameter::set_values`
 updates graphs already built from those parameters without changing identity.

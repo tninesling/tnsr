@@ -100,6 +100,9 @@ changing model weights; appending beyond capacity returns an error.
 the retained context when learned positions restart. See
 [KV cache measurements and API](docs/kv-cache.md).
 
+The [local inference and model I/O design](docs/inference-and-model-io.md)
+covers checkpoint migration, model exports and the planned serving API.
+
 ### Training a coding agent
 
 See the [126M Rust agent design](docs/rust-coding-agent.md) for the rotary

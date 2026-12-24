@@ -1,5 +1,6 @@
 //! Optimizers, mixed precision settings and training memory planning.
 //! This crate handles host state. Device storage belongs to the backend.
+pub mod buckets;
 pub mod memory;
 pub mod mixed;
 pub mod muon;
@@ -7,6 +8,7 @@ pub mod optimizer;
 pub mod quantized;
 pub mod resident;
 
+pub use buckets::{BucketBatch, SequenceBuckets};
 pub use mixed::{MixedInfo, MixedOptions, MixedTransfers, TrainingPatterns};
 pub use muon::MuonConfig;
 pub use optimizer::{Adam, SGD};

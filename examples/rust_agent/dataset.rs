@@ -262,10 +262,17 @@ impl Row {
             .map(|(a, b)| a..b)
     }
 
+    /// Independent sequence lengths in the same order as segments(). The last
+    /// position in each segment predicts EOS, including for masked prompts.
+    #[cfg(any(feature = "cuda", test))]
+    pub fn segment_lengths(&self) -> impl Iterator<Item = usize> + '_ {
+        self.ranges().map(|r| r.len())
+    }
+
     #[cfg(feature = "cuda")]
     pub fn padding(&self) -> u64 {
-        self.ranges()
-            .map(|r| (self.loss_mask.len() - r.len()) as u64)
+        self.segment_lengths()
+            .map(|n| (self.loss_mask.len() - n) as u64)
             .sum()
     }
 
@@ -307,5 +314,37 @@ fn packed_rows_restart_positions_and_mask_targets() -> Result<()> {
     assert_eq!(chunks[1].2[..4], [0., 0.25, 0.25, 0.]);
     row.loss_mask[2] = 1;
     assert!(row.validate(8, 269).is_err());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn bucketed_packed_segments_preserve_masked_prompts_and_eos() -> Result<()> {
+    let sample = include_str!("../../integrations/rust_agent/fixtures/rows.jsonl");
+    let rows: Vec<Row> = sample
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let total = rows.iter().map(Row::targets).sum();
+    let lengths: Vec<_> = rows.iter().flat_map(Row::segment_lengths).collect();
+    assert_eq!(lengths, [4, 2, 3]);
+    let buckets = tnsr_training::SequenceBuckets::new(&[2, 4, 8])?;
+    let plan = buckets.plan(&lengths, 1)?;
+    let segments: Vec<_> = rows.iter().flat_map(|r| r.segments(total)).collect();
+    let mut active = 0;
+    for batch in plan {
+        for i in batch.segments {
+            let (tokens, targets, weights) = &segments[i];
+            let width = batch.sequence;
+            assert_eq!(tokens[0], BOS);
+            assert_eq!(targets[lengths[i] - 1], EOS);
+            assert!(tokens[width..].iter().all(|&t| t == PAD));
+            assert!(targets[width..].iter().all(|&t| t == PAD));
+            assert!(weights[width..].iter().all(|&w| w == 0.));
+            active += weights[..width].iter().filter(|&&w| w > 0.).count();
+        }
+    }
+    assert_eq!(u64::try_from(active)?, total);
+    assert_eq!(segments[2].2[..4], [0., 0.125, 0.125, 0.]);
     Ok(())
 }

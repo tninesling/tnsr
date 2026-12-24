@@ -6,7 +6,7 @@ use tnsr_io::gguf::Header;
 
 pub fn inspect(path: &Path) -> Result<Value> {
     let mut counts = BTreeMap::<String, usize>::new();
-    let (spec, container, bytes) = if path.is_file() {
+    let (spec, container, bytes, cuda_layout) = if path.is_file() {
         let file = fs::File::open(path)?;
         let len = usize::try_from(file.metadata()?.len())?;
         let mut prefix = vec![];
@@ -17,11 +17,20 @@ pub fn inspect(path: &Path) -> Result<Value> {
             .iter()
             .map(|(k, v)| (k.as_str(), v.shape.as_slice()))
             .collect();
-        let spec = gguf::specification(&header.metadata, shapes)?.0;
+        let (spec, eos) = gguf::specification(&header.metadata, shapes)?;
+        let cuda_layout = backend::check_layout(
+            spec,
+            eos,
+            header
+                .tensors
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.shape.as_slice(), v.encoding)),
+        )
+        .is_ok();
         for tensor in header.tensors.values() {
             *counts.entry(format!("{:?}", tensor.encoding)).or_default() += 1;
         }
-        (spec, "gguf", len)
+        (spec, "gguf", len, cuda_layout)
     } else if path.join("checkpoint.json").try_exists()? {
         let (bundle, identity) = tnsr_io::Bundle::open_with_identity(path)?;
         return Ok(json!({
@@ -40,6 +49,7 @@ pub fn inspect(path: &Path) -> Result<Value> {
             spec,
             "huggingface",
             usize::try_from(path.join("model.safetensors").metadata()?.len())?,
+            false,
         )
     };
     let c = spec.config;
@@ -59,6 +69,8 @@ pub fn inspect(path: &Path) -> Result<Value> {
         "context":c.max_sequence,"layers":c.layers,"tied_output":spec.tied,
         "kv_heads":spec.kv_heads,"cpu_kv_bytes_per_token":kv,
         "cpu_decoder":"roles validated, tokenizer and payloads require load",
-        "cuda_decoder":false,"training_state":false
+        "cuda_decoder":cfg!(feature = "cuda") && cuda_layout,
+        "cuda_layout_supported":cuda_layout,
+        "training_state":false
     }))
 }

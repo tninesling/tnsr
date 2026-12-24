@@ -1,6 +1,6 @@
 # Local Chat Completions
 
-Use a qualified local model bundle. The CPU server keeps one model and processes
+Use a qualified local model bundle. The server keeps one model and processes
 a single generation at a time. It binds to loopback by default and has no
 authentication. Run a separate instance per trust boundary. The decoder
 may reuse a previous prompt prefix within the same instance.
@@ -8,6 +8,20 @@ may reuse a previous prompt prefix within the same instance.
 ```sh
 cargo run --release --locked -p tnsr-serve -- --model /path/to/smol --id smol
 ```
+
+For the Qwen2.5-Coder-7B-Instruct Q4_K_M GGUF, opt in to CUDA with
+the build feature and runtime flag. The context includes prompt and
+completion. CUDA errors stop startup. See the
+[qualification checks](../../docs/local-model-qualification.md#packed-qwen-on-cuda)
+for the memory estimate and pending device tests.
+
+```sh
+cargo run --release --locked -p tnsr-serve --features cuda -- \
+  --model /path/to/qwen.gguf --id coder --cuda --context 8192 --reserve-mib 1024
+```
+
+The example below uses the CPU command. For the CUDA command, set
+`model="coder"`.
 
 ```python
 from openai import OpenAI

@@ -1,14 +1,20 @@
 """Run a single real Qwen tool round trip with the official OpenAI SDK."""
+import argparse
 import json
 import subprocess
-import sys
 from time import monotonic
 
 from openai import OpenAI
 
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("binary")
+parser.add_argument("model")
+parser.add_argument("--cuda", action="store_true")
+args = parser.parse_args()
 start = monotonic()
 server = subprocess.Popen(
-    [sys.argv[1], "--model", sys.argv[2], "--id", "coder", "--listen", "127.0.0.1:0"],
+    [args.binary, "--model", args.model, "--id", "coder", "--listen", "127.0.0.1:0"]
+    + (["--cuda"] if args.cuda else []),
     stderr=subprocess.PIPE, text=True,
 )
 try:

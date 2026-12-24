@@ -15,7 +15,13 @@ pub(super) fn lower_scalar_stmt<'a>(
             dest,
             source,
             index,
-            signed,
+            ..
+        }
+        | Stmt::LoadBits {
+            dest,
+            source,
+            index,
+            ..
         } => {
             let offset = lower_expr(func, ctx, index);
             let addr = func.add_u64_register();
@@ -28,8 +34,18 @@ pub(super) fn lower_scalar_stmt<'a>(
             func.add_inst(Inst::LdGlobalByte {
                 dst: src.clone(),
                 addr,
-                signed: *signed,
+                signed: matches!(stmt, Stmt::LoadByte { signed: true, .. }),
             });
+            if let Stmt::LoadBits { shift, bits, .. } = stmt {
+                // The extracted value is at most 255, so the regular byte
+                // conversion from a signed register is exact.
+                func.add_inst(Inst::BfeU32 {
+                    dst: src.clone(),
+                    src: src.clone(),
+                    shift: *shift,
+                    bits: *bits,
+                });
+            }
             let dst = ctx.get_or_alloc_reg(func, *dest);
             func.add_inst(Inst::ConvertF32I32 { dst, src });
         }
@@ -313,3 +329,53 @@ fn predicate<'a>(
 
 #[cfg(test)]
 mod warp_broadcast_leader_tests;
+
+#[cfg(test)]
+#[test]
+fn packed_bit_loads_use_byte_offsets_and_f16_scales_use_element_offsets() -> anyhow::Result<()> {
+    let mut builder = crate::tile::TileIRBuilder::new();
+    builder.start_kernel("packed_fields");
+    builder.add_param("packed", DType::U32, true);
+    builder.add_param("scales", DType::F16, true);
+    let mut ir = builder.finish();
+    ir.body.stmts = vec![
+        Stmt::LoadBits {
+            dest: TileVar(0),
+            source: "packed".into(),
+            index: Expr::Const(3),
+            shift: 5,
+            bits: 3,
+        },
+        Stmt::LoadByte {
+            dest: TileVar(1),
+            source: "packed".into(),
+            index: Expr::Const(2),
+            signed: true,
+        },
+        Stmt::LoadScalar {
+            dest: TileVar(2),
+            source: ScalarMemory::Global("scales".into()),
+            index: Expr::Const(3),
+        },
+    ];
+    ir.validate_layouts()?;
+    ir.optimize_indices()?;
+    let arena = bumpalo::Bump::new();
+    let mut module = Module::new_with_target((8, 9));
+    module.add_function(tile_ir_to_function(ir, &arena, 0));
+    let ptx = module.to_string();
+    let has = |op: &str, suffix: &str| {
+        ptx.lines()
+            .any(|line| line.contains(op) && line.ends_with(suffix))
+    };
+    assert!(has("add.u64", ", 3;"));
+    assert_eq!(ptx.matches("ld.global.u8").count(), 1);
+    assert_eq!(ptx.matches("bfe.u32").count(), 1);
+    assert!(has("bfe.u32", ", 5, 3;"));
+    assert_eq!(ptx.matches("ld.global.s8").count(), 1);
+    assert_eq!(ptx.matches("cvt.rn.f32.s32").count(), 2);
+    assert!(has("mul.lo.u64", ", 3, 2;"));
+    assert!(ptx.contains("ld.global.b16"));
+    assert!(ptx.contains("cvt.f32.f16"));
+    Ok(())
+}

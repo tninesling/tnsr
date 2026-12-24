@@ -1,5 +1,6 @@
 //! Device-resident FP32 rotary decoder. Only compact step metadata and the
 //! logits needed by the host sampler cross the bus during generation.
+pub mod quantized;
 use super::executor::compile_decoder_kernel as compile;
 use anyhow::{Result, ensure};
 use cudarc::{

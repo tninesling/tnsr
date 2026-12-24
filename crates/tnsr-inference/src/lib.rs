@@ -396,3 +396,8 @@ mod tests;
 mod cuda;
 #[cfg(feature = "cuda")]
 pub use cuda::CudaDecoder;
+
+#[cfg(feature = "cuda")]
+mod quantized;
+#[cfg(feature = "cuda")]
+pub use quantized::{CudaMemoryPlan, CudaPlan, CudaSession, PackedFormat, PackedMatrix};

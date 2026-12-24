@@ -362,6 +362,16 @@ pub enum Stmt {
         index: Expr,
         signed: bool,
     },
+    /// Extract an unsigned field from one byte of packed U32 input as F32.
+    /// `index` is a byte offset. Bit zero is the least significant bit.
+    /// The nonempty field must fit in the byte. The caller bounds the offset.
+    LoadBits {
+        dest: TileVar,
+        source: String,
+        index: Expr,
+        shift: u8,
+        bits: u8,
+    },
     /// Round to nearest integer (ties to even) and store its low byte.
     /// The producer is responsible for clamping and bounds.
     StoreByte {

@@ -153,6 +153,16 @@ impl RotaryStep {
 
     /// One block per query head. The first kv_heads blocks also publish K/V.
     pub fn rotate(&self) -> Result<TileIR> {
+        self.rotation(false)
+    }
+
+    /// One request with consecutive positions starting at meta[0]. The
+    /// launch grid covers only the live rows, including a short final chunk.
+    pub fn rotate_chunk(&self) -> Result<TileIR> {
+        self.rotation(true)
+    }
+
+    fn rotation(&self, chunk: bool) -> Result<TileIR> {
         self.validate()?;
         let mut b = ScalarBuilder::default();
         let d = self.width / self.heads;
@@ -160,7 +170,14 @@ impl RotaryStep {
         let r = div(row(), self.heads);
         let h = rem(row(), self.heads);
         let pos = idx(&mut b, "pos", "meta", index(0));
-        let slot = idx(&mut b, "slot", "meta", index(2) + r.clone() * 2usize);
+        let (pos, slot) = if chunk {
+            (pos + r.clone(), index(0))
+        } else {
+            (
+                pos,
+                idx(&mut b, "slot", "meta", index(2) + r.clone() * 2usize),
+            )
+        };
         let angle = pos.clone() * d + lane() * 2usize;
         let sin = b.load(global("angles"), angle.clone());
         let cos = b.load(global("angles"), angle + index(1));
@@ -201,6 +218,16 @@ impl RotaryStep {
     }
 
     pub fn attention(&self, window: usize) -> Result<TileIR> {
+        self.scan(Some(window))
+    }
+
+    /// Use after rotate_chunk has written the entire chunk on the same
+    /// stream. Each query sees only keys through its own absolute position.
+    pub fn attention_chunk(&self) -> Result<TileIR> {
+        self.scan(None)
+    }
+
+    fn scan(&self, window: Option<usize>) -> Result<TileIR> {
         self.validate()?;
         let (body, shared_mem_bytes) = lower_scan(
             &Scan(self, window),
@@ -238,13 +265,16 @@ pub fn swiglu(hidden: usize) -> Result<TileIR> {
     Ok(kernel("rotary_swiglu", &["pair"], &["output"], b))
 }
 
-struct Scan<'a>(&'a RotaryStep, usize);
+struct Scan<'a>(&'a RotaryStep, Option<usize>);
 
 impl Scan<'_> {
     fn address(&self, fiber: Expr, key: Expr) -> Expr {
         let s = self.0;
         let d = s.width / s.heads;
         let head = div(rem(fiber, s.heads), s.heads / s.kv_heads);
+        if self.1.is_none() {
+            return key * (s.kv_heads * d) + head * d;
+        }
         // For 0 <= position < capacity, floor((position + capacity -
         // prompt_len) / capacity) switches from 0 to 1 at the first private token.
         let position = Expr::Var("start".into()) + key;
@@ -258,11 +288,15 @@ impl Scan<'_> {
 
 impl NormalizedScan for Scan<'_> {
     fn keys(&self, b: &mut ScalarBuilder, fiber: &Expr) -> Result<Expr> {
+        let Some(window) = self.1 else {
+            let base = idx(b, "pos", "meta", index(0));
+            return Ok(base + div(fiber.clone(), self.0.heads) + index(1));
+        };
         let row = index(1 + 2 * self.0.batch) + div(fiber.clone(), self.0.heads) * 3usize;
         idx(b, "base", "meta", row.clone());
         idx(b, "stride", "meta", row.clone() + index(1));
         idx(b, "bias", "meta", row + index(2));
-        let offset = 1 + 5 * self.0.batch + 2 * self.1;
+        let offset = 1 + 5 * self.0.batch + 2 * window;
         idx(b, "start", "meta", index(offset));
         Ok(idx(b, "count", "meta", index(offset + 1)))
     }
@@ -321,6 +355,8 @@ mod tests {
                 spec.embedding()?,
                 spec.norm(1e-5)?,
                 spec.rotate()?,
+                spec.rotate_chunk()?,
+                spec.attention_chunk()?,
                 spec.attention(1)?,
                 swiglu(hidden)?,
             ] {

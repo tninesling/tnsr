@@ -72,6 +72,7 @@ fn roots(stmt: &mut Stmt) -> Vec<&mut Expr> {
             roots
         }
         Stmt::LoadByte { index, .. }
+        | Stmt::LoadBits { index, .. }
         | Stmt::StoreByte { index, .. }
         | Stmt::LoadScalar { index, .. }
         | Stmt::StoreScalar { index, .. } => vec![index],
@@ -540,6 +541,24 @@ mod tests {
         let mut actual = Vec::new();
         execute(&ir.body, &mut HashMap::new(), &mut actual);
         assert_eq!(actual, [0, 0, 50, 50]);
+    }
+
+    #[test]
+    fn packed_bit_loads_share_the_byte_address() {
+        let field = |shift| Stmt::LoadBits {
+            dest: crate::tile::TileVar(usize::from(shift)),
+            source: "packed".into(),
+            index: Expr::ThreadIdx(Dim::X) + Expr::Const(3),
+            shift,
+            bits: 4,
+        };
+        let mut ir = ir(vec![field(0), field(4)]);
+        ir.optimize_indices().unwrap();
+        assert!(matches!(ir.body.stmts.as_slice(), [
+            Stmt::LetIndex { name, .. },
+            Stmt::LoadBits { index: Expr::Var(low), shift: 0, .. },
+            Stmt::LoadBits { index: Expr::Var(high), shift: 4, .. },
+        ] if low == name && high == name));
     }
 
     #[test]

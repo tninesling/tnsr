@@ -1,4 +1,6 @@
-//! Local-only FP32 reference adapter. No Hub access or remote model code.
+//! Local-only CPU and optional packed CUDA inference. No Hub access or remote model code.
+mod backend;
+pub use backend::SessionArgs;
 mod export;
 mod gguf;
 mod inspect;
@@ -177,9 +179,12 @@ fn check_tokenizer(tok: &Tokenizer, spec: ModelSpec, eos: u32) -> Result<()> {
     Ok(())
 }
 
-/// Immutable prepared CPU model. Sessions share weights and start with empty KV.
+/// Immutable host model. CPU sessions share weights. Each CUDA session
+/// owns its upload and all sessions start with empty KV.
 pub struct Model {
     decoder: Decoder,
+    #[cfg(feature = "cuda")]
+    packed: Option<(ModelSpec, BTreeMap<String, tnsr_io::gguf::GgufTensor>)>,
     tokenizer: Tokenizer,
     eos: u32,
     template: String,
@@ -217,6 +222,8 @@ impl Model {
         }
         Ok(Self {
             decoder: prepare(spec, map)?,
+            #[cfg(feature = "cuda")]
+            packed: None,
             tokenizer,
             eos,
             template,

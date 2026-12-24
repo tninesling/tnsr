@@ -147,7 +147,7 @@ impl<'a> Request<'a> {
     fn run(
         &self,
         model: &impl Model,
-        session: &mut impl TokenSession,
+        session: &mut dyn TokenSession,
         mut emit: impl FnMut(Value) -> Result<()>,
     ) -> Result<Value> {
         let chat = self.chat;

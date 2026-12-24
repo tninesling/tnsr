@@ -60,7 +60,7 @@ fn handle(
     mut req: HttpRequest,
     id: &str,
     model: &impl Model,
-    session: &mut impl TokenSession,
+    session: &mut dyn TokenSession,
     writers: &Arc<AtomicUsize>,
 ) {
     let mut body = vec![];
@@ -125,7 +125,7 @@ pub fn serve(
     server: Server,
     id: &str,
     model: &impl Model,
-    session: &mut impl TokenSession,
+    session: &mut dyn TokenSession,
     queue: usize,
 ) -> Result<()> {
     let (send, receive) = sync_channel(queue);

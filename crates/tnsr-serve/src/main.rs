@@ -13,6 +13,8 @@ struct Args {
     listen: SocketAddr,
     #[arg(long, default_value_t = 4)]
     queue: usize,
+    #[command(flatten)]
+    session: tnsr_hf::SessionArgs,
 }
 
 struct Local(tnsr_hf::Model);
@@ -51,9 +53,9 @@ fn main() -> Result<()> {
         args.listen.ip().is_loopback(),
         "only loopback listeners are supported"
     );
-    let model = Local(tnsr_hf::Model::load(&args.model)?);
-    let mut session = model.0.session();
+    let (model, mut session) = args.session.load(&args.model)?;
+    let model = Local(model);
     let server = tiny_http::Server::http(args.listen).map_err(anyhow::Error::from_boxed)?;
     eprintln!("Listening at http://{}/v1", server.server_addr());
-    tnsr_serve::serve(server, &args.id, &model, &mut session, args.queue)
+    tnsr_serve::serve(server, &args.id, &model, session.as_mut(), args.queue)
 }

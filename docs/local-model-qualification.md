@@ -2,7 +2,7 @@
 
 The [model I/O plan](inference-and-model-io.md) separates migration,
 inference and GPU qualification. These checks run on Linux x86-64 with
-Rust 1.90. They use local files and a CPU decoder. No model weights are
+Rust 1.90. The reference runs use local files and a CPU decoder. No model weights are
 stored in Git except small test fixtures.
 
 ## Reproduce the reference runs
@@ -114,6 +114,75 @@ See the [prefill and projection measurements](../crates/tnsr-inference/benches/R
 for the 512, 8,192 and shared 12,000 + 1,000 token traces. The
 [page scheduler](../crates/tnsr-inference/src/scheduler.rs) is a CPU
 ownership and fairness reference. The server still uses a per-session
-KV cache and a bounded queue. GPU-resident quantized projections,
-device sampling, paged CUDA execution, peak VRAM and full comparisons
+KV cache and a bounded queue. Device sampling, paged CUDA execution,
+peak VRAM and full comparisons
 with llama.cpp, SGLang, vLLM and the rollout worker remain open.
+
+## Packed Qwen on CUDA
+
+The CUDA path is opt-in for the Qwen2.5-Coder-7B-Instruct Q4_K_M GGUF
+above. The CPU remains the default. An unsupported layout, invalid context
+or insufficient free memory fails the CUDA request. No CPU fallback runs.
+The host model retains its packed backing bytes. Each device matrix is
+uploaded once in its original Q4_K or Q6_K layout. Generated Tile IR
+kernels unpack blocks inside embedding lookups and dot products. Norms,
+biases, activations and KV are FP32.
+
+Each session uses one stream, one contiguous KV cache and a scratch area
+for up to 32 consecutive prompt tokens. Attention is causal within a chunk.
+Only the final position goes through the untied vocabulary head. The host
+receives one full logits row per call and performs sampling. The server
+uses the same single generation slot and prefix isolation rules as on CPU.
+
+### Device-free checks
+
+Run from the workspace root. Set `TNSR_PTXAS` to an NVIDIA assembler
+executable to also assemble every kernel for SM 8.9. Without that variable
+the test stops after PTX generation and inspection.
+
+```sh
+export TNSR_QWEN_GGUF="$PWD/target/qwen/qwen.gguf"
+cargo build --release --locked --features cuda -p tnsr-hf -p tnsr-serve
+target/release/tnsr-hf cuda-plan "$TNSR_QWEN_GGUF" --context 8192
+cargo test --locked -p tnsr-cuda-kernels --lib decoder::packed
+cargo test --locked -p tnsr-cuda --features cuda --lib rotary::quantized
+```
+
+The pinned model passed payload validation. All 22 kernel variants
+assembled with ptxas 12.9. At 8,192 tokens the plan reports the following
+allocation sizes. The KV cache grows by 112 KiB per token.
+
+| Device payload | Bytes |
+| --- | ---: |
+| Packed matrices and FP32 vectors | 4,677,120,000 |
+| Keys and values | 939,524,096 |
+| Scratch, rotary table, metadata and logits | 14,960,900 |
+| Total | 5,631,604,996 |
+
+Admission checks free memory against the total plus `--reserve-mib`
+(default 1,024 MiB) before allocating model buffers. The reserve provides
+headroom for the driver, modules, allocation rounding and other workloads.
+Actual peak VRAM and numerical parity on the RTX 4080 still need measurement.
+
+### Device checks
+
+Once the GPU is idle, run these in order with the same exported model path.
+The first test uses a tiny deterministic fixture. The second compares all
+152,064 scores after a 41-token prefill, incremental decode, a rewind,
+a changed suffix and a reset. The CLI comparison requires identical
+greedy tokens and a maximum absolute logit error of 0.01. The final test
+checks a real SDK tool call followed by a streamed reply.
+
+```sh
+cargo test --locked -p tnsr-cuda --features cuda --lib packed_cuda_projections_match_gguf -- --ignored
+cargo test --release --locked -p tnsr-hf --features cuda --lib qwen_cuda_cache_matches_cpu -- --ignored
+python integrations/inference/check_cuda.py target/release/tnsr-hf "$TNSR_QWEN_GGUF"
+python integrations/inference/check_tools.py target/release/tnsr-serve "$TNSR_QWEN_GGUF" --cuda
+```
+
+For an interactive smoke test, run either command below.
+
+```sh
+target/release/tnsr-hf generate "$TNSR_QWEN_GGUF" 'What is 2+2? Reply with one digit.' --cuda --tokens 2
+target/release/tnsr-serve --model "$TNSR_QWEN_GGUF" --id coder --cuda --context 8192 --reserve-mib 1024
+```

@@ -182,6 +182,9 @@ pub(super) fn load(path: &Path) -> Result<Model> {
     };
     check_tokenizer(&tokenizer, spec, eos)?;
     Ok(Model {
+        // Only tensor descriptors are copied. All views share the packed bytes.
+        #[cfg(feature = "cuda")]
+        packed: (spec.qkv_bias && !spec.tied).then(|| (spec, file.tensors.clone())),
         decoder: decoder(file, spec)?,
         tokenizer,
         template,

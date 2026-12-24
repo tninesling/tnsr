@@ -4,8 +4,10 @@
 New checkpoints use Safetensors. The [migration report](safetensors-migration.md)
 records CPU restart evidence and the outstanding retirement gates.
 [Local model qualification](local-model-qualification.md) covers loading,
-export, the CPU server and measured performance. The GPU execution and
-comparison sections below remain targets unless marked as measured.
+export, serving and measured CPU performance. The
+[packed CUDA path](local-model-qualification.md#packed-qwen-on-cuda)
+supports Qwen Q4_K_M generation and serving. Its device checks and
+performance measurements are pending.
 
 ## Decisions and order of work
 

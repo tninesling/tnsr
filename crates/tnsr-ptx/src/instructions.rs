@@ -448,6 +448,13 @@ pub enum Inst<'a> {
         addr: Operand<'a, U64>,
         signed: bool,
     },
+    /// Unsigned bit-field extraction on a byte held in an integer register.
+    BfeU32 {
+        dst: Operand<'a, I32>,
+        src: Operand<'a, I32>,
+        shift: u8,
+        bits: u8,
+    },
     StGlobalByte {
         src: Operand<'a, I32>,
         addr: Operand<'a, U64>,

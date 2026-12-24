@@ -1,8 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::{path::PathBuf, time::Instant};
-use tnsr_hf::Model;
-use tnsr_inference::TokenSession;
+use tnsr_hf::SessionArgs;
 
 #[derive(Parser)]
 struct Cli {
@@ -13,6 +12,13 @@ struct Cli {
 enum Action {
     /// Inspect the container, decoder roles and KV size without preparing a decoder.
     Inspect { model: PathBuf },
+    /// Validate packed weights and report CUDA allocation bytes without a GPU.
+    #[cfg(feature = "cuda")]
+    CudaPlan {
+        model: PathBuf,
+        #[arg(long, default_value_t = 8192)]
+        context: usize,
+    },
     Generate {
         model: PathBuf,
         prompt: String,
@@ -23,6 +29,8 @@ enum Action {
         tokens: usize,
         #[arg(long)]
         logits: Option<PathBuf>,
+        #[command(flatten)]
+        session: SessionArgs,
     },
     ExportHf {
         source: PathBuf,
@@ -45,6 +53,19 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        #[cfg(feature = "cuda")]
+        Action::CudaPlan { model, context } => {
+            let model = tnsr_hf::Model::load(&model)?;
+            let plan = model.cuda_plan(context)?.memory()?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "context":context, "weights_bytes":plan.weights, "kv_bytes":plan.kv,
+                    "workspace_bytes":plan.workspace, "total_bytes":plan.required(0)?,
+                })
+            );
+            Ok(())
+        }
         Action::ExportHf {
             source,
             tokenizer,
@@ -57,16 +78,16 @@ fn main() -> Result<()> {
             raw,
             tokens,
             logits,
+            session,
         } => {
             let start = Instant::now();
-            let model = Model::load(&model)?;
+            let (model, mut decoder) = session.load(&model)?;
             let prompt = if raw {
                 prompt
             } else {
                 model.render(&[("user".into(), prompt)])?
             };
             let ids = model.encode(&prompt)?;
-            let mut decoder = model.session();
             anyhow::ensure!(
                 tokens > 0
                     && ids
@@ -76,7 +97,7 @@ fn main() -> Result<()> {
                 "invalid context budget"
             );
             let load = start.elapsed();
-            let mut scores = decoder.prefill_chunked(&ids, 128)?;
+            let mut scores = decoder.prefill(&ids)?;
             let prefill = start.elapsed() - load;
             if let Some(path) = logits {
                 std::fs::write(path, serde_json::to_vec(&scores)?)?;
@@ -102,7 +123,7 @@ fn main() -> Result<()> {
             }
             println!(
                 "{}",
-                serde_json::json!({"revision":model.revision(),"prompt":prompt,"ids":ids,"generated":generated,"response":model.decode(&generated)?,"load_ms":load.as_millis(),"prefill_ms":prefill.as_millis(),"decode_ms":decoding.elapsed().as_millis()})
+                serde_json::json!({"revision":model.revision(),"backend":session.backend(),"context":decoder.capacity(),"prompt":prompt,"ids":ids,"generated":generated,"response":model.decode(&generated)?,"load_ms":load.as_millis(),"prefill_ms":prefill.as_millis(),"decode_ms":decoding.elapsed().as_millis()})
             );
             Ok(())
         }

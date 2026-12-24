@@ -615,6 +615,14 @@ impl<'a> fmt::Display for Inst<'a> {
                 "ld.global.{}8 {dst}, [{addr}];",
                 if *signed { "s" } else { "u" }
             ),
+            Inst::BfeU32 {
+                dst,
+                src,
+                shift,
+                bits,
+            } => {
+                write!(f, "bfe.u32 {dst}, {src}, {shift}, {bits};")
+            }
             Inst::StGlobalByte { src, addr } => write!(f, "st.global.u8 [{addr}], {src};"),
             Inst::ConvertF32I32 { dst, src } => write!(f, "cvt.rn.f32.s32 {dst}, {src};"),
             Inst::RoundI32F32 { dst, src } => write!(f, "cvt.rni.s32.f32 {dst}, {src};"),

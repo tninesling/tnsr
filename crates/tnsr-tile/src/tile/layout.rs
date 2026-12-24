@@ -791,7 +791,13 @@ fn validate(
                     "index load requires a u32 input"
                 );
             }
-            Stmt::LoadByte { dest, source, .. } => {
+            Stmt::LoadByte { dest, source, .. } | Stmt::LoadBits { dest, source, .. } => {
+                if let Stmt::LoadBits { shift, bits, .. } = stmt {
+                    anyhow::ensure!(
+                        *bits > 0 && u16::from(*shift) + u16::from(*bits) <= 8,
+                        "packed bit field must fit in one byte, got shift {shift} and width {bits}"
+                    );
+                }
                 anyhow::ensure!(
                     params
                         .iter()
@@ -908,7 +914,7 @@ fn scalar_tile() -> Tile {
 }
 fn packed_access(stmts: &[Stmt], name: &str, input: bool) -> bool {
     stmts.iter().any(|s| match s {
-        Stmt::LoadByte { source, .. } => input && source == name,
+        Stmt::LoadByte { source, .. } | Stmt::LoadBits { source, .. } => input && source == name,
         Stmt::StoreByte { target, .. } => !input && target == name,
         Stmt::If { body, .. } | Stmt::ForLoop { body, .. } => {
             packed_access(&body.stmts, name, input)
@@ -999,6 +1005,54 @@ fn validate_memory(
 mod tests {
     use super::*;
     use crate::{graph::TensorGraph, tensor::TensorExpr, tile::TileGraph};
+
+    #[test]
+    fn packed_bit_load_validates_field_and_storage_in_nested_blocks() {
+        use crate::tile::{Expr, TileIRBuilder};
+        let kernel = |shift, bits| {
+            let mut builder = TileIRBuilder::new();
+            builder.add_param("packed", DType::U32, true);
+            let mut ir = builder.finish();
+            ir.body.stmts.push(Stmt::ForLoop {
+                loop_var: "i".into(),
+                start: Expr::Const(0),
+                end: Expr::Const(4),
+                carries: vec![],
+                body: Block {
+                    stmts: vec![
+                        Stmt::LoadBits {
+                            dest: TileVar(0),
+                            source: "packed".into(),
+                            index: Expr::Var("i".into()),
+                            shift,
+                            bits,
+                        },
+                        Stmt::SetScalar {
+                            dest: TileVar(1),
+                            value: TileVar(0).into(),
+                        },
+                    ],
+                },
+            });
+            ir
+        };
+        for shift in 0..8 {
+            for bits in 1..=8 - shift {
+                kernel(shift, bits).validate_layouts().unwrap();
+            }
+        }
+        for (shift, bits) in [(0, 0), (0, 9), (7, 2), (8, 1), (255, 1), (2, 255)] {
+            assert!(kernel(shift, bits).validate_layouts().is_err());
+        }
+        let mut ir = kernel(4, 4);
+        ir.params[0].is_input = false;
+        assert!(ir.validate_layouts().is_err());
+        ir.params[0].is_input = true;
+        ir.params[0].dtype = DType::F16;
+        assert!(ir.validate_layouts().is_err());
+        ir.params.clear();
+        assert!(ir.validate_layouts().is_err());
+    }
 
     fn shared_arena_ir() -> TileIR {
         use crate::tile::{SharedLayout, TileIRBuilder};

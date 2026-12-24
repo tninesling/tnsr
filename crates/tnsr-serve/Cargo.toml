@@ -3,6 +3,9 @@ name = "tnsr-serve"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+cuda = ["tnsr-inference/cuda", "tnsr-hf/cuda"]
+
 [dependencies]
 anyhow = "1"
 serde_json = "1"

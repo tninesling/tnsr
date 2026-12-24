@@ -1,4 +1,5 @@
 //! Decoder attention over a bounded KV cache.
+pub mod packed;
 pub mod prefill;
 pub mod rotary;
 use crate::tensor::BinaryOp;

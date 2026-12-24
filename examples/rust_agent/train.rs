@@ -10,6 +10,7 @@ use clap::Args;
 use serde_json::{json, to_value};
 use std::{fs, io::Write, path::PathBuf, time::Instant};
 use tnsr::nn::RotaryDecoderConfig;
+use tnsr::training::{CheckpointPolicy, TokenCosineSchedule, TrainingProgress, TrainingSession};
 mod execution;
 use tnsr_lm::Decoder as RotaryDecoder;
 
@@ -82,49 +83,33 @@ pub struct Options {
 
 const DEFAULT_PEAK: f32 = 3e-4;
 
-struct Schedule {
+fn make_schedule(
     peak: f32,
-    total: u64,
+    schedule_targets: Option<u64>,
+    train_targets: u64,
+) -> Result<TokenCosineSchedule> {
+    let total = schedule_targets.unwrap_or(train_targets);
+    ensure!(
+        total >= train_targets,
+        "--schedule-targets must be at least the training target count ({train_targets})"
+    );
+    TokenCosineSchedule::new(peak, total)
 }
 
-impl Schedule {
-    fn new(peak: f32, schedule_targets: Option<u64>, train_targets: u64) -> Result<Self> {
-        ensure!(
-            peak.is_finite() && peak > 0.,
-            "--peak-lr must be finite and positive"
-        );
-        let total = schedule_targets.unwrap_or(train_targets);
-        ensure!(
-            total > 0 && total >= train_targets,
-            "--schedule-targets must be positive and at least the training target count ({train_targets})"
-        );
-        Ok(Self { peak, total })
-    }
+fn metadata(schedule: TokenCosineSchedule) -> serde_json::Value {
+    json!({
+        "name":"cosine", "peak":schedule.peak(), "total":schedule.total(),
+        "warmup":schedule.warmup(), "floor_ratio":0.1,
+    })
+}
 
-    fn metadata(&self) -> serde_json::Value {
-        json!({
-            "name":"cosine", "peak":self.peak, "total":self.total,
-            "warmup":self.total.div_ceil(100), "floor_ratio":0.1,
-        })
-    }
-
-    // JSON stores the f32 peak as an f64. Parsing can change its low bits.
-    // Compare and re-save at optimizer precision, keeping other fields exact.
-    fn normalize_saved_peak(metadata: &mut serde_json::Value) {
-        if let Some(peak) = metadata.get_mut("peak")
-            && let Some(value) = peak.as_f64()
-        {
-            *peak = json!(value as f32);
-        }
-    }
-
-    fn rate(&self, tokens: u64) -> f32 {
-        let warmup = self.total.div_ceil(100);
-        if tokens <= warmup {
-            return self.peak * tokens as f32 / warmup as f32;
-        }
-        let progress = (tokens - warmup) as f64 / (self.total - warmup) as f64;
-        self.peak * (0.55 + 0.45 * (std::f64::consts::PI * progress).cos() as f32)
+// JSON stores the f32 peak as an f64. Parsing can change its low bits.
+// Compare and re-save at optimizer precision, keeping other fields exact.
+fn normalize_saved_peak(metadata: &mut serde_json::Value) {
+    if let Some(peak) = metadata.get_mut("peak")
+        && let Some(value) = peak.as_f64()
+    {
+        *peak = json!(value as f32);
     }
 }
 
@@ -137,20 +122,18 @@ pub fn run(args: Options) -> Result<()> {
         &args.snapshot_seconds
     };
     let timed = !milestones.is_empty();
-    ensure!(
-        milestones.iter().all(|&v| v > 0)
-            && milestones.windows(2).all(|w| w[0] < w[1])
-            && !args.checkpoint_steps.contains(&0),
-        "invalid checkpoint milestones"
-    );
+    let checkpoints = CheckpointPolicy {
+        interval: args.interval,
+        steps: &args.checkpoint_steps,
+        seconds: milestones,
+        stop_at_deadline,
+    };
+    checkpoints.validate()?;
     let data = Dataset::open(&args.dataset)?;
     let s = data.sequence;
     let buckets = optimizer.buckets(s)?;
     ensure!(
-        s.is_multiple_of(64)
-            && args.steps > 0
-            && args.rows_per_update > 0
-            && args.interval != Some(0),
+        s.is_multiple_of(64) && args.steps > 0 && args.rows_per_update > 0,
         "need sequence multiple of 64 and positive update limits"
     );
     let config = if let Some(preset) = args.model {
@@ -176,7 +159,7 @@ pub fn run(args: Options) -> Result<()> {
             ..RotaryDecoderConfig::RUST_126M
         }
     };
-    let schedule = Schedule::new(args.peak_lr, args.schedule_targets, data.train_targets())?;
+    let schedule = make_schedule(args.peak_lr, args.schedule_targets, data.train_targets())?;
     let config = tnsr_lm::ModelConfig {
         base: config,
         attention: args.attention,
@@ -186,7 +169,7 @@ pub fn run(args: Options) -> Result<()> {
     let mut rows = data.iter("train");
     let (mut state, model) = if let Some(path) = &args.resume {
         let (mut st, model) = load(path)?;
-        Schedule::normalize_saved_peak(&mut st.schedule);
+        normalize_saved_peak(&mut st.schedule);
         optimizer.check_resume(&mut st.optimizer)?;
         ensure!(
             st.dataset_sha256 == data.digest
@@ -194,7 +177,7 @@ pub fn run(args: Options) -> Result<()> {
                 && st.sequence == s
                 && st.seed == args.seed
                 && st.rows_per_update == args.rows_per_update
-                && st.schedule == schedule.metadata()
+                && st.schedule == metadata(schedule)
                 && to_value(model.config())? == to_value(config)?
                 && st.step.checked_mul(st.rows_per_update) == Some(st.next_row)
                 && st.next_row <= data.rows("train"),
@@ -239,7 +222,7 @@ pub fn run(args: Options) -> Result<()> {
                 padded_positions: 0,
                 next_row: 0,
                 rows_per_update: args.rows_per_update,
-                schedule: schedule.metadata(),
+                schedule: metadata(schedule),
                 optimizer: optimizer.metadata(),
             },
             model,
@@ -249,22 +232,17 @@ pub fn run(args: Options) -> Result<()> {
         args.steps <= (data.rows("train") - state.next_row) / args.rows_per_update,
         "requested updates exceed remaining rows"
     );
-    ensure!(
-        timed == state.training_seconds.is_some(),
-        "cannot switch time accounting during resume"
-    );
-    let resumed_at = state.training_seconds.unwrap_or_default();
-    let mut deadlines = milestones
-        .iter()
-        .copied()
-        .map(f64::from)
-        .filter(|&t| t > resumed_at)
-        .peekable();
-    ensure!(
-        !stop_at_deadline || deadlines.peek().is_some(),
-        "training time budget exhausted"
-    );
-    let last = state.step + args.steps;
+    let mut session = TrainingSession::new(
+        schedule,
+        TrainingProgress {
+            step: state.step,
+            training_seconds: state.training_seconds,
+            valid_tokens: state.valid_tokens,
+        },
+        args.steps,
+        checkpoints,
+    )?;
+    let last = session.last_step();
     fs::create_dir_all(&args.output)?;
     ensure!(
         !args.output.join(format!("step-{last}")).try_exists()?,
@@ -287,7 +265,7 @@ pub fn run(args: Options) -> Result<()> {
     );
     let mut report = args.metrics.map(fs::File::create_new).transpose()?;
     let width = optimizer.microbatch_rows;
-    let mut adam = optimizer.create(&model, schedule.peak)?;
+    let mut adam = optimizer.create(&model, schedule.peak())?;
     adam.set_update_batch_size(8)?;
     if let Some(path) = &args.resume {
         restore(path, state.step, &model, &mut adam)?;
@@ -298,20 +276,7 @@ pub fn run(args: Options) -> Result<()> {
     let mut writer = tnsr::training::checkpoint::CheckpointWriter::default();
     let first = state.step;
     loop {
-        let mut crossed = false;
-        while deadlines
-            .peek()
-            .is_some_and(|&t| state.training_seconds.unwrap_or_default() >= t)
-        {
-            crossed = true;
-            deadlines.next();
-        }
-        let done = state.step == last || (stop_at_deadline && deadlines.peek().is_none());
-        let checkpoint = state.step > first
-            && (done
-                || crossed
-                || args.checkpoint_steps.contains(&state.step)
-                || args.interval.is_some_and(|k| state.step.is_multiple_of(k)));
+        let checkpoint = session.checkpoint_due();
         if checkpoint {
             save(
                 &args.output,
@@ -344,7 +309,7 @@ pub fn run(args: Options) -> Result<()> {
             }
         }
         writer.poll()?;
-        if done {
+        if session.done() {
             writer.finish()?;
             break;
         }
@@ -358,7 +323,7 @@ pub fn run(args: Options) -> Result<()> {
             .collect::<Result<_>>()?;
         ensure!(batch.len() == args.rows_per_update, "short batch");
         let n = batch.iter().map(Row::targets).sum();
-        let lr = schedule.rate(state.valid_tokens + n);
+        let lr = session.next_rate(n)?;
         adam.set_learning_rate(0, lr)?;
         adam.set_learning_rate(1, lr)?;
         let metrics = plans.accumulate(&mut adam, &batch, n)?;
@@ -372,15 +337,15 @@ pub fn run(args: Options) -> Result<()> {
         if args.cooldown_percent > 0 {
             std::thread::sleep(duration.mul_f64(f64::from(args.cooldown_percent) / 100.0));
         }
-        if let Some(seconds) = &mut state.training_seconds {
-            *seconds += elapsed;
-        }
-        state.step += 1;
         ensure!(
-            state.step == update.timestep && update.gradient_norm.is_finite(),
+            state.step + 1 == update.timestep && update.gradient_norm.is_finite(),
             "invalid update"
         );
-        state.valid_tokens += n;
+        session.advance(n, elapsed)?;
+        let progress = session.progress();
+        state.step = progress.step;
+        state.training_seconds = progress.training_seconds;
+        state.valid_tokens = progress.valid_tokens;
         state.padded_positions += batch.iter().map(Row::padding).sum::<u64>();
         state.next_row += batch.len();
         println!(
@@ -442,16 +407,16 @@ mod tests {
     #[test]
     fn default_schedule_matches_existing_checkpoints() -> Result<()> {
         let args = parse(&[]);
-        let schedule = Schedule::new(args.peak_lr, args.schedule_targets, 1000)?;
+        let schedule = make_schedule(args.peak_lr, args.schedule_targets, 1000)?;
         assert_eq!(
-            schedule.metadata(),
+            metadata(schedule),
             json!({
                 "name":"cosine", "peak":3e-4_f32, "total":1000,
                 "warmup":10, "floor_ratio":0.1,
             })
         );
         for (tokens, fraction) in [(5, 0.5), (10, 1.), (505, 0.55), (1000, 0.1)] {
-            assert!((schedule.rate(tokens) / DEFAULT_PEAK - fraction).abs() < 1e-6);
+            assert!((schedule.rate(tokens)? / DEFAULT_PEAK - fraction).abs() < 1e-6);
         }
         Ok(())
     }
@@ -459,25 +424,25 @@ mod tests {
     #[test]
     fn prefix_follows_full_schedule_and_binds_resume_options() -> Result<()> {
         let args = parse(&["--peak-lr", "1e-4", "--schedule-targets", "10001"]);
-        let prefix = Schedule::new(args.peak_lr, args.schedule_targets, 1000)?;
-        let full = Schedule::new(1e-4, None, 10001)?;
-        assert_eq!(prefix.metadata(), full.metadata());
-        assert_eq!(prefix.metadata()["warmup"], 101);
+        let prefix = make_schedule(args.peak_lr, args.schedule_targets, 1000)?;
+        let full = make_schedule(1e-4, None, 10001)?;
+        assert_eq!(metadata(prefix), metadata(full));
+        assert_eq!(metadata(prefix)["warmup"], 101);
         for tokens in [1, 101, 500, 1000] {
-            assert_eq!(prefix.rate(tokens).to_bits(), full.rate(tokens).to_bits());
+            assert_eq!(prefix.rate(tokens)?.to_bits(), full.rate(tokens)?.to_bits());
         }
         for i in 1..=300 {
             let peak = i as f32 / 1_000_000.;
-            let schedule = Schedule::new(peak, Some(10001), 1000)?;
+            let schedule = make_schedule(peak, Some(10001), 1000)?;
             let mut saved: serde_json::Value =
-                serde_json::from_slice(&serde_json::to_vec_pretty(&schedule.metadata())?)?;
-            Schedule::normalize_saved_peak(&mut saved);
-            assert_eq!(saved, schedule.metadata());
+                serde_json::from_slice(&serde_json::to_vec_pretty(&metadata(schedule))?)?;
+            normalize_saved_peak(&mut saved);
+            assert_eq!(saved, metadata(schedule));
             assert_ne!(
                 saved,
-                Schedule::new(peak.next_up(), Some(10001), 1000)?.metadata()
+                metadata(make_schedule(peak.next_up(), Some(10001), 1000)?)
             );
-            assert_ne!(saved, Schedule::new(peak, None, 1000)?.metadata());
+            assert_ne!(saved, metadata(make_schedule(peak, None, 1000)?));
         }
         Ok(())
     }
@@ -485,11 +450,11 @@ mod tests {
     #[test]
     fn invalid_schedule_parameters_are_rejected() {
         for peak in [0., -1., f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert!(Schedule::new(peak, None, 10).is_err());
+            assert!(make_schedule(peak, None, 10).is_err());
         }
         for targets in [0, 9] {
-            assert!(Schedule::new(DEFAULT_PEAK, Some(targets), 10).is_err());
+            assert!(make_schedule(DEFAULT_PEAK, Some(targets), 10).is_err());
         }
-        assert!(Schedule::new(DEFAULT_PEAK, Some(10), 10).is_ok());
+        assert!(make_schedule(DEFAULT_PEAK, Some(10), 10).is_ok());
     }
 }

@@ -8,9 +8,11 @@ pub mod muon;
 pub mod optimizer;
 pub mod quantized;
 pub mod resident;
+pub mod session;
 
 pub use buckets::{BucketBatch, SequenceBuckets};
 pub use mixed::{MixedInfo, MixedOptions, MixedTransfers, TrainingPatterns};
 pub use muon::MuonConfig;
 pub use optimizer::{Adam, SGD};
 pub use resident::{AdamGroup, AdamMoments, ResidentStep};
+pub use session::{CheckpointPolicy, TokenCosineSchedule, TrainingProgress, TrainingSession};

@@ -59,6 +59,18 @@ fn chain_replays_and_releases_activations() -> Result<()> {
     let (replay, stats) = plain.clone().checkpoint_every(8)?;
     assert!(stats.recomputed_nodes > 0 && stats.redirected_edges > 0);
     assert_eq!(replay.len(), plain.len() + stats.recomputed_nodes);
+    let reference = plain.clone().checkpoint_reference()?;
+    assert_eq!(reference.len(), plain.len());
+    assert_eq!(
+        reference.toposort(),
+        replay
+            .toposort()
+            .into_iter()
+            .filter(|&n| replay.checkpoint_source(n).is_none())
+            .collect::<Vec<_>>()
+    );
+    assert!(replay.clone().checkpoint_reference().is_err());
+    assert!(reference.clone().checkpoint_every(2).is_err());
     parity_and_savings(&plain, &replay, loss)?;
     assert_eq!(
         replay.clone().without_gradients().len(),

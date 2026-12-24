@@ -191,13 +191,20 @@ fn packed_adamw_and_muon_restore_and_reject_invalid_updates() -> Result<()> {
         let weights = matrix.values()?;
         let small = bias.values()?;
         owner.groups[0].weight_decay = f32::MAX;
-        owner.set_learning_rate(0, 2.)?;
+        // AdamW computes (weight * decay) * lr. After three updates every
+        // weight is below 0.5, so lr=2 can still give a finite result.
+        let rate = 4.0;
+        assert!((small[0] * owner.groups[0].weight_decay * rate).is_infinite());
+        owner.set_learning_rate(0, rate)?;
         feed(&mut owner, matrix.id(), &vec![1.; 297])?;
         assert!(owner.step(1.).is_err());
         assert_eq!(owner.timestep, 3);
         assert_eq!(owner.packed_moments()?, before);
         assert_eq!(matrix.values()?, weights);
         assert_eq!(bias.values()?, small);
+        owner.groups[0] = group.clone();
+        feed(&mut owner, matrix.id(), &vec![1.; 297])?;
+        assert_eq!(owner.step(1.)?.timestep, 4);
     }
     Ok(())
 }

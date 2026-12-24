@@ -158,6 +158,7 @@ pub struct MixedExecutor {
     readbacks: RefCell<HashMap<NodeIndex, Readback>>,
     uploaded: bool,
     constants_initialized: bool,
+    parameter_revisions: HashMap<NodeIndex, u64>,
     transfers: MixedTransfers,
     has_run: bool,
     info: MixedInfo,
@@ -393,6 +394,7 @@ impl MixedExecutor {
             readbacks: RefCell::new(HashMap::new()),
             uploaded: false,
             constants_initialized: false,
+            parameter_revisions: HashMap::new(),
             transfers: MixedTransfers::default(),
             has_run: false,
             column_reduction_policy: options.column_reduction_policy,
@@ -1704,6 +1706,7 @@ impl MixedExecutor {
         }
         let index_values = self.index_plan.prepare(&self.index_graph, indices)?;
         let mut copies = Vec::new();
+        let mut changed = Vec::new();
         for (&node, &storage) in &self.sources {
             if self.constants_initialized
                 && matches!(self.source_nodes[&node], TensorGraphNode::Constant { .. })
@@ -1723,7 +1726,16 @@ impl MixedExecutor {
                     None => anyhow::bail!("mixed input {name} missing"),
                 },
                 TensorGraphNode::Constant { data, .. } => data.as_ref().clone(),
-                TensorGraphNode::Parameter { data, .. } => data.lock()?.to_vec(),
+                TensorGraphNode::Parameter { data, .. } => {
+                    // Unbound model inputs are persistent across graph replays.
+                    // Refresh after any optimizer publication, including device-only writes.
+                    if self.parameter_revisions.get(&node) == Some(&data.revision()?) {
+                        continue;
+                    }
+                    let guard = data.lock()?;
+                    changed.push((node, guard.revision()));
+                    guard.to_vec()
+                }
                 _ => anyhow::bail!("mixed source graph changed"),
             };
             ensure!(
@@ -1763,6 +1775,7 @@ impl MixedExecutor {
                     .context("integer allocation missing")?,
             )?;
         }
+        self.parameter_revisions.extend(changed);
         self.uploaded = true;
         self.freshness.uploaded();
         self.constants_initialized = true;

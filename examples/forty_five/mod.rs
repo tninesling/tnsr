@@ -41,6 +41,9 @@ pub struct Config {
     /// Optional training-only probability head on the shared value features.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub use_match_value: bool,
+    /// Frozen dealer-team probabilities on the 59 × 59 exact-score grid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_prior: Option<Vec<f32>>,
     pub use_separate_critic: bool,
     pub use_privileged_critic: bool,
     pub use_rope: bool,
@@ -91,6 +94,16 @@ impl Model {
     }
     pub fn validate(&self) -> Result<()> {
         let c = &self.config;
+        if let Some(table) = &c.match_prior {
+            ensure!(
+                c.use_match_value
+                    && c.token_vocab_size == 638
+                    && c.token_max_tokens >= 6
+                    && table.len() == 59 * 59
+                    && table.iter().all(|&p| p > 0. && p < 1.),
+                "match prior requires exact scores, a match head and 59x59 interior probabilities"
+            );
+        }
         ensure!(
             c.use_swiglu && !c.use_rope && !c.use_privileged_critic,
             "this port supports learned-position SwiGLU encoders and legal-information critics"
@@ -558,6 +571,11 @@ impl Model {
         let hand = self.linear("value_trunk.5", features.clone(), d / 2, 1)?;
         let values = if c.use_match_value {
             let score = self.linear("match_value", features, d / 2, 1)?;
+            let score = if c.match_prior.is_some() {
+                score + Tensor::input("match_log_odds", vec![batch, 1])
+            } else {
+                score
+            };
             Tensor::concat(&[hand, nn::sigmoid(score)], 1)
         } else {
             hand
@@ -724,12 +742,21 @@ impl Observations {
                 .all(|&id| (id as usize) < c.num_phases),
             "phase ID out of range"
         );
+        let mut floats = std::collections::HashMap::from([
+            ("initial_mask".into(), initial),
+            ("key_mask".into(), key),
+            ("pool_mask".into(), pool),
+        ]);
+        if let Some(table) = &c.match_prior {
+            let odds = self
+                .token_ids
+                .iter()
+                .map(|ids| match_log_odds(ids, table))
+                .collect::<Result<Vec<_>>>()?;
+            floats.insert("match_log_odds".into(), odds);
+        }
         Ok(Inputs {
-            floats: std::collections::HashMap::from([
-                ("initial_mask".into(), initial),
-                ("key_mask".into(), key),
-                ("pool_mask".into(), pool),
-            ]),
+            floats,
             indices: IndexInputs::from([
                 ("tokens".into(), tokens),
                 ("token_types".into(), types),
@@ -737,6 +764,32 @@ impl Observations {
             ]),
         })
     }
+}
+
+// The public token prefix is [CLS, phase, relative dealer, trump, us, them].
+// Even relative seats are teammates. Negating the dealer log-odds gives
+// the non-dealer team's prior without subtracting a probability near one.
+fn match_log_odds(ids: &[u32], table: &[f32]) -> Result<f32> {
+    let [
+        _,
+        _,
+        dealer @ 8..=11,
+        _,
+        us @ 579..=637,
+        them @ 579..=637,
+        ..,
+    ] = *ids
+    else {
+        anyhow::bail!("expected relative dealer and exact score tokens for match prior");
+    };
+    let (a, b, sign) = if dealer % 2 == 0 {
+        (us, them, 1.)
+    } else {
+        (them, us, -1.)
+    };
+    let index = ((a - 579) * 59 + (b - 579)) as usize;
+    let &p = table.get(index).context("missing match prior")?;
+    Ok(sign * (p.ln() - (-p).ln_1p()))
 }
 
 #[cfg(test)]
@@ -762,6 +815,7 @@ mod packed_ffn_tests {
             use_rope: false,
             use_swiglu: true,
             use_match_value: false,
+            match_prior: None,
         }
     }
 
@@ -819,5 +873,27 @@ mod packed_ffn_tests {
             };
             assert_eq!(&gradient[row * 2..row * 2 + 2], &[expected; 2]);
         }
+    }
+}
+
+#[cfg(test)]
+mod prior_tests {
+    use super::*;
+
+    #[test]
+    fn dealer_probability_is_actor_relative_and_requires_exact_scores() -> Result<()> {
+        let mut table = vec![0.5; 59 * 59];
+        table[58 * 59 + 53] = 0.8;
+        for dealer in 8..=11 {
+            let same = dealer % 2 == 0;
+            let (us, them) = if same { (637, 632) } else { (632, 637) };
+            let odds = match_log_odds(&[1, 3, dealer, 16, us, them], &table)?;
+            let expected = if same { 0.8 } else { 0.2 };
+            assert!((1. / (1. + (-odds).exp()) - expected).abs() < 1e-6);
+        }
+        assert_eq!(match_log_odds(&[1, 3, 8, 16, 579, 579], &table)?, 0.);
+        assert!(match_log_odds(&[1, 3, 8, 16, 26, 26], &table).is_err());
+        assert!(match_log_odds(&[1, 3, 12, 16, 579, 579], &table).is_err());
+        Ok(())
     }
 }

@@ -1,5 +1,9 @@
 //! Opt-in device gate for the 1K and 2K replay discrepancies. Compare the
 //! first raw gradients before clipping can spread a mismatch to every tensor.
+//! Keep the order of the original operations fixed. Otherwise the CUDA planner
+//! can fuse different FP32 regions before a BF16 rounding boundary, even when
+//! no activations are recomputed. See docs/framework-qualification.md for
+//! the separate comparison against the default, unscheduled graph.
 #![cfg(feature = "cuda")]
 
 use anyhow::{Result, ensure};
@@ -36,7 +40,11 @@ fn sample(s: usize, attention: Attention, policy: ActivationPolicy) -> Result<Sa
             compact_softmax: true,
         },
     );
-    let (graph, _) = policy.apply(&model, graph, true)?;
+    let graph = if !policy.checkpoint_ffn && policy.checkpoint_blocks.is_none() {
+        graph.checkpoint_reference()?
+    } else {
+        policy.apply(&model, graph, true)?.0
+    };
     let group = AdamGroup {
         beta2: 0.95,
         ..AdamGroup::new(1e-4)

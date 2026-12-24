@@ -86,6 +86,18 @@ impl<D, G> TensorGraph<D, G> {
 }
 
 impl<D: DType> TensorGraph<D, WithGrad> {
+    /// Schedule the graph in the same reverse-mode order as activation
+    /// checkpointing, retaining every forward activation. Use as a control
+    /// when measuring recomputation on backends with order-sensitive fusion.
+    pub fn checkpoint_reference(mut self) -> Result<Self> {
+        ensure!(
+            self.checkpoint_order.is_none(),
+            "graph is already checkpointed"
+        );
+        self.checkpoint_order = Some(self.checkpoint_baseline_order().into());
+        Ok(self)
+    }
+
     /// Keep every `interval`th operation along the longest forward dependency
     /// chain. Recompute intermediate activations needed by the backward pass.
     ///

@@ -11,29 +11,73 @@ use {
     serde_json::{json, to_value},
     std::{fs, path::Path},
     tnsr::training::ResidentAdam,
+    tnsr::training::checkpoint::CheckpointWriter,
 };
 
-#[cfg(feature = "cuda")]
-pub fn save(root: &Path, state: &State, model: &RotaryDecoder, adam: &ResidentAdam) -> Result<()> {
-    let dest = root.join(format!("step-{}", state.step));
-    ensure!(!dest.try_exists()?, "checkpoint already exists");
-    let temp = root.join(format!(".step-{}-{}.tmp", state.step, std::process::id()));
-    fs::create_dir(&temp)?;
-    model
-        .parameters()
-        .save(temp.join("model"), to_value(model.config())?)?;
-    let archive = if adam.uses_packed_moments() {
-        packed::encode(model, adam.packed_moments()?, |id| adam.is_muon(id))?
-    } else {
-        encode(model, adam.moments()?, |id| adam.is_muon(id))?
-    };
-    archive.save(
-        temp.join("optimizer"),
-        archive_config(state.step, adam.uses_packed_moments()),
-    )?;
-    fs::write(temp.join("state.json"), serde_json::to_vec_pretty(state)?)?;
-    fs::rename(&temp, &dest)?;
+// A regular clone shares parameter handles. Copy every value before the next
+// optimizer update to keep background serialization independent of the device.
+fn snapshot(source: &NamedParameters) -> Result<NamedParameters> {
+    let mut result = NamedParameters::default();
+    for (name, entry) in source.iter() {
+        result.insert(
+            name.to_owned(),
+            entry.parameter.values()?,
+            entry.parameter.shape().clone(),
+            entry.group.clone(),
+        )?;
+    }
+    Ok(result)
+}
+
+#[test]
+fn snapshot_is_independent_of_subsequent_updates() -> Result<()> {
+    let mut params = NamedParameters::default();
+    params.insert("weight".into(), vec![1.0], vec![1], "matrix".into())?;
+    let saved = snapshot(&params)?;
+    params.get("weight", &[1])?.set_values(vec![2.0])?;
+    assert_eq!(saved.get("weight", &[1])?.values()?, [1.0]);
     Ok(())
+}
+
+#[cfg(feature = "cuda")]
+pub fn save(
+    root: &Path,
+    state: &State,
+    model: &RotaryDecoder,
+    adam: &ResidentAdam,
+    writer: Option<&mut CheckpointWriter>,
+) -> Result<()> {
+    let background = writer.is_some();
+    let prepare = || -> Result<_> {
+        let dest = root.join(format!("step-{}", state.step));
+        ensure!(!dest.try_exists()?, "checkpoint already exists");
+        let temp = root.join(format!(".step-{}-{}.tmp", state.step, std::process::id()));
+        let weights = if background {
+            snapshot(model.parameters())?
+        } else {
+            model.parameters().clone()
+        };
+        let config = to_value(model.config())?;
+        let archive = if adam.uses_packed_moments() {
+            packed::encode(model, adam.packed_moments()?, |id| adam.is_muon(id))?
+        } else {
+            encode(model, adam.moments()?, |id| adam.is_muon(id))?
+        };
+        let metadata = archive_config(state.step, adam.uses_packed_moments());
+        let state_bytes = serde_json::to_vec_pretty(state)?;
+        Ok(move || -> Result<()> {
+            fs::create_dir(&temp)?;
+            weights.save(temp.join("model"), config)?;
+            archive.save(temp.join("optimizer"), metadata)?;
+            fs::write(temp.join("state.json"), state_bytes)?;
+            fs::rename(&temp, &dest)?;
+            Ok(())
+        })
+    };
+    match writer {
+        Some(w) => w.submit(prepare),
+        None => prepare()?(),
+    }
 }
 
 #[cfg(feature = "cuda")]

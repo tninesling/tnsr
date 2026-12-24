@@ -48,6 +48,9 @@ pub struct Options {
     /// Start a fresh optimizer and schedule from a compatible model checkpoint.
     #[arg(long, conflicts_with = "resume")]
     init_from: Option<PathBuf>,
+    /// Overlap disk publication with further work. Holds one detached host snapshot.
+    #[arg(long)]
+    async_checkpoint: bool,
     /// Also validate and checkpoint every N updates. Always save the last one.
     #[arg(long)]
     interval: Option<usize>,
@@ -291,8 +294,8 @@ pub fn run(args: Options) -> Result<()> {
     }
     adam.begin_step()?;
     let mut plans = execution::Plans::new(&adam, &model, args.activation, buckets, width)?;
-    // At each update boundary, finish any checkpoint and validation work
-    // before reading the next batch. Never advance the cursor for validation.
+    // Snapshot before reading the next batch. Validation never advances the cursor.
+    let mut writer = tnsr::training::checkpoint::CheckpointWriter::default();
     let first = state.step;
     loop {
         let mut crossed = false;
@@ -310,7 +313,13 @@ pub fn run(args: Options) -> Result<()> {
                 || args.checkpoint_steps.contains(&state.step)
                 || args.interval.is_some_and(|k| state.step.is_multiple_of(k)));
         if checkpoint {
-            save(&args.output, &state, &model, &adam)?;
+            save(
+                &args.output,
+                &state,
+                &model,
+                &adam,
+                args.async_checkpoint.then_some(&mut writer),
+            )?;
         }
         if !validation.is_empty() && (checkpoint || (state.step == first && args.validate_initial))
         {
@@ -334,7 +343,9 @@ pub fn run(args: Options) -> Result<()> {
                 }
             }
         }
+        writer.poll()?;
         if done {
+            writer.finish()?;
             break;
         }
         if timed && state.step == first {

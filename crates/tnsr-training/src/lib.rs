@@ -1,6 +1,7 @@
 //! Optimizers, mixed precision settings and training memory planning.
 //! This crate handles host state. Device storage belongs to the backend.
 pub mod buckets;
+pub mod checkpoint;
 pub mod memory;
 pub mod mixed;
 pub mod muon;

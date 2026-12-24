@@ -10,6 +10,7 @@ pub mod mixed;
 pub mod plan;
 mod readback;
 pub mod resident;
+pub mod rotary;
 mod sources;
 pub mod target;
 pub mod types;

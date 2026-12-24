@@ -39,7 +39,7 @@ cudarc = { version = "0.17.3", features = ["cuda-12090", "f16"], optional = true
 
 [features]
 default = ["parallel"]
-cuda = ["tnsr-runtime/cuda", "cudarc", "tnsr-core/cuda", "tnsr-tile/cuda", "tnsr-cuda/cuda", "tnsr-nn/cuda"]
+cuda = ["tnsr-inference/cuda", "tnsr-runtime/cuda", "cudarc", "tnsr-core/cuda", "tnsr-tile/cuda", "tnsr-cuda/cuda", "tnsr-nn/cuda"]
 fusion = ["tnsr-runtime/fusion", "tnsr-compiler/fusion", "tnsr-core/fusion", "tnsr-tile/fusion", "tnsr-cuda?/fusion", "tnsr-nn/fusion"]
 parallel = ["tnsr-runtime/parallel", "tnsr-core/parallel", "tnsr-tile/parallel", "tnsr-cuda?/parallel", "tnsr-nn/parallel"]
 # Preserve the old optional dependency feature for downstream manifests.

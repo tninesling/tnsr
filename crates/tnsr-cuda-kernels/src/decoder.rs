@@ -1,5 +1,6 @@
 //! Decoder attention over a bounded KV cache.
 pub mod prefill;
+pub mod rotary;
 use crate::tensor::BinaryOp;
 use crate::tile::{
     DType, Expr, KernelParam, LoopCarry, ScalarBinaryOp, ScalarBuilder, ScalarExpr, ScalarMemory,

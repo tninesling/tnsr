@@ -1888,6 +1888,7 @@ dependencies = [
  "rand 0.9.2",
  "serde_json",
  "tnsr-core",
+ "tnsr-cuda",
  "tnsr-nn",
 ]
 

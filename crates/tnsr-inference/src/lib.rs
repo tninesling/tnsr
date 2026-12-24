@@ -1,4 +1,4 @@
-//! Batch-one CPU evaluation. Cache rotated keys and values by absolute
+//! Cached CPU and optional batched CUDA inference. Cache rotated keys and values by absolute
 //! position within each request. Each logical depth has independent state,
 //! even when multiple passes use the same physical layer weights.
 //!
@@ -47,6 +47,20 @@ fn norm(x: &[f32], scale: &[f32], epsilon: f32) -> Vec<f32> {
         y.extend(row.iter().zip(scale).map(|(v, s)| v * inv * s));
     }
     y
+}
+
+fn rotation_table(config: RotaryDecoderConfig, capacity: usize) -> Result<Vec<(f32, f32)>> {
+    let half = config.width / config.heads / 2;
+    let mut rotations = Vec::new();
+    rotations.try_reserve_exact(capacity.checked_mul(half).context("RoPE size overflow")?)?;
+    for pos in 0..capacity {
+        for i in 0..half {
+            let freq = f64::from(config.theta).powf(-(i as f64) / half as f64);
+            let (sin, cos) = (pos as f64 * freq).sin_cos();
+            rotations.push((sin as f32, cos as f32));
+        }
+    }
+    Ok(rotations)
 }
 
 impl Layer {
@@ -151,21 +165,7 @@ impl Decoder {
                 down: linear("down", w, hidden)?,
             });
         }
-        let half = w / config.heads / 2;
-        let mut rotations = Vec::new();
-        rotations.try_reserve_exact(
-            config
-                .max_sequence
-                .checked_mul(half)
-                .context("RoPE size overflow")?,
-        )?;
-        for pos in 0..config.max_sequence {
-            for i in 0..half {
-                let freq = f64::from(config.theta).powf(-(i as f64) / half as f64);
-                let (sin, cos) = (pos as f64 * freq).sin_cos();
-                rotations.push((sin as f32, cos as f32));
-            }
-        }
+        let rotations = rotation_table(config, config.max_sequence)?;
         Ok(Self {
             config,
             embeddings,
@@ -268,3 +268,8 @@ impl Decoder {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(feature = "cuda")]
+mod cuda;
+#[cfg(feature = "cuda")]
+pub use cuda::CudaDecoder;

@@ -82,12 +82,38 @@ fn full_vocab_normalizer_and_order() -> Result<()> {
 }
 
 #[derive(Deserialize)]
-struct Actions {
+pub(super) struct Actions {
     version: u32,
-    id: String,
-    prompt_ids: Vec<u32>,
-    response_ids: Vec<u32>,
-    temperature: f64,
+    pub(super) id: String,
+    pub(super) prompt_ids: Vec<u32>,
+    pub(super) response_ids: Vec<u32>,
+    pub(super) temperature: f64,
+}
+
+impl Actions {
+    pub(super) fn validate(&self, vocab: usize, sequence: usize) -> Result<()> {
+        ensure!(
+            self.version == 1
+                && !self.id.is_empty()
+                && !self.prompt_ids.is_empty()
+                && !self.response_ids.is_empty()
+                && self
+                    .prompt_ids
+                    .len()
+                    .checked_add(self.response_ids.len())
+                    .is_some_and(|n| n <= sequence)
+                && self
+                    .prompt_ids
+                    .iter()
+                    .chain(&self.response_ids)
+                    .all(|&t| (t as usize) < vocab)
+                && self.temperature > 0.
+                && self.temperature.is_finite()
+                && self.temperature.recip().is_finite(),
+            "invalid scoring request or context overflow"
+        );
+        Ok(())
+    }
 }
 
 /// Score every action, including a sampled stop token. The public Apollo
@@ -121,18 +147,7 @@ fn serve_scores(checkpoint: &Path, tokenizer: &Path, actions: bool) -> Result<()
                 temperature: 1.,
             }
         };
-        ensure!(
-            req.version == 1
-                && !req.id.is_empty()
-                && !req.prompt_ids.is_empty()
-                && !req.response_ids.is_empty()
-                && req
-                    .prompt_ids
-                    .len()
-                    .checked_add(req.response_ids.len())
-                    .is_some_and(|n| n <= state.sequence),
-            "invalid scoring request or context overflow"
-        );
+        req.validate(vocab, state.sequence)?;
         let mut scores = action_scores(
             &mut decoder,
             &req.prompt_ids,

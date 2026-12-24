@@ -50,7 +50,19 @@ def sample(command, requests, workers):
     return replies
 
 
-def score_reference(decoder, checkpoint, tokenizer, groups, workers):
+def infer(decoder, mode, checkpoint, tokenizer, requests, workers, cuda_batch):
+    command = [decoder, mode, checkpoint, tokenizer]
+    if cuda_batch:
+        require(1 <= cuda_batch <= 128, "invalid CUDA inference batch")
+        # One device owner. The Rust reader forms bounded batches and shares
+        # prefixes. The CPU worker count still controls the reward verifier.
+        return sample(command + ["--cuda", "--batch-size", str(cuda_batch)], requests, 1)
+    if mode == "generate":
+        command.append("--cached")
+    return sample(command, requests, workers)
+
+
+def score_reference(decoder, checkpoint, tokenizer, groups, workers, cuda_batch=0):
     """Teacher force the exact sampled actions. Score each distinct trajectory once."""
     requests, index = [], {}
     candidates = []
@@ -63,7 +75,7 @@ def score_reference(decoder, checkpoint, tokenizer, groups, workers):
                 requests.append(dict(version=1, id=str(index[key]), prompt_ids=group["prompt_ids"],
                                      response_ids=actions, temperature=group["temperature"]))
             candidates.append((candidate, index[key]))
-    replies = sample([decoder, "score-actions", checkpoint, tokenizer], requests, workers)
+    replies = infer(decoder, "score-actions", checkpoint, tokenizer, requests, workers, cuda_batch)
     for req, reply in zip(requests, replies, strict=True):
         values = reply.get("ref_logprobs")
         require(reply.get("version") == 1 and reply.get("id") == req["id"]
@@ -106,7 +118,7 @@ def summarize(groups, samples):
 
 def run(decoder, checkpoint, tokenizer, out, split="dev", limit=12, offset=0,
         samples=8, workers=2, temperature=.8, seed=4080, level=None, reward_bank=None, bridge=False,
-        reference=None, bash_bank=None):
+        reference=None, bash_bank=None, cuda_inference=0):
     require(split in ("train", "dev") and 2 <= samples <= 32 and 1 <= workers <= 8 and
             1 <= limit <= 512 and offset >= 0 and 0 < temperature <= 5 and
             0 <= seed < 2**64 - samples*limit, "invalid rollout configuration")
@@ -162,7 +174,7 @@ def run(decoder, checkpoint, tokenizer, out, split="dev", limit=12, offset=0,
             requests.append(req)
     out.mkdir(parents=True, exist_ok=False)
     started = monotonic()
-    replies = sample([decoder, "generate", checkpoint, tokenizer, "--cached"], requests, workers)
+    replies = infer(decoder, "generate", checkpoint, tokenizer, requests, workers, cuda_inference)
     edits = [completion(codec, q, a) for q, a in zip(requests, replies, strict=True)]
     generated = monotonic()
     results = scorer([(selected[i//samples], edit) for i, edit in enumerate(edits)],
@@ -192,6 +204,8 @@ def run(decoder, checkpoint, tokenizer, out, split="dev", limit=12, offset=0,
                   by_level={k:summarize([g for g in summaries if g["level"] == k], samples)
                             for k in sorted({g["level"] for g in summaries})},
                   groups=summaries)
+    if cuda_inference:
+        report["cuda_inference"] = cuda_inference
     if bash_bank is not None:
         report["bash_sha256"] = bank_digest
     if bridge:
@@ -203,7 +217,8 @@ def run(decoder, checkpoint, tokenizer, out, split="dev", limit=12, offset=0,
                       reference_seconds=0., reference_trajectories=0)
         if updates:
             start = monotonic()
-            report["reference_trajectories"] = score_reference(decoder, reference, tokenizer, updates, workers)
+            report["reference_trajectories"] = score_reference(
+                decoder, reference, tokenizer, updates, workers, cuda_inference)
             report["reference_seconds"] = monotonic()-start
         require(digest(reference_weights) == reference_sha, "reference changed during rollout")
     if updates:
@@ -253,6 +268,8 @@ if __name__ == "__main__":
     parser.add_argument("--reward-bank", type=Path, help="verified expanded training-only directory")
     parser.add_argument("--reference", type=Path,
                         help="frozen training reference checkpoint for KL (--update uses beta=0.01)")
+    parser.add_argument("--cuda-inference", type=int, nargs="?", const=64, default=0,
+                        metavar="BATCH", help="GPU decoding and reference scoring, batch 1-128 (default 64)")
     parser.add_argument("--update", action="store_true", help="one CPU update on a fresh training batch")
     options = parser.parse_args()
     apply = vars(options).pop("update")

@@ -1,7 +1,11 @@
 use tnsr_inference as cached;
+#[cfg(feature = "cuda")]
+mod batch;
 mod score;
 use super::{dataset, load};
 use anyhow::{Context, Result, ensure};
+#[cfg(feature = "cuda")]
+pub use batch::{Device, batched};
 use rand::{
     SeedableRng,
     distr::{Distribution, weighted::WeightedIndex},
@@ -88,57 +92,98 @@ fn generate(
     sequence: usize,
     request: Request,
 ) -> Result<serde_json::Value> {
-    let mut ids = request.prompt_ids;
-    let n = ids.len();
-    ensure!(
-        request.version == 1
-            && !request.id.is_empty()
-            && n > 0
-            && request.max_new_tokens > 0
-            && n.checked_add(request.max_new_tokens)
-                .is_some_and(|x| x <= sequence),
-        "invalid request or context overflow"
-    );
-    ensure!(
-        ids.iter()
-            .chain(&request.stop_ids)
-            .all(|&i| (i as usize) < vocab),
-        "out of range ID"
-    );
-    ensure!(
-        !request.return_logprobs || request.sampling.is_some(),
-        "behavior log probabilities require sampling"
-    );
-    let mut response = Vec::new();
-    let mut logprobs = Vec::new();
-    let mut sampler = request
-        .sampling
-        .map(|options| (options.temperature, StdRng::seed_from_u64(options.seed)));
-    for i in 0..request.max_new_tokens {
+    let (mut ids, mut state) = Generation::new(request, vocab, sequence)?;
+    let mut first = true;
+    loop {
         let values = match backend {
             Backend::Reference(model) => reference(model, &ids)?,
-            Backend::Cached(decoder) if i == 0 => decoder.prefill(&ids)?,
+            Backend::Cached(decoder) if first => decoder.prefill(&ids)?,
             Backend::Cached(decoder) => decoder.append(&ids[ids.len() - 1..])?,
         };
-        ensure!(values.iter().all(|x| x.is_finite()), "nonfinite logits");
-        let action = choose(&values, sampler.as_mut())?;
-        let token = u32::try_from(action)?;
-        if request.return_logprobs {
-            let temperature = sampler.as_ref().context("sampling required")?.0;
-            logprobs.push(score::log_probs(&values, &[token], temperature)?[0]);
-            response.push(token);
-        }
-        if request.stop_ids.contains(&token) {
+        let Some(token) = state.advance(&values)? else {
             break;
-        }
+        };
         ids.push(token);
+        first = false;
     }
-    let mut reply = serde_json::json!({"version":1,"id":request.id,"generated_ids":&ids[n..]});
-    if request.return_logprobs {
-        reply["response_ids"] = serde_json::json!(response);
-        reply["old_logprobs"] = serde_json::json!(logprobs);
+    Ok(state.reply())
+}
+
+struct Generation {
+    id: String,
+    stop: Vec<u32>,
+    limit: usize,
+    trace: bool,
+    sampler: Option<(f64, StdRng)>,
+    generated: Vec<u32>,
+    response: Vec<u32>,
+    logprobs: Vec<f64>,
+}
+impl Generation {
+    fn new(request: Request, vocab: usize, sequence: usize) -> Result<(Vec<u32>, Self)> {
+        let ids = &request.prompt_ids;
+        let n = ids.len();
+        ensure!(
+            request.version == 1
+                && !request.id.is_empty()
+                && n > 0
+                && request.max_new_tokens > 0
+                && n.checked_add(request.max_new_tokens)
+                    .is_some_and(|x| x <= sequence),
+            "invalid request or context overflow"
+        );
+        ensure!(
+            ids.iter()
+                .chain(&request.stop_ids)
+                .all(|&i| (i as usize) < vocab),
+            "out of range ID"
+        );
+        ensure!(
+            !request.return_logprobs || request.sampling.is_some(),
+            "behavior log probabilities require sampling"
+        );
+
+        let sampler = request
+            .sampling
+            .map(|s| (s.temperature, StdRng::seed_from_u64(s.seed)));
+        Ok((
+            request.prompt_ids,
+            Self {
+                sampler,
+                id: request.id,
+                stop: request.stop_ids,
+                limit: request.max_new_tokens,
+                trace: request.return_logprobs,
+                generated: vec![],
+                response: vec![],
+                logprobs: vec![],
+            },
+        ))
     }
-    Ok(reply)
+    fn advance(&mut self, values: &[f32]) -> Result<Option<u32>> {
+        ensure!(values.iter().all(|x| x.is_finite()), "nonfinite logits");
+        let token = u32::try_from(choose(values, self.sampler.as_mut())?)?;
+        if self.trace {
+            let temp = self.sampler.as_ref().context("sampling required")?.0;
+            self.logprobs
+                .push(score::log_probs(values, &[token], temp)?[0]);
+            self.response.push(token);
+        }
+        if self.stop.contains(&token) {
+            return Ok(None);
+        }
+        self.generated.push(token);
+        Ok((self.generated.len() < self.limit).then_some(token))
+    }
+    fn reply(self) -> serde_json::Value {
+        let mut reply =
+            serde_json::json!({"version":1,"id":self.id,"generated_ids":self.generated});
+        if self.trace {
+            reply["response_ids"] = serde_json::json!(self.response);
+            reply["old_logprobs"] = serde_json::json!(self.logprobs);
+        }
+        reply
+    }
 }
 
 pub fn serve(checkpoint: &Path, tokenizer: &Path, cached: bool) -> Result<()> {

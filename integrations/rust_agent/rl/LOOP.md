@@ -1,6 +1,6 @@
 # Bounded GRPO runs for the Rust decoder
 
-This coordinator uses the local trainer for cached CPU generation, binary verifier rewards and a persistent Adam update. Every round uses the last promoted policy. The original checkpoint stays fixed for reference scoring. Keep raw trajectories, task data and checkpoints on this machine.
+This coordinator uses the local trainer for cached CPU or CUDA generation, binary verifier rewards and a persistent Adam update. Every round uses the last promoted policy. The original checkpoint stays fixed for reference scoring. Keep raw trajectories, task data and checkpoints on this machine.
 
 ## Pilot
 
@@ -24,6 +24,14 @@ out="$store/rl-2026-12-19/paired-pilot"
 Add `--run` to execute on CPU. Add both `--run --cuda` to train on an available CUDA device with a CUDA build. The launcher checks GPU activity before the first sample batch and again before each CUDA update. It does not reserve the device. CPU smoke tests can use `--limit 7 --samples 4`. These small samples verify mechanics only. Do not run both backends in one experiment.
 
 Defaults are temperature 0.8, learning rate 0.000001, ratio clip 0.2, reference penalty 0.01 and one epoch per eligible batch. Each sampling round uses at most 32 prompts by default. An 8-candidate, 100-round run produces up to 25,600 samples. The upper bound covers attempts, including skipped updates. Budget about 535 MB per successful round for 45M FP32 parameters and two optimizer moments, plus logs and trajectories. There is no wall-clock time limit. Measure a short pilot before budgeting compute.
+
+## Batched CUDA inference
+
+Build with `cargo build --release --features cuda --example rust_agent` and make the matching cuBLAS shared library available to the dynamic loader. Add `--cuda-inference 64` to either the loop or the rollout command to move generation and frozen-reference forward passes to CUDA. The separate `--cuda` option on the loop controls optimizer updates. Preview the plan before using `--run`. Keep an exclusive GPU reservation through both forward passes and any optimizer step. Changing the decoder binary, backend or batch setting changes the run identity.
+
+The decoder handles one batch of 1–128 requests per forward stream. Repeated prompts within a batch share their initial cache. Each response has its own history and random generator. Sampling, full-vocabulary log normalization, and sandboxed Rust checks stay on the CPU. `--workers` still controls the Rust verifier pool. The model and KV state stay on the GPU for the duration of each command. Each logical layer has a separate cache, including repeated layers. Storage is reserved for the full configured run context even for windowed layers. Allow `8 × batch × context × logical_layers × kv_heads × head_dim` bytes for the FP32 cache plus weights and scratch. Reduce the batch for long contexts.
+
+For offline JSONL clients, `generate --cuda` and `score-actions --cuda` read up to `--batch-size` requests or EOF before replying in input order. Set the batch size to one for interactive use. Use fixed action sequences to compare log probabilities across devices. Floating-point reduction order can change sampled continuations even with identical seeds.
 
 ## Adaptive difficulty
 

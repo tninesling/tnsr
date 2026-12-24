@@ -39,6 +39,9 @@ enum Command {
     ScoreActions {
         checkpoint: PathBuf,
         tokenizer: PathBuf,
+        #[cfg(feature = "cuda")]
+        #[command(flatten)]
+        device: generate::Device,
     },
     /// Verify every row and digest offline, without constructing a model.
     Inspect { dataset: PathBuf },
@@ -49,13 +52,17 @@ enum Command {
         checkpoint: PathBuf,
         tokenizer: PathBuf,
     },
-    /// CPU generation, greedy unless the request specifies sampling. JSONL on stdin and stdout.
+    /// Autoregressive generation, greedy unless the request specifies sampling. JSONL on stdin and stdout.
     Generate {
         checkpoint: PathBuf,
         tokenizer: PathBuf,
         /// Use the incremental FP32 CPU path with per-request KV caching.
         #[arg(long)]
+        #[cfg_attr(feature = "cuda", arg(conflicts_with = "cuda"))]
         cached: bool,
+        #[cfg(feature = "cuda")]
+        #[command(flatten)]
+        device: generate::Device,
     },
     #[cfg(feature = "cuda")]
     /// Run a specified number of updates and save a resumable checkpoint.
@@ -133,7 +140,15 @@ fn main() -> Result<()> {
         Command::ScoreActions {
             checkpoint,
             tokenizer,
-        } => generate::score_actions(&checkpoint, &tokenizer),
+            #[cfg(feature = "cuda")]
+            device,
+        } => {
+            #[cfg(feature = "cuda")]
+            if device.cuda {
+                return generate::batched(&checkpoint, &tokenizer, device.batch_size, true);
+            }
+            generate::score_actions(&checkpoint, &tokenizer)
+        }
         Command::Grpo(opts) => grpo::run(opts),
         Command::Inspect { dataset } => {
             let data = dataset::Dataset::open(&dataset)?;
@@ -155,7 +170,15 @@ fn main() -> Result<()> {
             checkpoint,
             tokenizer,
             cached,
-        } => generate::serve(&checkpoint, &tokenizer, cached),
+            #[cfg(feature = "cuda")]
+            device,
+        } => {
+            #[cfg(feature = "cuda")]
+            if device.cuda {
+                return generate::batched(&checkpoint, &tokenizer, device.batch_size, false);
+            }
+            generate::serve(&checkpoint, &tokenizer, cached)
+        }
         #[cfg(feature = "cuda")]
         Command::Train(options) => train::run(*options),
     }

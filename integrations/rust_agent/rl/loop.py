@@ -26,7 +26,9 @@ def arguments(argv=None):
         parser.add_argument("--"+field, type=int, default=value)
     for field, value in (("temperature", .8), ("lr", 1e-6), ("clip", .2), ("beta", .01)):
         parser.add_argument("--"+field, type=float, default=value)
-    parser.add_argument("--cuda", action="store_true", help="CUDA optimizer, CPU sampling and scoring")
+    parser.add_argument("--cuda", action="store_true", help="CUDA optimizer")
+    parser.add_argument("--cuda-inference", type=int, nargs="?", const=64, default=0,
+                        metavar="BATCH", help="GPU decoding and reference scoring, batch 1-128 (default 64)")
     parser.add_argument("--resume", action="store_true", help="continue to --rounds total batches")
     parser.add_argument("--run", action="store_true")
     args = parser.parse_args(argv)
@@ -57,6 +59,11 @@ def plan(args):
     trainer_help = subprocess.check_output([args.trainer, "grpo", "--help"], text=True)
     require("--persistent" in trainer_help, "rebuild the trainer with persistent GRPO support")
     require(not args.cuda or "--cuda" in trainer_help, "trainer lacks CUDA support")
+    require(0 <= args.cuda_inference <= 128, "invalid CUDA inference batch")
+    if args.cuda_inference:
+        for mode in ("generate", "score-actions"):
+            help_text = subprocess.check_output([args.trainer, mode, "--help"], text=True)
+            require("--cuda" in help_text and "--batch-size" in help_text, "trainer lacks CUDA inference")
     state = read(args.checkpoint/"state.json")
     require(state["schedule"]["name"] != "grpo" and state["tokenizer_sha256"] == digest(args.tokenizer),
             "start from the original non-GRPO checkpoint and its tokenizer")
@@ -139,13 +146,18 @@ def sample_round(args, inputs, history, codec, folder):
                        level=None, reward_bank=None, bash_bank=args.bash_bank)
     seed = args.seed + len(history)*args.limit*args.samples
     print(f"Round {len(history)+1} {stage} offset {options['offset']} seed {seed}", flush=True)
+    if args.cuda_inference:
+        gpu_guard()
     report = rollouts.run(args.trainer, parent, args.tokenizer, folder, split="train",
                           samples=args.samples, workers=args.workers, seed=seed,
-                          temperature=args.temperature, reference=args.checkpoint, **options)
+                          temperature=args.temperature, reference=args.checkpoint,
+                          cuda_inference=args.cuda_inference, **options)
     expected = dict(seed=seed, temperature=args.temperature, split="train", checkpoint=str(parent),
                     offset=options["offset"], level=options["level"], decoder_sha256=inputs["trainer"],
                     model_sha256=before["model/weights.f32"], tokenizer_sha256=inputs["tokenizer"],
                     reference_sha256=inputs["reference"]["model/weights.f32"])
+    if args.cuda_inference:
+        expected["cuda_inference"] = args.cuda_inference
     if options["bridge"]:
         expected["bridge_sha256"] = inputs["code"]["expansion/bridge"]
     if options["reward_bank"]:

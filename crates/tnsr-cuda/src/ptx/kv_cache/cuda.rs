@@ -6,7 +6,7 @@ use super::{
 };
 use crate::graph::{NodeIndex, TensorGraph, TensorGraphNode};
 use crate::ptx::{
-    F32, PtxGraph, PtxTarget,
+    F32, PtxTarget,
     linear::{
         Binding, Buffer,
         kernels::convert,
@@ -15,14 +15,11 @@ use crate::ptx::{
 };
 use crate::tensor::Parameter;
 use crate::tile::{
-    DType, Dim, Expr, MatMulPrecision, RegionInput, RegionValue, TileGraph, TileIRBuilder,
-    VirtualTensor, region::input_element_index,
+    DType, Dim, Expr, MatMulPrecision, RegionInput, RegionValue, TileIRBuilder, VirtualTensor,
+    region::input_element_index,
 };
 use anyhow::{Context, Result, ensure};
-use cudarc::{
-    driver::{CudaContext, CudaSlice, CudaStream, DevicePtr},
-    nvrtc::Ptx,
-};
+use cudarc::driver::{CudaContext, CudaSlice, CudaStream, DevicePtr};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -501,35 +498,20 @@ impl CudaDecoder {
 
     fn generated(
         &self,
-        mut ir: crate::tile::TileIR,
+        ir: crate::tile::TileIR,
         pointers: Vec<u64>,
         config: cudarc::driver::LaunchConfig,
     ) -> Result<Kernel> {
-        ir.validate_layouts()?;
         let label = match ir.kernel_name.as_str() {
             "decoder_attention" => "decoder generated scan",
             "decoder_prefill_bf16" => "decoder tensor-core prefill",
             "decoder_merge" => "decoder generated merge",
             _ => "decoder generated copy",
         };
-        ir.optimize_indices()?;
-        let mut tiles = TileGraph::from_graph(&TensorGraph::<f32>::new());
-        tiles
-            .region_kernels
-            .push(crate::tile::graph::TileRegionKernel { region_id: 0, ir });
-        let ptx =
-            PtxGraph::from(tiles).with_target(PtxTarget::from_context(self.stream.context())?);
-        let module = self
-            .stream
-            .context()
-            .load_module(Ptx::from_src(ptx.to_ptx()))?;
         Ok(Kernel {
             owner: None,
             label: label.into(),
-            function: module.load_function(
-                ptx.region_kernel_name(0)
-                    .context("decoder kernel missing")?,
-            )?,
+            function: crate::ptx::executor::compile_decoder_kernel(&self.stream, ir)?,
             config,
             pointers,
             zero_before: None,

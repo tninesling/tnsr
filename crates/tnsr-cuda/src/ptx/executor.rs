@@ -29,6 +29,25 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tnsr_compiler::AnalyticalFusionScorer;
 
+/// Lower and load one standalone Tile IR kernel for a resident decoder.
+pub(crate) fn compile_decoder_kernel(
+    stream: &Arc<CudaStream>,
+    mut ir: crate::tile::TileIR,
+) -> Result<CudaFunction> {
+    ir.validate_layouts()?;
+    ir.optimize_indices()?;
+    let mut tiles = TileGraph::from_graph(&TensorGraph::<f32>::new());
+    tiles
+        .region_kernels
+        .push(crate::tile::graph::TileRegionKernel { region_id: 0, ir });
+    let ptx = PtxGraph::from(tiles).with_target(PtxTarget::from_context(stream.context())?);
+    let module = stream.context().load_module(Ptx::from_src(ptx.to_ptx()))?;
+    Ok(module.load_function(
+        ptx.region_kernel_name(0)
+            .context("missing decoder kernel")?,
+    )?)
+}
+
 type RegionValues<T> = Vec<(petgraph::graph::NodeIndex, Arc<CudaSlice<T>>)>;
 
 // This versions the in-memory compilation-key schema, not the crate release.

@@ -38,6 +38,15 @@ class ReferenceTests(unittest.TestCase):
         self.assertEqual([g["candidates"][0]["ref_logprobs"] for g in groups],
                          [[-1,-1], [-1,-1], [-2,-2], [-3,-3], [-4]])
 
+    def test_cuda_keeps_one_owner_for_both_passes(self):
+        with patch.object(rollouts, "sample") as sample:
+            for mode in ("generate", "score-actions"):
+                rollouts.infer("agent", mode, "ckpt", "tok", ["req"], 3, 32)
+                sample.assert_called_with(["agent", mode, "ckpt", "tok", "--cuda", "--batch-size", "32"],
+                                          ["req"], 1)
+            with self.assertRaisesRegex(ValueError, "batch"):
+                rollouts.infer("agent", "generate", "ckpt", "tok", [], 3, 129)
+
     def test_invalid_scores(self):
         group = dict(prompt_ids=[257], temperature=.8, candidates=[dict(response_ids=[10,258])])
         reply = dict(version=1, id="0", response_ids=[10,258], ref_logprobs=[-1,-2])

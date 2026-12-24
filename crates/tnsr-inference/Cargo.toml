@@ -7,8 +7,10 @@ edition = "2024"
 anyhow = "1.0"
 tnsr-core = { path = "../tnsr-core", default-features = false }
 tnsr-nn = { path = "../tnsr-nn", default-features = false }
+tnsr-cuda = { path = "../tnsr-cuda", optional = true, features = ["cuda"] }
 
 [features]
+cuda = ["dep:tnsr-cuda"]
 default = ["parallel"]
 parallel = ["tnsr-core/parallel", "tnsr-nn/parallel"]
 

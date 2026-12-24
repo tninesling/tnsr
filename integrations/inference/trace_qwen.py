@@ -29,6 +29,9 @@ def main():
         if len(trace) != length:
             raise ValueError("insufficient source tokens")
         (args.output / f"{length}.json").write_text(json.dumps(trace) + "\n")
+        if length == 512:
+            # Decode with the full scan to catch regressions hidden by splitting.
+            (args.output / "32.json").write_text(json.dumps(trace[-32:]) + "\n")
 
 
 if __name__ == "__main__":

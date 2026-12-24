@@ -71,7 +71,7 @@ def server(args):
              "--gpu-layers", "all" if cuda else "0", "--fit", "off",
              "--no-cache-prompt", "--cache-ram", "0", "--cache-reuse", "0",
              "--spec-type", "none", "--no-warmup", "--no-context-shift",
-             "--offline", "--log-colors", "off"]
+             "--offline", "--log-colors", "off", "-lv", "4"]
     if not cuda:
         flags.extend(["--no-kv-offload", "--no-op-offload"])
     cmd = [args.binary, "--model", args.model, "--host", HOST, "--port", str(port), *flags]

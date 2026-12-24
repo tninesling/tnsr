@@ -146,8 +146,21 @@ target/release/examples/rust_agent generate data/run/step-3 data/pilot/tokenizer
 These commands are opt-in. The default model has one layer and width 64.
 Pass `--full` to select the 16-layer architecture with the dataset vocabulary.
 Use a sequence length divisible by 64, up to 8,192. The trainer uses the
-BF16 streaming path. Rows per update are fixed. Each independent segment
-takes one microbatch, so highly packed rows can incur substantial padding.
+BF16 streaming path. `--rows-per-update` controls how many dataset rows
+contribute to one optimizer step. `--microbatch-rows` sets the number of
+independent segments per graph execution and defaults to one. For example,
+`--rows-per-update 8 --microbatch-rows 2` executes four graphs for eight
+single-segment causal rows while keeping one update and one clipping step.
+
+Training and validation preserve segment order. Each execution contains
+only causal segments or only infill segments, so the loss for each
+objective stays separate. At objective changes and group boundaries the
+trainer fills unused lanes with zero-weight padding. The metrics field
+`positions` includes these lanes. The checkpoint cursor and padding counters
+retain their dataset semantics. Keep the same microbatch width on resume
+because it affects floating-point reduction order. Older checkpoints use
+width one. Wider batches consume additional device memory.
+
 The schedule uses the total supervised tokens in a single pass. Requests
 that exceed the remaining complete batches fail. There is no reshuffling,
 cycling or automatic change of sequence length. Resume requires the same

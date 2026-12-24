@@ -2,6 +2,7 @@
 use anyhow::{Result, ensure};
 use clap::{Args, ValueEnum};
 use serde_json::{Value, json};
+use std::num::NonZeroUsize;
 use tnsr::training::MuonConfig;
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -12,6 +13,10 @@ enum Optimizer {
 
 #[derive(Args)]
 pub struct OptimizerArgs {
+    /// Independent sequences per graph execution. Tail lanes are zero-weighted.
+    /// Keep --rows-per-update fixed to compare equal target counts.
+    #[arg(long, default_value = "1")]
+    microbatch_rows: NonZeroUsize,
     /// Muon updates hidden block matrices. The tied vocabulary and norms keep AdamW.
     #[arg(long, value_enum, default_value = "adamw")]
     optimizer: Optimizer,
@@ -30,6 +35,7 @@ pub struct OptimizerArgs {
 }
 
 pub struct Settings {
+    pub microbatch_rows: NonZeroUsize,
     muon: Option<MuonConfig>,
     packed_moments: bool,
     activation: tnsr_lm::ActivationPolicy,
@@ -59,6 +65,7 @@ impl OptimizerArgs {
             }
         };
         Ok(Settings {
+            microbatch_rows: self.microbatch_rows,
             muon,
             activation,
             packed_moments: self.packed_moments,
@@ -73,6 +80,10 @@ impl Settings {
             "name":"AdamW", "beta1":0.9, "beta2":0.95, "epsilon":1e-8, "clip":1.0,
             "groups":{"matrix":0.1,"vector":0.0},
         });
+        // A different grouping can change floating-point reduction order.
+        if self.microbatch_rows.get() > 1 {
+            meta["microbatch_rows"] = json!(self.microbatch_rows);
+        }
         if let Some(config) = self.muon {
             meta["name"] = json!("Muon");
             meta["muon"] = json!(config);
@@ -181,6 +192,27 @@ mod tests {
         assert!(
             parse(&["--optimizer", "muon"])?
                 .check_resume(&mut legacy.clone())
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn microbatch_width_is_nonzero_and_part_of_resume_contract() -> Result<()> {
+        assert!(parse(&["--microbatch-rows", "0"]).is_err());
+        let default = parse(&[])?;
+        assert_eq!(default.microbatch_rows.get(), 1);
+        let mut legacy = default.metadata();
+        parse(&["--microbatch-rows", "1"])?.check_resume(&mut legacy)?;
+        let batched = parse(&["--microbatch-rows", "3"])?;
+        assert!(batched.check_resume(&mut legacy).is_err());
+        let mut saved = batched.metadata();
+        assert_eq!(saved["microbatch_rows"], 3);
+        batched.check_resume(&mut saved)?;
+        assert!(default.check_resume(&mut saved).is_err());
+        assert!(
+            parse(&["--microbatch-rows", "2"])?
+                .check_resume(&mut saved)
                 .is_err()
         );
         Ok(())

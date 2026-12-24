@@ -1,10 +1,12 @@
 //! Offline interchange check, bounded CUDA training and reference generation.
 #[cfg(any(feature = "cuda", test))]
+mod batch;
+#[cfg(any(feature = "cuda", test))]
 mod checkpoint;
 mod dataset;
 mod generate;
 mod grpo;
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", test))]
 mod metrics;
 #[cfg(any(feature = "cuda", test))]
 mod optimizer;

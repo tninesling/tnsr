@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const PAD: u32 = 256;
+pub(super) const PAD: u32 = 256;
 const BOS: u32 = 257;
 const EOS: u32 = 258;
 const BASE: usize = 268;

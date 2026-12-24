@@ -1,5 +1,6 @@
 use super::{
     Preset, State,
+    batch::microbatches,
     checkpoint::{restore, save},
     dataset::{Dataset, Row, split_hash},
     load,
@@ -83,7 +84,6 @@ pub struct Options {
     metrics: Option<PathBuf>,
 }
 
-const FIM_PREFIX: u32 = 261;
 const DEFAULT_PEAK: f32 = 3e-4;
 
 struct Schedule {
@@ -289,11 +289,12 @@ pub fn run(args: Options) -> Result<()> {
         "validation groups must be nonempty and evenly divide the validation rows"
     );
     let mut report = args.metrics.map(fs::File::create_new).transpose()?;
-    let input = |name| IndexTensor::input(name, vec![1, s]);
+    let width = optimizer.microbatch_rows;
+    let input = |name| IndexTensor::input(name, vec![width.get(), s]);
     let loss = model.weighted_loss(
         input("tokens"),
         input("targets"),
-        TensorExpr::input("weights", vec![1, s]),
+        TensorExpr::input("weights", vec![width.get(), s]),
         ValueDType::BF16,
     )?;
     let mut graph = TensorGraph::new();
@@ -341,18 +342,21 @@ pub fn run(args: Options) -> Result<()> {
         ensure!(total > 0, "no supervised targets");
         adam.begin_step()?;
         let mut metrics = Metrics::default();
-        for row in batch {
-            for (tokens, targets, weights) in row.segments(total) {
-                let infill = tokens.contains(&FIM_PREFIX);
-                let targets_in_segment = weights.iter().filter(|&&x| x > 0.).count() as u64;
-                adam.accumulate_mixed(
-                    exec,
-                    &graph,
-                    HashMap::from([("weights".into(), weights)]),
-                    HashMap::from([("tokens".into(), tokens), ("targets".into(), targets)]),
-                )?;
-                metrics.add(infill, s, targets_in_segment, exec.read(output)?[0], total);
-            }
+        for mb in microbatches(batch, width, total) {
+            let positions = mb.tokens.len();
+            adam.accumulate_mixed(
+                exec,
+                &graph,
+                HashMap::from([("weights".into(), mb.weights)]),
+                HashMap::from([("tokens".into(), mb.tokens), ("targets".into(), mb.targets)]),
+            )?;
+            metrics.add(
+                mb.infill,
+                positions,
+                mb.supervised,
+                exec.read(output)?[0],
+                total,
+            );
         }
         ensure!(metrics.loss().is_finite(), "nonfinite loss");
         Ok(metrics)

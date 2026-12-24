@@ -6,6 +6,7 @@ import re
 import subprocess
 import time
 
+from ..checkpoints import model_digest
 from ..contracts import digest, require
 
 DEFAULT = Path(__file__).with_name("pilot.json")
@@ -64,7 +65,7 @@ def run(day, root, recipe, arm):
            "--validation-group-rows", str(conf["group_rows"]),
            "--cooldown-percent", str(recipe["cooldown_percent"]), "--metrics",out/"metrics.jsonl"]
     run_info = dict(recipe=recipe, arm=arm, start=time.time(), argv=list(map(str,cmd)),
-                    weights=digest(base/"model/weights.f32"), trainer=digest(root/"trainer"),
+                    weights=model_digest(base), trainer=digest(root/"trainer"),
                     dataset=digest(data/"dataset.json"))
     (out/"run.json").write_text(json.dumps(run_info,indent=2))
     print("Starting", arm, flush=True)

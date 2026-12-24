@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 
 from ..contracts import digest, require
+from .checkpoint import weights
 from .curriculum import TRAIN_PAIRS
 from .overnight import gpu_guard, read
 from .problems import tasks
@@ -13,7 +14,7 @@ from .problems import tasks
 def collect(root, checkpoint, tokenizer, decoder, step):
     allowed = {t["id"]: t["family"] for t in list(tasks("train"))[12*TRAIN_PAIRS:]}
     groups = {}
-    model = digest(checkpoint/"model/weights.f32")
+    model = digest(weights(checkpoint))
     for level in (1, 2):
         batch = root/f"policy-{step}-{level}"
         report = read(batch/"report.json")
@@ -47,7 +48,7 @@ def trial(night, trainer, decoder, step):
     subprocess.run([trainer, "grpo", parent, tok, path, out, "--lr", "1e-6",
                     "--epochs", "2", "--cuda"], check=True)
     state = read(out/"state.json")
-    require(state["schedule"]["parent_weights_sha256"] == digest(parent/"model/weights.f32")
+    require(state["schedule"]["parent_weights_sha256"] == digest(weights(parent))
             and state["dataset_sha256"] == digest(path), "wrong parent or batch")
 
 

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 
+from ..checkpoints import model_digest
 from ..contracts import SPECIAL, Tokenizer, digest, require
 
 PAIRS = (
@@ -55,7 +56,7 @@ def probe(root, checkpoint):
         summary[group] = dict(correct=sum(e["correct"] for e in rows), n=len(rows),
                               both=sum(a["correct"] and b["correct"]
                                        for a,b in zip(rows[::2],rows[1::2],strict=True)))
-    out = dict(summary=summary,examples=examples,weights=digest(checkpoint/"model/weights.f32"),
+    out = dict(summary=summary,examples=examples,weights=model_digest(checkpoint),
                decoder=digest(root/"language_cpu"))
     print(checkpoint,summary,flush=True)
     with (checkpoint/"agreement.json").open("x") as f:

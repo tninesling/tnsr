@@ -81,6 +81,28 @@ impl TensorView {
         Ok(self.words().map(f32::from_le_bytes).collect())
     }
 
+    /// Explicit inference-only promotion. Native training never calls this.
+    pub fn promote_f32(&self) -> Result<Vec<f32>> {
+        match self.dtype {
+            Dtype::F32 => self.to_f32(),
+            Dtype::F16 => Ok(self
+                .data()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| half::f16::from_le_bytes(*p).to_f32())
+                .collect()),
+            Dtype::BF16 => Ok(self
+                .data()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| half::bf16::from_le_bytes(*p).to_f32())
+                .collect()),
+            _ => anyhow::bail!("expected floating tensor"),
+        }
+    }
+
     pub fn to_u32(&self) -> Result<Vec<u32>> {
         ensure!(self.dtype == Dtype::U32, "expected U32, got {}", self.dtype);
         Ok(self.words().map(u32::from_le_bytes).collect())
@@ -107,7 +129,7 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Decode the dense FP32/U32 subset, retaining the original payload bytes.
+/// Decode the dense FP32/U32/FP16/BF16 subset, retaining the original payload bytes.
 pub fn decode(bytes: Vec<u8>) -> Result<TensorMap> {
     let (prefix, rest) = bytes
         .split_first_chunk::<8>()
@@ -133,7 +155,10 @@ pub fn decode(bytes: Vec<u8>) -> Result<TensorMap> {
     for (name, info) in metadata.tensors() {
         validate_name(&name)?;
         ensure!(
-            matches!(info.dtype, Dtype::F32 | Dtype::U32),
+            matches!(
+                info.dtype,
+                Dtype::F32 | Dtype::U32 | Dtype::BF16 | Dtype::F16
+            ),
             "{name}: unsupported dtype {}",
             info.dtype
         );

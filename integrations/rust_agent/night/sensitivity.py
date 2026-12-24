@@ -2,6 +2,7 @@
 import argparse
 from pathlib import Path
 
+from ..checkpoints import model_digest
 from ..contracts import digest, require
 from ..evaluation.runner import Checker
 from .build import read_tasks
@@ -65,7 +66,7 @@ def measure(root):
                              stopped=n<t["max_new_tokens"]))
         publish(target, dict(scores=summarize(rows), rows=rows, selected=selected,
                              decoder_sha256=digest(root/"eval_cpu"),
-                             model_sha256=digest(cp / "model/weights.f32")))
+                             model_sha256=model_digest(cp)))
         print(key, summarize(rows)["all"], flush=True)
 
 

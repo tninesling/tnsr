@@ -10,6 +10,7 @@ import time
 
 from ..apollo.eval_loss import score
 from ..apollo.eval_score import load_tasks
+from ..checkpoints import model_layout
 from ..contracts import Tokenizer, digest, require
 from ..evaluation.harness import render
 from ..rl import contrast
@@ -149,7 +150,7 @@ def results(plan, model, stage, checkpoint):
     spec = plan["stages"][stage]
     metrics = checkpoint.parent.with_suffix(".jsonl")
     state = read(checkpoint/"state.json")
-    manifest = read(checkpoint/"model/manifest.json")
+    manifest = model_layout(checkpoint)
     layers, repeats, count = ARMS[model]
     loop = dict(start=2, end=6, repeats=repeats) if repeats != 1 else None
     require(manifest["config"]["layers"] == layers and manifest["config"].get("layer_loop") == loop

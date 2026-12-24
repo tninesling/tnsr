@@ -89,6 +89,8 @@ class InstructionDataTest(unittest.TestCase):
                 patch.object(long_score, "predictions") as predict, redirect_stdout(StringIO()):
             predict.side_effect = lambda day, cp, rows: ((row, "", 0) for row in rows)
             root = Path(temp)
+            (root / "model").mkdir()
+            (root / "model/weights.f32").write_bytes(b"fixture")
             with self.assertRaisesRegex(ValueError, "test only"):
                 long_score.score(root, root, root, "dev", paired=True)
             long_score.score(root, root, root, "test", paired=True)

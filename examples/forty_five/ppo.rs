@@ -1,5 +1,5 @@
 //! F32 PPO objective and CPU/resident CUDA optimizer orchestration matching forty-five.
-mod checkpoint;
+pub mod checkpoint;
 use super::{Model, Observations, Tensor};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -636,7 +636,7 @@ impl Trainer {
                 };
                 #[cfg(feature = "cuda")]
                 let executor = if settings.mixed_bf16 {
-                    crate::runtime("cpu")?
+                    super::runtime("cpu")?
                 } else if let Some(resident) = &self.resident {
                     let mode = if settings.tree_reductions {
                         tnsr::ptx::PtxReductionMode::DeterministicTree
@@ -652,10 +652,10 @@ impl Trainer {
                     });
                     Runtime::Ptx(executor)
                 } else {
-                    crate::runtime(&self.backend)?
+                    super::runtime(&self.backend)?
                 };
                 #[cfg(not(feature = "cuda"))]
-                let executor = crate::runtime(&self.backend)?;
+                let executor = super::runtime(&self.backend)?;
                 if self.compiled.len() >= 8
                     && let Some(key) = self.compiled.keys().min().copied()
                 {

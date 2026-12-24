@@ -1,6 +1,6 @@
 use super::{
     Preset, State,
-    checkpoint::{restore, save},
+    checkpoint::{resume, save},
     dataset::{Dataset, Row, split_hash},
     load,
     optimizer::OptimizerArgs,
@@ -176,8 +176,8 @@ pub fn run(args: Options) -> Result<()> {
     config.parameter_count()?;
     args.activation.validate(config.effective_layers()?)?;
     let mut rows = data.iter("train");
-    let (mut state, model) = if let Some(path) = &args.resume {
-        let (mut st, model) = load(path)?;
+    let (mut state, model, moments) = if let Some(path) = &args.resume {
+        let (mut st, model, moments) = resume(path)?;
         normalize_saved_peak(&mut st.schedule);
         optimizer.check_resume(&mut st.optimizer)?;
         ensure!(
@@ -203,7 +203,7 @@ pub fn run(args: Options) -> Result<()> {
             st.valid_tokens == valid && st.padded_positions == padded,
             "cursor counters disagree"
         );
-        (st, model)
+        (st, model, Some(moments))
     } else {
         let model = if let Some(path) = &args.init_from {
             let (st, model) = load(path)?;
@@ -235,6 +235,7 @@ pub fn run(args: Options) -> Result<()> {
                 optimizer: optimizer.metadata(),
             },
             model,
+            None,
         )
     };
     ensure!(
@@ -276,8 +277,8 @@ pub fn run(args: Options) -> Result<()> {
     let width = optimizer.microbatch_rows;
     let mut adam = optimizer.create(&model, schedule.peak())?;
     adam.set_update_batch_size(8)?;
-    if let Some(path) = &args.resume {
-        restore(path, state.step, &model, &mut adam)?;
+    if let Some(moments) = moments {
+        moments.restore(state.step, &mut adam)?;
     }
     adam.begin_step()?;
     let mut plans = execution::Plans::new(

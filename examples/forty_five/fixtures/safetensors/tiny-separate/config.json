@@ -1,0 +1,1 @@
+{"num_phases":6,"phase_embed_dim":4,"token_dim":8,"token_heads":2,"token_layers":1,"token_max_tokens":16,"token_type_vocab_size":6,"token_vocab_size":64,"use_card_conditioned_actions":true,"use_phase_heads":true,"use_privileged_critic":false,"use_rope":false,"use_separate_critic":true,"use_swiglu":true}

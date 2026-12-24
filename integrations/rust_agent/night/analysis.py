@@ -2,6 +2,7 @@
 from collections import Counter
 from pathlib import Path
 
+from ..checkpoints import model_digest
 from ..contracts import digest, require
 from .build import read_tasks
 from .run import read, publish
@@ -17,7 +18,7 @@ def measurement(root, cp, split):
     tasks = read_tasks(root, split)
     require(scores == summarize(rows) and len(rows) == len(tasks), "invalid summary")
     require(data["decoder_sha256"] == digest(root / "eval_cpu"), "decoder changed")
-    require(data["model_sha256"] == digest(cp / "model/weights.f32"), "weights changed")
+    require(data["model_sha256"] == model_digest(cp), "weights changed")
     for row, task in zip(rows, tasks):
         require((row["id"], row["kind"]) == (task["id"], task["kind"]) and
                 row["exact"] == (row["generated"] == task["answer"])
@@ -102,7 +103,7 @@ def collect(root):
         for s, tasks in trials.items():
             result = read(root / "sensitivity" / (s+".json"))
             require(result["selected"] == primary["path"] and
-                    result["model_sha256"] == digest(chosen/"model/weights.f32") and
+                    result["model_sha256"] == model_digest(chosen) and
                     result["decoder_sha256"] == digest(root/"eval_cpu") and
                     [r["id"] for r in result["rows"]] == [t["id"] for t in tasks] and
                     result["scores"] == summarize(result["rows"]), "changed diagnostic")

@@ -5,15 +5,18 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 use tnsr::{parameters::NamedParameters, tensor::Parameter};
+use tnsr_io::{Bundle, Identity, Snapshot, TensorView};
 use tnsr_lm::Decoder as RotaryDecoder;
+
+type Moment<'a> = (&'a Parameter<f32>, Vec<f32>, Vec<f32>);
 
 #[derive(Default)]
 pub(super) struct Resume<'a> {
     pub step: usize,
-    pub moments: Vec<(&'a Parameter<f32>, Vec<f32>, Vec<f32>)>,
+    pub moments: Vec<Moment<'a>>,
 }
 
-fn checksums(path: &Path) -> Result<Value> {
+pub(super) fn checksums(path: &Path) -> Result<Value> {
     let mut files = serde_json::Map::new();
     for file in [
         "state.json",
@@ -27,16 +30,135 @@ fn checksums(path: &Path) -> Result<Value> {
     Ok(Value::Object(files))
 }
 
-/// Return the verified file set. A worker also compares this against
-/// the exact set it published, even if the coordinator renamed the round.
-pub(super) fn verify(path: &Path) -> Result<Value> {
+fn verify_legacy(path: &Path) -> Result<Value> {
     let saved: Value =
         serde_json::from_slice(&fs::read(path.join("grpo.json")).context("read GRPO checksums")?)?;
+    // The legacy checksum covers fixed paths. Never follow a manifest to
+    // another file whose contents were not part of that checksum.
+    for name in ["model/manifest.json", "optimizer/manifest.json"] {
+        let manifest: Value = serde_json::from_slice(&fs::read(path.join(name))?)?;
+        ensure!(
+            manifest["data_file"] == "weights.f32",
+            "unverified GRPO data path"
+        );
+    }
     ensure!(
         saved == checksums(path)?,
         "GRPO checkpoint checksum mismatch"
     );
     Ok(saved)
+}
+
+/// The worker accepts a renamed generation, never a different valid parent.
+pub(super) fn verify(path: &Path) -> Result<Identity> {
+    let (_, identity) = Bundle::open_with_identity(path)?;
+    Ok(identity)
+}
+
+pub(super) struct Parent {
+    pub state: State,
+    pub model: RotaryDecoder,
+    pub optimizer: Option<Snapshot>,
+    pub model_hash: String,
+}
+
+/// Read the verified state and optimizer together, before the first update.
+pub(super) fn read_parent(path: &Path) -> Result<Parent> {
+    let (state, model, optimizer, model_hash) = if tnsr_io::is_bundle(path)? {
+        let (bundle, id) = Bundle::open_with_identity(path)?;
+        let (state, model) = super::super::load_bundle(&bundle)?;
+        let optimizer = if bundle.application == "rust-grpo" {
+            bundle.optimizer
+        } else {
+            None
+        };
+        (state, model, optimizer, id.model_sha256)
+    } else {
+        let persistent = path.join("grpo.json").try_exists()?;
+        let before = persistent.then(|| verify_legacy(path)).transpose()?;
+        let (state, model) = super::super::load_legacy(path)?;
+        let (optimizer, hash) = if let Some(checksums) = before {
+            ensure!(
+                state.schedule["name"] == "grpo",
+                "inconsistent GRPO checkpoint metadata"
+            );
+            let (archive, config) = NamedParameters::load(path.join("optimizer"))?;
+            ensure!(
+                config == json!({"step":state.step}),
+                "GRPO optimizer step mismatch"
+            );
+            ensure!(
+                verify_legacy(path)? == checksums,
+                "GRPO checkpoint changed during read"
+            );
+            let hash = checksums["model/weights.f32"]
+                .as_str()
+                .context("missing GRPO policy digest")?;
+            (Some(Snapshot::capture(&archive)?), hash.to_owned())
+        } else {
+            ensure!(
+                state.schedule["name"] != "grpo" || !path.join("optimizer").try_exists()?,
+                "missing GRPO checksums"
+            );
+            (None, dataset::sha256(&path.join("model/weights.f32"))?)
+        };
+        (state, model, optimizer, hash)
+    };
+    if state.schedule["name"] == "grpo" {
+        let cuda = state.optimizer["cuda"]
+            .as_bool()
+            .context("missing GRPO backend")?;
+        ensure!(
+            state.optimizer == settings(cuda, optimizer.is_some()),
+            "inconsistent GRPO optimizer metadata"
+        );
+        let schedule = &state.schedule;
+        let lr: f32 = serde_json::from_value(schedule["lr"].clone())?;
+        let clip: f32 = serde_json::from_value(schedule["clip"].clone())?;
+        let beta: f32 = serde_json::from_value(schedule["beta"].clone())?;
+        ensure!(
+            lr.is_finite()
+                && lr > 0.
+                && clip > 0.
+                && clip < 1.
+                && beta.is_finite()
+                && beta >= 0.
+                && schedule["parent_step"].as_u64().is_some_and(|n| n > 0)
+                && schedule["parent_weights_sha256"].as_str().is_some_and(
+                    |hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                )
+                && i32::try_from(state.step).is_ok(),
+            "invalid GRPO schedule"
+        );
+    } else {
+        ensure!(
+            state.optimizer.get("grpo_version").is_none(),
+            "inconsistent GRPO checkpoint metadata"
+        );
+    }
+    Ok(Parent {
+        state,
+        model,
+        optimizer,
+        model_hash,
+    })
+}
+
+/// Convert only a legacy GRPO generation. Supervised Adam state cannot initialize GRPO.
+pub fn import_grpo(path: &Path) -> Result<Bundle> {
+    ensure!(
+        !tnsr_io::is_bundle(path)?,
+        "expected legacy GRPO checkpoint"
+    );
+    let parent = read_parent(path)?;
+    ensure!(
+        parent.state.schedule["name"] == "grpo",
+        "not a GRPO checkpoint"
+    );
+    if let Some(archive) = &parent.optimizer {
+        moments(&parent.model, archive)?;
+    }
+    bundle(&parent.model, &parent.state, parent.optimizer)
 }
 
 pub(super) fn settings(cuda: bool, persistent: bool) -> Value {
@@ -53,25 +175,15 @@ pub(super) fn resume<'a>(
     parent: &State,
     args: &Options,
     cuda: bool,
+    optimizer: Option<Snapshot>,
 ) -> Result<Resume<'a>> {
-    if !args.persistent {
-        return Ok(Resume::default());
-    }
-    let path = &args.checkpoint;
-    let marker = path.join("grpo.json");
-    if parent.schedule["name"] != "grpo" {
-        // The supervised optimizer (even when present) never initializes GRPO.
-        ensure!(
-            !marker.try_exists()? && parent.optimizer.get("grpo_version").is_none(),
-            "inconsistent GRPO checkpoint metadata"
-        );
+    if !args.persistent || parent.schedule["name"] != "grpo" {
         return Ok(Resume::default());
     }
     ensure!(
         parent.optimizer == settings(cuda, true),
         "GRPO resume requires persistent Adam state from the same backend"
     );
-    verify(path)?;
     for (name, expected) in [("lr", args.lr), ("clip", args.clip), ("beta", args.beta)] {
         // The session settings use f32 precision even when encoded as JSON doubles.
         ensure!(
@@ -79,29 +191,52 @@ pub(super) fn resume<'a>(
             "GRPO {name} changed during resume"
         );
     }
-    let (archive, config) = NamedParameters::load(path.join("optimizer"))?;
+    let archive = optimizer.context("missing persistent GRPO optimizer")?;
+    Ok(Resume {
+        step: parent.step,
+        moments: moments(model, &archive)?,
+    })
+}
+
+fn moments<'a>(model: &'a RotaryDecoder, archive: &Snapshot) -> Result<Vec<Moment<'a>>> {
     ensure!(
-        config == json!({"step":parent.step})
-            && archive.iter().count() == 2 * model.parameters().iter().count(),
+        archive.layout.aliases.is_empty()
+            && archive.tensors.len() == 2 * model.parameters().iter().count(),
         "incompatible GRPO optimizer archive"
     );
     let mut moments = Vec::new();
     for (name, entry) in model.parameters().iter() {
         let p = &entry.parameter;
-        let values = |key| archive.get(&format!("{key}.{name}"), p.shape())?.values();
-        moments.push((p, values("first")?, values("second")?));
+        let values = |key| -> Result<Vec<f32>> {
+            let key = format!("{key}.{name}");
+            let view = archive
+                .tensors
+                .get(&key)
+                .with_context(|| format!("missing {key}"))?;
+            ensure!(
+                view.shape() == p.shape() && archive.layout.groups.get(&key) == Some(&entry.group),
+                "invalid GRPO moment shape or group for {key}"
+            );
+            view.to_f32()
+        };
+        let second = values("second")?;
+        ensure!(
+            second.iter().all(|&v| v >= 0.),
+            "negative Adam variance for {name}"
+        );
+        moments.push((p, values("first")?, second));
     }
-    Ok(Resume {
-        step: parent.step,
-        moments,
-    })
+    Ok(moments)
 }
 
 pub(super) fn snapshot(
     model: &RotaryDecoder,
     mut read: impl FnMut(usize) -> Result<(Vec<f32>, Vec<f32>)>,
-) -> Result<NamedParameters> {
-    let mut archive = NamedParameters::default();
+) -> Result<Snapshot> {
+    let mut archive = Snapshot {
+        tensors: Default::default(),
+        layout: Default::default(),
+    };
     for (name, entry) in model.parameters().iter() {
         let (first, second) = read(entry.parameter.id())?;
         ensure!(
@@ -109,48 +244,33 @@ pub(super) fn snapshot(
             "negative Adam variance for {name}"
         );
         for (key, values) in [("first", first), ("second", second)] {
-            archive.insert(
-                format!("{key}.{name}"),
-                values,
-                entry.parameter.shape().clone(),
-                entry.group.clone(),
-            )?;
+            let name = format!("{key}.{name}");
+            let view = TensorView::from_f32(entry.parameter.shape().clone(), &values)?;
+            archive
+                .layout
+                .groups
+                .insert(name.clone(), entry.group.clone());
+            archive.tensors.insert(name, view);
         }
     }
     Ok(archive)
+}
+
+fn bundle(model: &RotaryDecoder, state: &State, optimizer: Option<Snapshot>) -> Result<Bundle> {
+    Ok(Bundle {
+        application: "rust-grpo".into(),
+        model: Snapshot::capture(model.parameters())?,
+        config: serde_json::to_value(model.config())?,
+        state: Some(serde_json::to_value(state)?),
+        optimizer,
+    })
 }
 
 pub(super) fn publish(
     path: &Path,
     model: &RotaryDecoder,
     state: &State,
-    moments: Option<NamedParameters>,
-) -> Result<Option<Value>> {
-    let tmp = path.with_extension(format!(
-        "tmp-{}-{}",
-        std::process::id(),
-        rand::random::<u64>()
-    ));
-    fs::create_dir(&tmp)?;
-    let result = (|| {
-        model
-            .parameters()
-            .save(tmp.join("model"), serde_json::to_value(model.config())?)?;
-        fs::write(tmp.join("state.json"), serde_json::to_vec_pretty(state)?)?;
-        let mut published = None;
-        if let Some(archive) = moments {
-            archive.save(tmp.join("optimizer"), json!({"step": state.step}))?;
-            let identity = checksums(&tmp)?;
-            fs::write(tmp.join("grpo.json"), serde_json::to_vec_pretty(&identity)?)?;
-            published = Some(identity);
-        }
-        ensure!(!path.try_exists()?, "output already exists");
-        fs::rename(&tmp, path)?;
-        Ok(published)
-    })();
-    if result.is_err() {
-        // This process created the unique staging directory above.
-        let _ = fs::remove_dir_all(&tmp);
-    }
-    result
+    optimizer: Option<Snapshot>,
+) -> Result<Identity> {
+    bundle(model, state, optimizer)?.publish_with_identity(path)
 }

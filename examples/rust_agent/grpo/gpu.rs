@@ -2,7 +2,6 @@ use super::{Batch, Graph, Options, Resume, graph, persistent, profile};
 use anyhow::{Context, Result, ensure};
 use serde_json::json;
 use tnsr::{
-    parameters::NamedParameters,
     ptx::{
         mixed::{MixedExecutor, MixedOptions},
         resident::{AdamGroup, AdamMoments, ResidentAdam},
@@ -59,7 +58,7 @@ impl Session {
         model: &RotaryDecoder,
         batch: &Batch,
         args: &Options,
-    ) -> Result<(usize, Option<NamedParameters>, bool)> {
+    ) -> Result<(usize, Option<tnsr_io::Snapshot>, bool)> {
         let width = batch.width.next_multiple_of(64);
         ensure!(
             width <= model.config().max_sequence,

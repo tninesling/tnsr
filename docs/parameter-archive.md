@@ -1,6 +1,6 @@
 # Named parameter archives
 
-This describes the current format. For the planned transition, see the
+This describes the legacy format retained for recovery. New application checkpoints use the
 [Safetensors checkpoint migration](safetensors-migration.md).
 
 `parameters::NamedParameters` stores f32 parameters under stable names and group

@@ -11,8 +11,13 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import sys
 
 import numpy as np
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import tnsr_bundle
 
 
 CHUNK_ELEMENTS = 262144
@@ -94,15 +99,15 @@ def _records(value):
         names.append(name)
         result.append(dict(record))
         cursor += count
-    if names != sorted(set(names)):
-        raise ValueError("tensor names must be sorted and unique")
+    if len(names) != len(set(names)):
+        raise ValueError("tensor names must be unique")
     return result, cursor
 
 
-def _mapped(path, elements):
-    if path.stat().st_size != elements * 4:
+def _mapped(path, elements, offset=0):
+    if path.stat().st_size != offset + elements * 4:
         raise ValueError(f"tensor file extent mismatch: {path}")
-    return np.memmap(path, dtype="<f4", mode="r", shape=(elements,))
+    return np.memmap(path, dtype="<f4", mode="r", shape=(elements,), offset=offset)
 
 
 def _qualification(directory, config, records, elements):
@@ -179,16 +184,18 @@ def _hash(path):
 
 def run_validation(archive, native, reference, output):
     archive, native, reference, output = map(Path, (archive, native, reference, output))
-    manifest = _json(archive / "manifest.json")
+    manifest = tnsr_bundle.benchmark_archive(archive)
     if manifest.get("version") != 1 or isinstance(manifest.get("version"), bool) or manifest.get("dtype") != "f32-le":
         raise ValueError("unsupported archive version/dtype")
     config = _config(manifest.get("config"))
     records, elements = _records(manifest.get("tensors"))
     initial_path = _filename(archive, manifest.get("data_file"))
-    initial = _mapped(initial_path, elements)
+    initial = _mapped(initial_path, elements, manifest.get("header_bytes", 0))
     nm, ng, nw, native_paths = _qualification(native, config, records, elements)
     rm, rg, rw, reference_paths = _qualification(reference, config, records, elements)
-    paths = [archive / "manifest.json", initial_path, native / "qualification.json",
+    metadata = (["checkpoint.json", "checkpoint.sha256", "config.json"]
+                if "header_bytes" in manifest else ["manifest.json"])
+    paths = [*(archive / k for k in metadata), initial_path, native / "qualification.json",
              reference / "qualification.json", *native_paths, *reference_paths]
     if output.resolve() in {path.resolve() for path in paths}:
         raise ValueError("validation output cannot overwrite an input artifact")
@@ -205,9 +212,10 @@ def run_validation(archive, native, reference, output):
         first, end = record["offset"], record["offset"] + record["count"]
         for start in range(first, end, CHUNK_ELEMENTS):
             stop = min(start + CHUNK_ELEMENTS, end)
-            original, native_grad, reference_grad, native_weight, reference_weight = [
-                np.asarray(values[start:stop], dtype=np.float64)
-                for values in [initial, ng, rg, nw, rw]
+            shift = manifest.get("offsets", {}).get(record["name"], first) - first
+            original = np.asarray(initial[start + shift:stop + shift], dtype=np.float64)
+            native_grad, reference_grad, native_weight, reference_weight = [
+                np.asarray(values[start:stop], dtype=np.float64) for values in [ng, rg, nw, rw]
             ]
             if not np.isfinite(original).all():
                 raise ValueError(f"nonfinite initial fixture weights: {record['name']}")

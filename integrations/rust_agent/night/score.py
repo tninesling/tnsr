@@ -8,6 +8,7 @@ import select
 import subprocess
 import time
 
+from ..checkpoints import model_digest
 from ..contracts import Tokenizer, digest, require
 from ..evaluation.harness import decode, render
 from ..evaluation.runner import Checker
@@ -108,7 +109,7 @@ def score(root, checkpoint, split="dev"):
                          exact=edit == task["answer"]))
     result = dict(checkpoint=str(checkpoint), split=split, decoder_sha256=digest(root / "eval_cpu"),
                   task_sha256=digest(root / (split+".jsonl")), state_sha256=digest(checkpoint / "state.json"),
-                  model_sha256=digest(checkpoint / "model/weights.f32"), seconds=time.monotonic()-started,
+                  model_sha256=model_digest(checkpoint), seconds=time.monotonic()-started,
                   scores=summarize(rows), rows=rows)
     temp = target.with_suffix(".tmp")
     temp.write_text(json.dumps(result, indent=2))

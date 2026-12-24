@@ -3,6 +3,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from ..checkpoints import model_digest
 from ..contracts import digest, require
 from .evaluate import check
 from .run import load
@@ -12,7 +13,7 @@ def final(day, root):
     cp = root/(root/"SELECTED").read_text().strip()
     winner = load(root/"results.json")["selected"]
     require(str(cp.relative_to(root))==f'{winner["arm"]}/step-{winner["step"]}'
-            and winner["model"]==digest(cp/"model/weights.f32"),"selection changed")
+            and winner["model"]==model_digest(cp),"selection changed")
     splits = ("test","fresh","challenge","transfer")
     with ThreadPoolExecutor(max_workers=3) as pool:
         jobs = [pool.submit(check,day,cp,s) for s in splits]

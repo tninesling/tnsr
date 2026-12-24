@@ -1,6 +1,6 @@
 """Run a tiny disposable CUDA restart check with synthetic data only."""
 import argparse
-import array
+import struct
 import json
 import math
 from pathlib import Path
@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 from .evaluation.harness import render
+from .rl.checkpoint import archive, tensors
 from .contracts import ROUTER_SPLIT, SPECIAL, Tokenizer, digest, require, validate_row
 
 
@@ -40,6 +41,29 @@ def synthetic(root):
     (root / "dataset.json").write_text(json.dumps(obj), encoding="utf-8")
 
 
+def compare_restart(left, right):
+    # The optimizer checksum (and consequently the bundle identity) can differ
+    # within the existing CUDA tolerance. Still verify both descriptors in full.
+    reference, resumed = archive(left), archive(right)
+    for part in ("model.safetensors", "state.json", "config.json"):
+        require(reference[part] == resumed[part], f"restart changed {part}")
+    descriptors = []
+    for path in (left, right):
+        desc = json.loads((path / "checkpoint.json").read_bytes())
+        require(desc["application"] == "rust-lm" and desc["kind"] == "training",
+                "expected complete Rust LM training checkpoint")
+        del desc["files"]["optimizer.safetensors"]["sha256"]
+        descriptors.append(desc)
+    require(descriptors[0] == descriptors[1], "restart changed training layout")
+    (header, a), (other, b) = (tensors(p / "optimizer.safetensors") for p in (left, right))
+    require(header == other and all(t["dtype"] == "F32" for t in header.values()),
+            "unexpected Adam moment layout")
+    errors = [abs(x-y) for (x,), (y,) in zip(struct.iter_unpack("<f", a),
+                                             struct.iter_unpack("<f", b), strict=True) if x != y]
+    require(all(math.isfinite(e) and e <= 1e-9 for e in errors), "optimizer drift")
+    print(f"Adam moments differing={len(errors)} max_abs={max(errors, default=0):.3g}")
+
+
 def qualify(binary, root):
     synthetic(root)
 
@@ -54,7 +78,7 @@ def qualify(binary, root):
     print(run("inspect", root), end="")
     full, restart = root / "full", root / "restart"
     train = ["train", root, full, "--steps", "2", "--rows-per-update", "2", "--interval", "1"]
-    original = run(*train)
+    original = run(*train, "--async-checkpoint")
     print(original, end="")
     resume = ["train", root, restart, "--steps", "1", "--rows-per-update", "2",
               "--resume", full / "step-1"]
@@ -66,16 +90,7 @@ def qualify(binary, root):
     require([(r["split"], r["step"], r["causal_targets"]) for r in metrics]
             == [("validation", 1, 4), ("train", 2, 31), ("validation", 2, 4)],
             "wrong validation or training counters")
-    for part in ["model/weights.f32", "optimizer/weights.f32", "state.json",
-                 "model/manifest.json", "optimizer/manifest.json"]:
-        left, right = (directory / "step-2" / part for directory in (full, restart))
-        if digest(left) == digest(right):
-            continue
-        require(part == "optimizer/weights.f32", f"restart changed {part}")
-        a, b = (array.array("f", path.read_bytes()) for path in (left, right))
-        errors = [abs(x-y) for x, y in zip(a, b, strict=True) if x != y]
-        require(all(math.isfinite(e) and e <= 1e-9 for e in errors), "optimizer drift")
-        print(f"Adam moments differing={len(errors)} max_abs={max(errors, default=0):.3g}")
+    compare_restart(full / "step-2", restart / "step-2")
     print("Restart passed with matching weights and Adam moments within 1e-9.")
     task = dict(id="smoke", prompt="Return x", prefix="fn id(x:i32)->i32 {", suffix="}",
                 max_new_tokens=1)

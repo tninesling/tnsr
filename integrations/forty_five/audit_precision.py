@@ -3,6 +3,7 @@ from collections import Counter
 from pathlib import Path
 import argparse
 import hashlib
+from checkpoint_io import weights_path
 import inspect
 import json
 import sys
@@ -79,7 +80,7 @@ def main():
             handle.remove()
     report = dict(source=str(args.source.resolve()), torch_version=torch.__version__,
         gpu=torch.cuda.get_device_name(), separate_critic=model.use_separate_critic,
-        source_sha256=hashlib.sha256((args.source / 'weights.f32' if args.source.is_dir()
+        source_sha256=hashlib.sha256((weights_path(args.source) if args.source.is_dir()
                                      else args.source).read_bytes()).hexdigest(),
         transitions=len(original['actions']), microbatch=3,
         notes='One untimed original PPO update, full/partial microbatches; module/operator metadata only. Phase model_and_backward includes forward, loss, clipping and backward. Empty module scope is outside forward module hooks. No source rewrites or optimizer changes; this is a dtype audit, not a learning or numerical parity gate.',

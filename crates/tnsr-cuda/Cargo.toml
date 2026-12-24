@@ -28,6 +28,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
 [dev-dependencies]
+tnsr-io = { path = "../tnsr-io" }
 tnsr-ptx = { path = "../tnsr-ptx", features = ["test-support"] }
 tnsr-nn = { path = "../tnsr-nn", default-features = false }
 tnsr-tile = { path = "../tnsr-tile", default-features = false, features = ["test-support"] }

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import subprocess
 
+from ..checkpoints import model_digest
 from ..contracts import SPECIAL, Tokenizer, digest, require
 from .run import DEFAULT, config
 import time
@@ -53,7 +54,7 @@ def evaluate(day, root, cp, key):
     answers = list(map(json.loads,subprocess.check_output(cmd,input=data,timeout=120).splitlines()))
     require([r["id"] for r in answers]==[r["id"] for r in requests], "choice mismatch")
     correct = [r["log_probs"][i%2]>r["log_probs"][1-i%2] for i,r in enumerate(answers)]
-    result = dict(correct=sum(correct), n=len(correct),weights=digest(cp/"model/weights.f32"),
+    result = dict(correct=sum(correct), n=len(correct),weights=model_digest(cp),
                   both=sum(a and b for a,b in zip(correct[::2],correct[1::2],strict=True)),
                   items=ITEMS, answers=answers)
     print(key,result["correct"],result["both"],flush=True)

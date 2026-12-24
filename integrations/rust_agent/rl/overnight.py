@@ -12,6 +12,7 @@ from time import sleep
 from ..apollo.eval_loss import score
 from ..apollo.eval_score import load_tasks
 from ..contracts import digest, require
+from .checkpoint import native, weights
 from ..evaluation.runner import Checker
 from .rollouts import run as probe
 
@@ -104,7 +105,7 @@ def prepare(store, night, trainer, decoder, out):
     require(all(os.access(p, os.X_OK) for p in
                 (trainer, decoder, day/"language_cpu", evaluation/"teacher")), "missing binary")
     require(read(foundation/"state.json")["tokenizer_sha256"] == digest(tokenizer)
-            and (foundation/"model/weights.f32").is_file(), "foundation mismatch")
+            and weights(foundation).is_file(), "foundation mismatch")
     check_pilot(night/"pilot", tokenizer)
     Checker(True, 5)
     print(len(load_tasks(day, evaluation)), "Apollo dev tasks", flush=True)
@@ -149,7 +150,8 @@ def main(store, night, trainer, decoder, out, run, resume_focused=None):
         for end in ends[:count]:
             checkpoint = out/"focused"/f"step-{end}"
             require(read(checkpoint/"state.json")["step"] == end
-                    and (checkpoint/"optimizer").is_dir(), "missing checkpoint or optimizer")
+                    and ((checkpoint/"optimizer.safetensors").is_file() if native(checkpoint)
+                         else (checkpoint/"optimizer").is_dir()), "missing checkpoint or optimizer")
             validation(out/f"focused-{end}.jsonl", end, groups, resume_baseline)
         for end in ends[count:]:
             require(not (out/f"focused-{end}.log").exists(), "later attempt exists")

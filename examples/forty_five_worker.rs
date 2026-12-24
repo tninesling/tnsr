@@ -1,27 +1,15 @@
 //! Persistent JSON-lines inference and PPO worker for the real forty-five model.
 mod forty_five;
-use anyhow::{Context, Result, bail, ensure};
-use forty_five::{Model, Observations};
+use anyhow::{Context, Result, ensure};
+use forty_five::{Model, Observations, runtime};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::Path;
 use tnsr::graph::TensorGraph;
 use tnsr::tensor::TensorExpr;
-use tnsr::{Executor, Runtime, SimpleExecutor};
+use tnsr::{Executor, Runtime};
 
-fn runtime(backend: &str) -> Result<Runtime<f32>> {
-    match backend {
-        "cpu" => Ok(Runtime::Cpu(SimpleExecutor::new())),
-        #[cfg(feature = "cuda")]
-        "cuda" => {
-            let mut executor = tnsr::ptx::PtxExecutor::try_new()?;
-            executor.set_matmul_precision(tnsr::tile::MatMulPrecision::StrictF32);
-            Ok(Runtime::Ptx(executor))
-        }
-        _ => bail!("unsupported backend {backend}; compile with --features cuda for GPU execution"),
-    }
-}
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
@@ -37,6 +25,7 @@ enum Request {
     },
     Resume {
         directory: String,
+        settings: Option<forty_five::ppo::Settings>,
     },
     Train {
         batch: Box<forty_five::ppo::Batch>,
@@ -116,14 +105,18 @@ fn run() -> Result<()> {
                     .as_ref()
                     .context("PPO trainer has not initialized")?
                     .checkpoint(&worker.model, Path::new(&directory)),
-                Request::Resume { directory } => {
+                Request::Resume {
+                    directory,
+                    settings,
+                } => {
                     ensure!(worker.trainer.is_none(), "resume requires a fresh worker");
                     let path = Path::new(&directory);
                     ensure!(
                         path.canonicalize()? == Path::new(&args[1]).canonicalize()?,
                         "resume requires the worker's startup checkpoint"
                     );
-                    let (model, trainer) = forty_five::ppo::Trainer::resume(path, &worker.backend)?;
+                    let (model, trainer) =
+                        forty_five::ppo::Trainer::resume(path, &worker.backend, settings.as_ref())?;
                     let status = trainer.checkpoint_status();
                     worker.predictions.clear();
                     worker.model = model;
@@ -157,10 +150,7 @@ fn run() -> Result<()> {
                         !Path::new(&directory).exists(),
                         "checkpoint directory already exists"
                     );
-                    worker.model.parameters.save(
-                        Path::new(&directory),
-                        serde_json::to_value(&worker.model.config)?,
-                    )?;
+                    worker.model.weights()?.publish(Path::new(&directory))?;
                     Ok(serde_json::json!({"saved":directory}))
                 }
             }

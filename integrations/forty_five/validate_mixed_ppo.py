@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+from checkpoint_io import weights_path
 import inspect
 import json
 from pathlib import Path
@@ -57,7 +58,7 @@ def run(args):
     report = dict(source=str(args.source.resolve()), separate_critic=oracle.use_separate_critic,
                   model_source_sha256=hashlib.sha256((args.forty_five_root/'python/forty_five_ai/model.py').read_bytes()).hexdigest(),
                   train_source_sha256=hashlib.sha256((args.forty_five_root/'python/forty_five_ai/train.py').read_bytes()).hexdigest(),
-                  initial_weights_sha256=hashlib.sha256((archive/'weights.f32').read_bytes()).hexdigest(),
+                  initial_weights_sha256=hashlib.sha256((weights_path(archive)).read_bytes()).hexdigest(),
                   settings=settings, transitions=len(native['actions']), steps=[], torch_version=torch.__version__,
                   original_updater_sha256=hashlib.sha256(inspect.getsource(ppo_update).encode()).hexdigest(),
                   worker_sha256=hashlib.sha256(args.worker.read_bytes()).hexdigest(),

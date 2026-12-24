@@ -5,6 +5,8 @@ import math
 from pathlib import Path
 
 from ..baseline import score_prefixes
+from ..checkpoints import parts
+from ..rl.checkpoint import native
 from ..contracts import digest, require
 from ..evaluation.harness import summary
 from .study import read, summarize
@@ -16,6 +18,12 @@ def check_archive(folder, spec, model, seed, step):
             and state["next_row"] == step * spec["rows_per_update"]
             and state["seed"] == seed and state["rows_per_update"] == spec["rows_per_update"]
             and state["tokenizer_sha256"] == spec["tokenizer_sha256"], "wrong run identity")
+    if native(folder):
+        for name, item in parts(folder, training=True).items():
+            n = sum(t["count"] for t in item["tensors"])
+            require(n == (1 if name == "model" else 2) * spec["parameters"][model],
+                    f"wrong element count in {name}")
+        return
     for name, factor in (("model", 1), ("optimizer", 2)):
         manifest = read(folder / name / "manifest.json")
         n = sum(t["count"] for t in manifest["tensors"])

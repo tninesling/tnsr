@@ -6,6 +6,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from ..checkpoints import model_layout
 from ..contracts import digest, require
 from ..loops.study import train, read, evaluate, check_models, load_tasks
 from ..rl.overnight import validation
@@ -80,7 +81,7 @@ def main():
         elapsed, peak = train(argv, out/(name+".log"))
         cp = Path(stage["checkpoint"])
         state = read(cp/"state.json")
-        model = read(cp/"model/manifest.json")
+        model = model_layout(cp)
         require(state["valid_tokens"] == stage["targets"] and state["seed"] == 42 and
                 state["dataset_sha256"] == stage["sha256"] and
                 state["step"] == stage["milestones"][-1] and

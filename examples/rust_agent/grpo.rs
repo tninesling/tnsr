@@ -9,11 +9,14 @@ mod tests;
 #[cfg(feature = "cuda")]
 mod worker;
 
-use super::{State, dataset, load};
+#[cfg(test)]
+use super::load;
+use super::{State, dataset};
 use anyhow::{Context, Result, ensure};
 use batch::Batch;
 use clap::Args;
 use persistent::Resume;
+pub use persistent::import_grpo;
 use serde_json::json;
 use std::{collections::HashMap, path::PathBuf};
 use tnsr::{
@@ -21,7 +24,6 @@ use tnsr::{
     graph::{GradientOptions, TensorGraph, WithGrad},
     nn,
     optimizer::Adam,
-    parameters::NamedParameters,
     tensor::{IndexTensor, TensorExpr, ValueDType},
 };
 use tnsr_lm::Decoder as RotaryDecoder;
@@ -110,7 +112,7 @@ fn cpu(
     batch: &Batch,
     args: &Options,
     resume: Resume<'_>,
-) -> Result<Option<NamedParameters>> {
+) -> Result<Option<tnsr_io::Snapshot>> {
     let (graph, root) = graph(model, batch.width, ValueDType::F32, args)?;
     profile::mark("graph");
     let mut adam = Adam::new(args.lr);
@@ -137,8 +139,13 @@ fn cpu(
             sum.len() == model.parameters().iter().count(),
             "missing decoder gradients"
         );
-        let norm = sum
-            .values()
+        // Reduce in stable model-name order for bit-exact cold restart metrics.
+        let norm = model
+            .parameters()
+            .iter()
+            .map(|(_, p)| sum.get(&p.parameter.id()).context("missing GRPO gradient"))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
             .flatten()
             .map(|&g| f64::from(g).powi(2))
             .sum::<f64>()
@@ -206,19 +213,23 @@ struct Session {
     gpu: Option<gpu::Session>,
     model: RotaryDecoder,
     parent: State,
-    identity: Option<serde_json::Value>,
+    identity: Option<tnsr_io::Identity>,
+    initial_hash: String,
+    initial_optimizer: Option<tnsr_io::Snapshot>,
 }
 
 impl Session {
     fn load(args: &Options) -> Result<Self> {
         ensure!(!args.output.try_exists()?, "output already exists");
-        let (parent, model) = load(&args.checkpoint)?;
+        let initial = persistent::read_parent(&args.checkpoint)?;
         Ok(Self {
             #[cfg(feature = "cuda")]
             gpu: None,
-            model,
-            parent,
+            model: initial.model,
+            parent: initial.state,
             identity: None,
+            initial_hash: initial.model_hash,
+            initial_optimizer: initial.optimizer,
         })
     }
 
@@ -234,12 +245,9 @@ impl Session {
                 &persistent::verify(&args.checkpoint)? == identity,
                 "worker checkpoint is not the previously published policy"
             );
-            identity["model/weights.f32"]
-                .as_str()
-                .context("missing parent model identity")?
-                .to_owned()
+            &identity.model_sha256
         } else {
-            dataset::sha256(&args.checkpoint.join("model/weights.f32"))?
+            &self.initial_hash
         };
         dataset::check_tokenizer(
             &args.tokenizer,
@@ -278,7 +286,13 @@ impl Session {
             // The optimizer already owns this exact checkpoint's moments.
             None
         } else {
-            Some(persistent::resume(model, parent, args, cuda)?)
+            Some(persistent::resume(
+                model,
+                parent,
+                args,
+                cuda,
+                self.initial_optimizer.take(),
+            )?)
         };
         profile::mark("resume");
         if responses == 0 {
@@ -353,7 +367,7 @@ impl Session {
             sequence: parent.sequence,
             seed: parent.seed,
         };
-        self.identity = persistent::publish(&args.output, model, &state, moments)?;
+        self.identity = Some(persistent::publish(&args.output, model, &state, moments)?);
         self.parent = state;
         profile::mark("publish");
         Ok(Some((width, reused)))

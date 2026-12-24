@@ -95,10 +95,14 @@ The worker implements the Forty-Five trainer portion of
 [#47](https://github.com/tninesling/tnsr/issues/47). At a completed rollout
 boundary, use `checkpoint` after the last successful Adam step and any
 `schedule` request. It publishes a fresh directory by rename. The root is a
-regular inference archive. The `optimizer/` archive contains both Adam moments
-under stable tensor names, the common policy/value step count, scheduler
-position, backend and PPO settings. Its metadata uses version 1.
-`checkpoint.sha256` binds both manifests and both tensor files.
+Safetensors bundle. The worker and Python bridge read existing archives and
+write new weights to `model.safetensors` with `config.json`. Training checkpoints
+also contain both Adam moments under stable names in `optimizer.safetensors`.
+Version 1 of `state.json` records the common policy/value step count, scheduler
+position, backend and PPO settings. `checkpoint.sha256` binds the descriptor
+and its payload checksums. Keep auxiliary files outside the bundle.
+An optional `settings` field on `resume` checks the caller’s expected settings
+before restoring either Adam group.
 
 ```python
 saved = worker.request("checkpoint", directory=str(path))

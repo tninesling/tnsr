@@ -1,51 +1,19 @@
-//! Fixture-only PPO migration. The worker keeps its existing write format.
+//! Replay legacy and converted PPO archives in isolated processes.
 use super::*;
 use safetensors::SafeTensors;
 use std::env;
 use std::process::Command;
 use tnsr::training::checkpoint::CheckpointWriter;
-use tnsr_io::{Bundle, Snapshot};
 
-const APPLICATION: &str = "forty-five-ppo";
-
-fn snapshot(model: &Model, trainer: &Trainer) -> Result<Bundle> {
+// Legacy output exists only to supply migration tests with fresh input.
+fn legacy_checkpoint(model: &Model, trainer: &Trainer, path: &Path) -> Result<()> {
     let (optimizer, state) = trainer.optimizer_snapshot(model)?;
-    Ok(Bundle {
-        application: APPLICATION.into(),
-        model: Snapshot::capture(&model.parameters)?,
-        config: serde_json::to_value(&model.config)?,
-        optimizer: Some(Snapshot::capture(&optimizer)?),
-        state: Some(serde_json::to_value(state)?),
-    })
-}
-
-fn restore(bundle: Bundle, backend: &str, settings: &Settings) -> Result<(Model, Trainer)> {
-    let state = bundle.state.context("missing PPO state")?;
-    // Settings has defaults for incoming worker requests. A resume must
-    // explicitly provide every setting, even one matching its default.
-    ensure!(
-        state.get("schedule_update").is_some()
-            && state["settings"] == serde_json::to_value(settings)?,
-        "incomplete or incompatible PPO settings/schedule"
-    );
-    let optimizer = bundle.optimizer.context("missing Adam moments")?;
-    ensure!(
-        bundle.model.layout.aliases.is_empty() && optimizer.layout.aliases.is_empty(),
-        "unexpected tied PPO tensors"
-    );
-    let model = Model {
-        config: serde_json::from_value(bundle.config)?,
-        parameters: bundle.model.load_weights()?,
-        mixed_bf16: false,
-        packed_ffn_rows: None,
-    };
-    model.validate()?;
-    Trainer::restore(
-        model,
-        optimizer.load_weights()?,
-        serde_json::from_value(state)?,
-        backend,
-    )
+    model
+        .parameters
+        .save(path, serde_json::to_value(&model.config)?)?;
+    optimizer.save(path.join("optimizer"), serde_json::to_value(state)?)?;
+    fs::write(path.join("checkpoint.sha256"), checksum(path)?)?;
+    Ok(())
 }
 
 // Export again immediately after restore, then after a real update. The
@@ -63,7 +31,7 @@ fn record(
     let mut export = |step: &str, trainer: &Trainer| -> Result<()> {
         let path = directory.join(step);
         writer.submit(|| {
-            let bundle = snapshot(model, trainer)?;
+            let bundle = trainer.snapshot(model)?;
             Ok(move || bundle.publish(&path))
         })?;
         // Verify against the live trainer before allowing the next mutation.
@@ -123,18 +91,18 @@ fn reject_incompatible(directory: &Path, settings: &Settings) -> Result<()> {
     let original = Bundle::resume(directory, APPLICATION)?;
     let mut changed = settings.clone();
     changed.scheduler_updates += 1;
-    assert!(restore(original.clone(), "cpu", &changed).is_err());
-    assert!(restore(original.clone(), "cuda", settings).is_err());
+    assert!(Trainer::restore(original.clone(), "cpu", Some(&changed)).is_err());
+    assert!(Trainer::restore(original.clone(), "cuda", Some(settings)).is_err());
     let mut invalid = original.clone();
     invalid.state.as_mut().unwrap()["schedule_update"] = json!(settings.scheduler_updates + 1);
-    assert!(restore(invalid, "cpu", settings).is_err());
+    assert!(Trainer::restore(invalid, "cpu", Some(settings)).is_err());
     let mut invalid = original.clone();
     invalid
         .model
         .layout
         .aliases
         .insert("extra".into(), "bid_head.bias".into());
-    assert!(restore(invalid, "cpu", settings).is_err());
+    assert!(Trainer::restore(invalid, "cpu", Some(settings)).is_err());
     let mut invalid = original;
     invalid
         .optimizer
@@ -143,7 +111,7 @@ fn reject_incompatible(directory: &Path, settings: &Settings) -> Result<()> {
         .layout
         .groups
         .insert("first.bid_head.bias".into(), "value".into());
-    assert!(restore(invalid, "cpu", settings).is_err());
+    assert!(Trainer::restore(invalid, "cpu", Some(settings)).is_err());
     Ok(())
 }
 
@@ -156,12 +124,8 @@ fn safetensors_cold_restart_matches_legacy_and_uninterrupted() -> Result<()> {
         let (_, batch, settings) = fixture(&env::var("TNSR_PPO_TEST_FIXTURE")?)?;
         let case = env::var("TNSR_PPO_TEST_CASE")?;
         let (model, mut trainer) = match case.as_str() {
-            "legacy" => Trainer::resume(&root.join("old"), "cpu")?,
-            "converted" => restore(
-                Bundle::resume(&root.join("legacy/two"), APPLICATION)?,
-                "cpu",
-                &settings,
-            )?,
+            "legacy" => Trainer::resume(&root.join("old"), "cpu", Some(&settings))?,
+            "converted" => Trainer::resume(&root.join("imported"), "cpu", Some(&settings))?,
             _ => anyhow::bail!("unexpected restart case"),
         };
         assert!(trainer.compiled.is_empty());
@@ -172,17 +136,27 @@ fn safetensors_cold_restart_matches_legacy_and_uninterrupted() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
         let (source, batch, settings) = fixture(name)?;
-        let model = Model::load(&source)?;
+        let weights = root.join("weights");
+        let converted = import_ppo(&source)?.publish_with_identity(&weights)?;
+        let tracked = source.parent().unwrap().join("safetensors").join(name);
+        assert_eq!(converted, Bundle::open_with_identity(&tracked)?.1);
+        assert!(Trainer::resume(&weights, "cpu", None).is_err());
+        let model = Model::load(&weights)?;
         let mut trainer = Trainer::new(&settings, "cpu".into())?;
         for _ in 0..2 {
             trainer.step(&model, &batch, &settings, false)?;
         }
         trainer.advance_schedule(1)?;
-        trainer.checkpoint(&model, &root.join("old"))?;
+        legacy_checkpoint(&model, &trainer, &root.join("old"))?;
+        import_ppo(&root.join("old"))?.publish(&root.join("imported"))?;
         let reference = root.join("uninterrupted");
         let result = record(&reference, &model, &mut trainer, &batch, &settings)?;
         let count = model.parameters.iter().count();
         reject_incompatible(&reference.join("two"), &settings)?;
+        assert_eq!(
+            fs::read(root.join("imported/checkpoint.sha256"))?,
+            fs::read(reference.join("two/checkpoint.sha256"))?
+        );
         for case in ["legacy", "converted"] {
             let child = Command::new(env::current_exe()?)
                 .arg("--exact")
@@ -224,7 +198,7 @@ fn safetensors_cold_restart_matches_legacy_and_uninterrupted() -> Result<()> {
             result["gradient_norm_before_clip"]
         );
         fs::write(root.join("old/checkpoint.json"), b"corrupt")?;
-        assert!(Trainer::resume(&root.join("old"), "cpu").is_err());
+        assert!(Trainer::resume(&root.join("old"), "cpu", Some(&settings)).is_err());
     }
     Ok(())
 }

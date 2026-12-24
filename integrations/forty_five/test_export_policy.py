@@ -11,6 +11,7 @@ import onnxruntime as ort
 from onnxruntime.quantization import QuantType, quantize_dynamic
 
 from export_policy import export_policy
+from checkpoint_io import load_weights, save_weights
 
 
 FIXTURES = Path(__file__).resolve().parents[2] / "examples/forty_five/fixtures"
@@ -51,6 +52,28 @@ class ExportTests(unittest.TestCase):
                 # A single all-padding state still needs a valid attention key.
                 last = {k: v[-1:] for k, v in self.batch.items()}
                 np.testing.assert_allclose(logits(path, last), self.expected[-1:], atol=2e-5, rtol=0)
+
+    def test_safetensors_conversion_and_corruption(self):
+        for name in ("tiny", "tiny-separate"):
+            path = self.root / name
+            config, arrays, groups = load_weights(FIXTURES / name)
+            save_weights(path, config, arrays, groups)
+            restored, actual, labels = load_weights(path)
+            self.assertEqual((config, groups), (restored, labels))
+            for key, data in arrays.items():
+                self.assertEqual(data.tobytes(), actual[key].tobytes())
+            output = path.with_suffix(".onnx")
+            export_policy(path, output)
+            np.testing.assert_allclose(logits(output, self.batch), self.expected, atol=2e-5, rtol=0)
+            with self.assertRaises(FileExistsError):
+                save_weights(path, config, arrays, groups)
+            with (path / "model.safetensors").open("ab") as stream:
+                stream.write(b"!")
+            with self.assertRaisesRegex(ValueError, "checksum mismatch"):
+                load_weights(path)
+        (self.archive / "checkpoint.json").write_text("{}")
+        with self.assertRaises((ValueError, OSError)):
+            load_weights(self.archive)
 
     def test_vocabulary_expansion_and_training_only_parameters(self):
         # Add one score token initialized from an existing row, as in v10.

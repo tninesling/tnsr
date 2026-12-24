@@ -7,6 +7,8 @@ from pathlib import Path
 import shutil
 import subprocess
 
+from ..checkpoints import parts
+from ..rl.checkpoint import native
 from ..contracts import digest, require
 from .__main__ import arguments, preflight, save, train
 from .gpu import turn
@@ -20,7 +22,11 @@ TESTS = (
 
 def validate_archive(cp):
     """Verify all 80 decoder matrices have one buffer, including packed QKV."""
+    native_parts = parts(cp, training=True) if native(cp) else None
+
     def layout(kind):
+        if native_parts is not None:
+            return {t["name"]: t["count"] for t in native_parts[kind]["tensors"]}
         folder = cp / kind
         manifest = json.loads((folder/"manifest.json").read_bytes())
         sizes = {r["name"]: r["count"] for r in manifest["tensors"]}

@@ -4,6 +4,7 @@ from collections import defaultdict
 import json
 from pathlib import Path
 
+from ..checkpoints import model_digest
 from ..contracts import digest, require
 from ..night.build import read_tasks
 from . import trees
@@ -29,7 +30,7 @@ def check(root, arm, hashes):
     cp = root/arm/"step-17100"
     dataset = root/("sft-"+arm.split("-")[1])
     state = load(cp/"state.json")
-    model = digest(cp/"model/weights.f32")
+    model = model_digest(cp)
     require(state["step"]==17100 and state["next_row"]==273600, "incomplete arm")
     require(state["dataset_sha256"]==digest(dataset/"dataset.json"), "wrong training dataset")
     require(state["tokenizer_sha256"]==digest(root/"tokenizer.json"), "tokenizer changed")

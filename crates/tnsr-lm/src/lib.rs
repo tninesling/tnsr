@@ -1,5 +1,7 @@
 //! Policy and graph construction for the language-model experiments.
 //! The default configuration serializes identically to the original dense decoder.
+mod binding;
+pub use binding::{ModelSpec, WeightBinding};
 mod activation;
 pub use activation::ActivationPolicy;
 mod checkpoint;

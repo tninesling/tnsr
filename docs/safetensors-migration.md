@@ -1,9 +1,41 @@
 # Safetensors checkpoint migration
 
-Implementation plan for milestones 1 and 2 of [local inference and model I/O](inference-and-model-io.md).
-The production writers still produce [named parameter archives](parameter-archive.md).
-The first patch from `1afd4b3` covers the codec and CPU PPO fixtures. All
-conversion and replay in these tests uses temporary directories.
+## Implementation and release status
+
+The [inference plan](inference-and-model-io.md) started at `1afd4b3`.
+New Rust LM, persistent GRPO, Forty-Five PPO, GPT infill, coding-agent
+and transformer benchmark outputs use Safetensors. Existing
+[named archives](parameter-archive.md) remain readable. Keep each new
+generation in its own directory, separate from logs and evaluation files.
+Readers verify the descriptor and its exact payload set before restore.
+External tokenizer files still use the original digest.
+
+The read-only inventory of the original data directory and tracked
+fixtures found 134 original checkpoints totaling 150,308,847,732 bytes.
+A second scan with the hardened converter matched every fingerprint. For
+the 17 links reported by that scan, the 15 directory targets were explicitly
+scanned using their resolved paths. The other two links were a log and a
+JSONL data file. Host paths and individual hashes stay in local reports.
+
+| Original family | Count | Verification performed |
+| --- | ---: | --- |
+| Rust LM | 123 | One real step converted into a disposable directory and compared exactly. CPU tests cover dense conversion and a packed next update with AdamW and mixed Muon. |
+| Forty-Five | 8 | Both tracked tiny models converted. Six other copies were inventoried. The parity tests load the new [weights](../examples/forty_five/fixtures/safetensors) and use the original JSON oracles. |
+| Coding agent | 2 | Both model-only archives compared exactly in disposable directories. |
+| GPT infill | 1 | Real model, state and both moment sets compared exactly. CUDA next-update replay remains pending. |
+
+Persistent GRPO and the transformer benchmark were tested on separate
+fixtures. GRPO's legacy, converted and uninterrupted CPU updates agreed,
+including the post-update checkpoint. The coordinator checks the parent
+identity before accepting the next round. The benchmark preserves parameter
+order. Conversion reports mark `resume_replay` as separate because an exact
+payload check alone cannot establish next-update parity.
+
+**Retirement remains blocked.** The inventory is larger than available
+space for a second complete copy on this host. No active path was changed.
+The RTX 4080 was occupied by another training job. CUDA compilation passed,
+but CUDA restart tests and replay of each active run are outstanding. Keep
+the original files and converter until the checklist below is complete.
 
 ## CPU fixture verification
 
@@ -37,7 +69,7 @@ separate Python-generated FP32/U32 fixture.
 ## Current interfaces
 
 - [`tnsr-io`](../crates/tnsr-io/src/lib.rs) provides `decode` and `encode`
-  for dense FP32 and U32. `TensorSource::view` returns a shared immutable
+  for dense FP32, U32, FP16 and BF16. Training uses FP32 and packed U32. `TensorSource::view` returns a shared immutable
   `TensorView`. `Snapshot::capture` detaches canonical FP32 parameters.
   `Snapshot::load_weights` creates fresh parameters and restores tied handles.
 - [`Bundle::publish`](../crates/tnsr-io/src/bundle.rs) verifies a staged
@@ -50,12 +82,8 @@ separate Python-generated FP32/U32 fixture.
   Each has `groups` keyed by canonical name, optional `aliases` mapping
   additional names directly to canonical names, and optional `order` listing
   all canonical names once. Each `files` entry has `length` and `sha256`.
-  Tokenizer payloads and packed optimizer adapters remain pending.
-
-Next steps include the other application adapters, persistent GRPO, packed
-moments, converter and consumer checks below. GPU restart qualification and
-production conversion remain pending. Keep the legacy paths until the
-retirement checklist passes.
+  The native v1 implementation uses external tokenizer files. Packed Adam
+  stores U32 words and FP32 scales directly.
 
 ## Rollout contract
 
@@ -162,7 +190,7 @@ native checkpoint layout is the Safetensors bundle.
 
 ### Exact packed optimizer migration
 
-[Packed moments](../examples/rust_agent/checkpoint/packed.rs) currently split
+[Packed moments](../examples/rust_agent/checkpoint/packed.rs) in the legacy format split
 each word into two finite FP32 values representing low and high 16-bit limbs.
 Decode with the existing checks and reconstruct each word before export.
 For each moment prefix `first` or `second` and parameter name, use
@@ -182,12 +210,16 @@ This encoding is independent of GGUF inference quantization.
 
 ## Conversion procedure
 
-Build a temporary Rust CLI, proposed here as `tnsr-checkpoint`. Give it the
-same readers and validation routines as the applications. Extract reusable
-schema code from examples as needed. Avoid maintaining a second copy of each
-trainer. These are proposed invocations for the implementation session.
+The temporary [converter](../examples/tnsr-checkpoint/main.rs) is an
+example in the root `tnsr` package. It reuses the application schema checks.
+Pass explicit directories. Inventory records symlinks as blocked and never
+traverses them. For known data links include the resolved directory as
+another root and reconcile the two records. Inventory creates a new output
+file. Use explicit, fresh destinations outside every source tree.
 
 ```sh
+TNSR_CONVERTER_REVISION="$(git rev-parse HEAD)" cargo build --locked --release --example tnsr-checkpoint
+export PATH="$PWD/target/release/examples:$PATH"
 tnsr-checkpoint inventory --root RUNS --output inventory.jsonl
 tnsr-checkpoint convert --from OLD_STEP --to NEW_STEP --dry-run
 tnsr-checkpoint convert --from OLD_STEP --to NEW_STEP
@@ -235,9 +267,15 @@ cargo test --locked --example rust_agent session_rejects_another_valid_grpo_chec
 cargo test --locked --example rust_agent checkpoint::packed::tests
 ```
 
-The four commands above passed six CPU tests at `1afd4b3` and after this
-patch. They exercise the original format. The CPU fixture results above cover
-the new format only for Forty-Five PPO.
+The four commands above passed at `1afd4b3` and with the migrated writers.
+Run the additional conversion, corruption and next-update tests with
+
+```sh
+cargo test --locked --example rust_agent checkpoint::migration
+cargo test --locked --example coding_agent infill_split
+cargo build --locked --example tnsr-checkpoint
+python3 examples/tnsr-checkpoint/test_cli.py
+```
 
 | Gate | Required evidence |
 | --- | --- |

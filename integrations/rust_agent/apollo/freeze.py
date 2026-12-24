@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 
 import numpy as np
 
+from ..rl.checkpoint import weights
 from ..contracts import ROUTER_SPLIT, digest, require
 from ..day.bank import CHUNK
 from ..day.dataset import GROUPS, GROUP_ROWS, SEQUENCE, cycle, row, shard
@@ -72,7 +73,7 @@ def freeze(day, output):
             "incompatible foundation")
     require(digest(day/"rust.jsonl") ==
             json.loads((day/"bank/rust.json").read_bytes())["inputs"]["source"], "stale Rust bank")
-    files = ["tokenizer.json", "rust.jsonl", "bank/rust.jsonl", "foundation/step-96000/model/weights.f32"]
+    files = ["tokenizer.json", "rust.jsonl", "bank/rust.jsonl", str(weights(day/"foundation/step-96000").relative_to(day))]
     files.extend(f"bank/{name}-{split}.bin" for name in GROUPS[:-1]
                  for split in ("train", "validation"))
     with TemporaryDirectory(dir=output.parent) as folder:

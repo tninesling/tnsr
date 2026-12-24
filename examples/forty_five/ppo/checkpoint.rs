@@ -9,6 +9,11 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 use tnsr::parameters::{NamedParameter, NamedParameters};
+use tnsr::tensor::Parameter;
+use tnsr_io::{Bundle, Snapshot, is_bundle};
+
+pub const APPLICATION: &str = "forty-five-ppo";
+type Moments<'a> = (&'a Parameter<f32>, Vec<f32>, Vec<f32>);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +52,125 @@ fn checksum(directory: &Path) -> Result<String> {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect())
+}
+
+/// Import an existing PPO archive without creating a CUDA context or taking
+/// a step. A partial checkpoint cannot become a weights-only initialization.
+pub fn import_ppo(directory: &Path) -> Result<Bundle> {
+    ensure!(!is_bundle(directory)?, "expected legacy PPO archive");
+    let training = fs::read_dir(directory)?.try_fold(false, |found, entry| {
+        let name = entry?.file_name();
+        std::io::Result::Ok(found || name == "optimizer" || name == "checkpoint.sha256")
+    })?;
+    if training {
+        let expected = fs::read_to_string(directory.join("checkpoint.sha256"))
+            .context("missing PPO checkpoint checksum")?;
+        ensure!(
+            checksum(directory)? == expected,
+            "PPO checkpoint checksum mismatch"
+        );
+        // The checksum binds these two fixed payload paths.
+        for file in ["manifest.json", "optimizer/manifest.json"] {
+            let manifest: Value = serde_json::from_slice(&fs::read(directory.join(file))?)?;
+            ensure!(
+                manifest["data_file"] == "weights.f32",
+                "unverified PPO data path"
+            );
+        }
+    }
+    let (parameters, config) = NamedParameters::load(directory)?;
+    let mut bundle = Bundle {
+        application: APPLICATION.into(),
+        model: Snapshot::capture(&parameters)?,
+        config,
+        optimizer: None,
+        state: None,
+    };
+    let model = Model::from_bundle(&bundle)?;
+    if training {
+        let (archive, state) = NamedParameters::load(directory.join("optimizer"))?;
+        bundle.optimizer = Some(Snapshot::capture(&archive)?);
+        bundle.state = Some(state);
+        prepare(&model, &bundle, None)?;
+    }
+    Ok(bundle)
+}
+
+pub(in super::super) fn read(directory: &Path) -> Result<Bundle> {
+    if is_bundle(directory)? {
+        Bundle::open(directory)
+    } else {
+        import_ppo(directory)
+    }
+}
+
+/// Validate both Adam groups and the complete application state on the host.
+/// Conversion of CUDA runs needs no live GPU or change of backend.
+fn prepare<'a>(
+    model: &'a Model,
+    bundle: &Bundle,
+    expected: Option<&Settings>,
+) -> Result<(State, [Vec<Moments<'a>>; 2])> {
+    let raw = bundle.state.as_ref().context("missing PPO state")?;
+    let state: State = serde_json::from_value(raw.clone())?;
+    ensure!(
+        state.version == 1 && matches!(state.backend.as_str(), "cpu" | "cuda"),
+        "incompatible PPO version/backend"
+    );
+    // Settings accepts defaults for worker requests. A native resume must not
+    // silently default an omitted learning rate or any other training setting.
+    ensure!(
+        raw.get("schedule_update").is_some()
+            && raw["settings"] == serde_json::to_value(&state.settings)?
+            && state
+                .schedule_update
+                .is_none_or(|update| update <= state.settings.scheduler_updates),
+        "incomplete or invalid PPO settings/schedule"
+    );
+    if let Some(expected) = expected {
+        ensure!(
+            raw["settings"] == serde_json::to_value(expected)?,
+            "PPO settings mismatch"
+        );
+    }
+    Trainer::new(&state.settings, state.backend.clone())?;
+    ensure!(
+        state.optimizer_steps > 0 && i32::try_from(state.optimizer_steps).is_ok(),
+        "invalid PPO timestep"
+    );
+    let archive = bundle.optimizer.as_ref().context("missing Adam moments")?;
+    ensure!(
+        archive.layout.aliases.is_empty()
+            && archive.tensors.len() == 2 * model.parameters.iter().count(),
+        "unexpected tied or missing Adam tensors"
+    );
+    let mut groups = [Vec::new(), Vec::new()];
+    for (name, entry) in model.parameters.iter() {
+        let values = |prefix| {
+            let key = format!("{prefix}.{name}");
+            ensure!(
+                archive.layout.groups.get(&key) == Some(&entry.group),
+                "missing or misgrouped Adam tensor {key}"
+            );
+            let tensor = archive
+                .tensors
+                .get(&key)
+                .with_context(|| format!("missing {key}"))?;
+            ensure!(
+                tensor.shape() == entry.parameter.shape(),
+                "wrong shape for {key}"
+            );
+            tensor.to_f32()
+        };
+        let group = usize::from(entry.group != "policy");
+        let variance = values("second")?;
+        ensure!(
+            variance.iter().all(|&x| x >= 0.),
+            "negative Adam variance for {name}"
+        );
+        groups[group].push((&entry.parameter, values("first")?, variance));
+    }
+    Ok((state, groups))
 }
 
 impl Trainer {
@@ -130,94 +254,52 @@ impl Trainer {
         Ok((archive, state))
     }
 
+    fn snapshot(&self, model: &Model) -> Result<Bundle> {
+        let (optimizer, state) = self.optimizer_snapshot(model)?;
+        Ok(Bundle {
+            optimizer: Some(Snapshot::capture(&optimizer)?),
+            state: Some(serde_json::to_value(state)?),
+            ..model.weights()?
+        })
+    }
+
     pub fn checkpoint(&self, model: &Model, directory: &Path) -> Result<Value> {
         ensure!(
             !directory.try_exists()?,
             "checkpoint directory already exists"
         );
-        let (archive, state) = self.optimizer_snapshot(model)?;
-        let parent = directory.parent().context("missing checkpoint parent")?;
-        fs::create_dir_all(parent)?;
-        let staging = parent.join(format!(".ppo-{:016x}.tmp", rand::random::<u64>()));
-        fs::create_dir(&staging)?;
-        let publish = || -> Result<()> {
-            model
-                .parameters
-                .save(&staging, serde_json::to_value(&model.config)?)?;
-            archive.save(staging.join("optimizer"), serde_json::to_value(state)?)?;
-            fs::write(staging.join("checkpoint.sha256"), checksum(&staging)?)?;
-            fs::rename(&staging, directory).context("publish PPO checkpoint")
-        };
-        if let Err(error) = publish() {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(error);
-        }
+        self.snapshot(model)?.publish(directory)?;
         let mut status = self.checkpoint_status();
         status["saved"] = json!(directory);
         Ok(status)
     }
 
-    pub fn resume(directory: &Path, backend: &str) -> Result<(Model, Self)> {
-        // Never fall back to a legacy checkpoint underneath a damaged bundle.
-        for file in [
-            "checkpoint.json",
-            "model.safetensors",
-            "optimizer.safetensors",
-        ] {
-            match fs::symlink_metadata(directory.join(file)) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
-                Err(error) => return Err(error.into()),
-                Ok(_) => anyhow::bail!("unexpected {file} in legacy PPO checkpoint"),
-            }
-        }
-        let expected = fs::read_to_string(directory.join("checkpoint.sha256"))
-            .context("resume requires a PPO checkpoint")?;
-        ensure!(
-            checksum(directory)? == expected,
-            "PPO checkpoint checksum mismatch"
-        );
-        let model = Model::load(directory)?;
-        let (archive, config) = NamedParameters::load(directory.join("optimizer"))?;
-        Self::restore(model, archive, serde_json::from_value(config)?, backend)
+    pub fn resume(
+        directory: &Path,
+        backend: &str,
+        expected: Option<&Settings>,
+    ) -> Result<(Model, Self)> {
+        let bundle = if is_bundle(directory)? {
+            Bundle::resume(directory, APPLICATION)?
+        } else {
+            import_ppo(directory)?
+        };
+        Self::restore(bundle, backend, expected)
     }
 
     fn restore(
-        model: Model,
-        archive: NamedParameters,
-        state: State,
+        bundle: Bundle,
         backend: &str,
+        expected: Option<&Settings>,
     ) -> Result<(Model, Self)> {
+        let model = Model::from_bundle(&bundle)?;
+        let (state, groups) = prepare(&model, &bundle, expected)?;
         ensure!(
-            state.version == 1 && state.backend == backend,
-            "incompatible PPO checkpoint version/backend"
-        );
-        ensure!(
-            matches!(backend, "cpu" | "cuda") && (backend == "cpu" || cfg!(feature = "cuda")),
-            "unsupported PPO checkpoint backend"
+            state.backend == backend && (backend == "cpu" || cfg!(feature = "cuda")),
+            "incompatible PPO checkpoint backend"
         );
         let mut trainer = Self::new(&state.settings, backend.into())?;
         let steps = state.optimizer_steps;
-        ensure!(
-            archive.iter().count() == 2 * model.parameters.iter().count(),
-            "Adam tensor count mismatch"
-        );
-        let moment_groups: std::collections::BTreeMap<_, _> = archive
-            .iter()
-            .map(|(name, entry)| (name, entry.group.as_str()))
-            .collect();
-        let mut groups = [Vec::new(), Vec::new()];
-        for (name, entry) in model.parameters.iter() {
-            let values = |prefix| {
-                let key = format!("{prefix}.{name}");
-                ensure!(
-                    moment_groups.get(key.as_str()).copied() == Some(entry.group.as_str()),
-                    "missing or misgrouped Adam tensor {key}"
-                );
-                archive.get(&key, entry.parameter.shape())?.values()
-            };
-            let group = usize::from(entry.group != "policy");
-            groups[group].push((&entry.parameter, values("first")?, values("second")?));
-        }
         if backend == "cpu" {
             let [policy, value] = groups;
             trainer.policy.restore_moments(steps, policy)?;
@@ -274,7 +356,7 @@ mod tests {
         let directory =
             std::env::temp_dir().join(format!("tnsr-ppo-{:016x}", rand::random::<u64>()));
         assert!(trainer.checkpoint(&model, &directory).is_err());
-        assert!(Trainer::resume(&source, backend).is_err());
+        assert!(Trainer::resume(&source, backend, None).is_err());
         for _ in 0..2 {
             trainer.step(&model, &batch, &settings, false)?;
         }
@@ -283,8 +365,8 @@ mod tests {
         assert_eq!(saved["optimizer_steps"], 2);
         assert_eq!(saved["schedule_update"], 1);
         assert!(trainer.checkpoint(&model, &directory).is_err());
-        assert!(Trainer::resume(&directory, "invalid").is_err());
-        let (new_model, mut resumed) = Trainer::resume(&directory, backend)?;
+        assert!(Trainer::resume(&directory, "invalid", None).is_err());
+        let (new_model, mut resumed) = Trainer::resume(&directory, backend, Some(&settings))?;
         assert_eq!(trainer.checkpoint_status(), resumed.checkpoint_status());
         assert_eq!(
             trainer.optimizer_state(&model)?,
@@ -308,11 +390,11 @@ mod tests {
             resumed.optimizer_state(&new_model)?
         );
         assert_eq!(trainer.advance_schedule(2)?, resumed.advance_schedule(2)?);
-        let optimizer = directory.join("optimizer/weights.f32");
+        let optimizer = directory.join("optimizer.safetensors");
         let mut data = fs::read(&optimizer)?;
         data[0] ^= 1;
         fs::write(optimizer, data)?;
-        let error = Trainer::resume(&directory, backend)
+        let error = Trainer::resume(&directory, backend, Some(&settings))
             .err()
             .context("accepted corrupt checkpoint")?;
         assert!(error.to_string().contains("checksum"));
@@ -329,7 +411,7 @@ mod tests {
     #[test]
     #[cfg(feature = "cuda")]
     fn resident_restart_restores_both_adam_groups_and_schedule() -> Result<()> {
-        if let Err(error) = crate::runtime("cuda") {
+        if let Err(error) = super::super::super::runtime("cuda") {
             if std::env::var("TNSR_REQUIRE_CUDA").as_deref() == Ok("1") {
                 return Err(error);
             }

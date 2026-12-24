@@ -1,5 +1,6 @@
 use super::*;
 use std::path::Path;
+use tnsr_io::Bundle;
 
 fn fixture(root: &Path, cuda: bool) -> Result<Options> {
     let checkpoint = root.join("sft");
@@ -67,26 +68,82 @@ fn fixture(root: &Path, cuda: bool) -> Result<Options> {
 }
 
 fn compare(expected: &Path, actual: &Path, cuda: bool) -> Result<()> {
-    for dir in ["model", "optimizer"] {
-        let (reference, _) = NamedParameters::load(expected.join(dir))?;
-        let (resumed, _) = NamedParameters::load(actual.join(dir))?;
+    let reference = Bundle::resume(expected, "rust-grpo")?;
+    let resumed = Bundle::resume(actual, "rust-grpo")?;
+    assert_eq!(reference.config, resumed.config);
+    for (dir, reference, resumed) in [
+        ("model", reference.model, resumed.model),
+        (
+            "optimizer",
+            reference.optimizer.unwrap(),
+            resumed.optimizer.unwrap(),
+        ),
+    ] {
+        assert_eq!(reference.layout, resumed.layout);
         let mut max_error = 0_f32;
         let mut max_value = 0_f32;
-        for (name, entry) in reference.iter() {
-            let other = resumed.get(name, entry.parameter.shape())?;
-            for (x, y) in entry.parameter.values()?.iter().zip(other.values()?) {
+        for (name, entry) in reference.tensors {
+            let other = &resumed.tensors[&name];
+            assert_eq!(entry.shape(), other.shape());
+            if !cuda {
+                assert_eq!(entry.data(), other.data(), "{dir}/{name}");
+            }
+            for (x, y) in entry.to_f32()?.iter().zip(other.to_f32()?) {
                 max_value = max_value.max(x.abs());
                 max_error = max_error.max((x - y).abs());
             }
         }
         assert!(max_value > 0.);
-        let tolerance = if cuda { 1e-6 + 1e-3 * max_value } else { 1e-7 };
+        let tolerance = if cuda { 1e-6 + 1e-3 * max_value } else { 0. };
         assert!(
             max_error <= tolerance,
             "{dir} max delta {max_error} exceeds {tolerance}"
         );
     }
     Ok(())
+}
+
+fn save_legacy(source: &Path, dest: &Path) -> Result<()> {
+    let bundle = Bundle::open(source)?;
+    let state = bundle.state.unwrap();
+    bundle
+        .model
+        .load_weights()?
+        .save(dest.join("model"), bundle.config)?;
+    fs::write(dest.join("state.json"), serde_json::to_vec(&state)?)?;
+    if let Some(optimizer) = bundle.optimizer {
+        optimizer
+            .load_weights()?
+            .save(dest.join("optimizer"), json!({"step": state["step"]}))?;
+        fs::write(
+            dest.join("grpo.json"),
+            serde_json::to_vec(&persistent::checksums(dest)?)?,
+        )?;
+    }
+    Ok(())
+}
+
+const COLD_ROOT: &str = "TNSR_TEST_GRPO_COLD_ROOT";
+
+fn cold_metrics(root: &Path, source: &str) -> Result<(f64, f64)> {
+    let result = std::process::Command::new(std::env::current_exe()?)
+        .arg("grpo::tests::continuity::persistent_cpu_matches_two_uninterrupted_steps")
+        .arg("--nocapture")
+        .env(COLD_ROOT, root)
+        .env("TNSR_TEST_GRPO_SOURCE", source)
+        .output()?;
+    assert!(result.status.success(), "{result:?}");
+    let out = std::str::from_utf8(&result.stdout)?;
+    let last = out
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|value| value["epoch"].is_number())
+        .context("missing GRPO metrics")?;
+    Ok((
+        last["loss"].as_f64().unwrap(),
+        last["gradient_norm"].as_f64().unwrap(),
+    ))
 }
 
 fn continuity(cuda: bool) -> Result<()> {
@@ -100,17 +157,56 @@ fn continuity(cuda: bool) -> Result<()> {
         ..args
     };
     // Replay the same synthetic batch twice to isolate serialization from sampling.
-    run(Options {
-        epochs: 2,
-        ..opts("sft", "continuous")
-    })?;
     run(opts("sft", "first"))?;
     run(opts("first", "resumed"))?;
+    if cuda {
+        run(Options {
+            epochs: 2,
+            ..opts("sft", "continuous")
+        })?;
+    } else {
+        let old = root.join("legacy-parent");
+        save_legacy(&root.join("first"), &old)?;
+        let converted = root.join("converted");
+        let id = import_grpo(&old)?.publish_with_identity(&converted)?;
+        assert_eq!(id, persistent::verify(&root.join("first"))?);
+        let reference = cold_metrics(&root, "sft")?;
+        assert_eq!(cold_metrics(&root, "legacy-parent")?, reference);
+        assert_eq!(cold_metrics(&root, "converted")?, reference);
+        eprintln!(
+            "GRPO CPU step 2 loss={} gradient_norm={}",
+            reference.0, reference.1
+        );
+    }
     let (st, _) = load(&root.join("resumed"))?;
     assert_eq!((st.step, st.next_row, st.valid_tokens), (2, 4, 4));
     assert_eq!(st.optimizer["model_only"], false);
     compare(&root.join("continuous"), &root.join("resumed"), cuda)?;
     if !cuda {
+        let old = root.join("legacy-parent");
+        let converted = root.join("converted");
+        compare(&root.join("continuous"), &root.join("old-restart"), false)?;
+        assert_eq!(
+            persistent::verify(&root.join("resumed"))?,
+            persistent::verify(&root.join("cold"))?
+        );
+        let mut old_state = Bundle::open(&root.join("old-restart"))?.state.unwrap();
+        let cold_state = Bundle::open(&root.join("cold"))?.state.unwrap();
+        for (state, parent) in [
+            (&old_state, old.join("model/weights.f32")),
+            (&cold_state, converted.join("model.safetensors")),
+        ] {
+            assert_eq!(
+                state["schedule"]["parent_weights_sha256"],
+                dataset::sha256(&parent)?
+            );
+        }
+        old_state["schedule"]["parent_weights_sha256"] =
+            cold_state["schedule"]["parent_weights_sha256"].clone();
+        assert_eq!(old_state, cold_state);
+        fs::write(old.join("optimizer/weights.f32"), b"changed")?;
+        assert!(import_grpo(&old).is_err());
+
         // Fresh rollout with a different group size. Cumulative counts
         // cannot be reconstructed from current batch size times step.
         let (first, model) = load(&root.join("first"))?;
@@ -146,7 +242,11 @@ fn continuity(cuda: bool) -> Result<()> {
             ..opts("sft", "legacy")
         })?;
         assert!(run(opts("legacy", "reject")).is_err());
-        let file = root.join("first/optimizer/weights.f32");
+        save_legacy(&root.join("legacy"), &root.join("old-weights"))?;
+        let weights = import_grpo(&root.join("old-weights"))?;
+        assert!(weights.optimizer.is_none());
+        assert_eq!(weights.state, Bundle::open(&root.join("legacy"))?.state);
+        let file = root.join("first/optimizer.safetensors");
         let mut bytes = fs::read(&file)?;
         bytes[0] ^= 1;
         fs::write(file, bytes)?;
@@ -159,6 +259,31 @@ fn continuity(cuda: bool) -> Result<()> {
 
 #[test]
 fn persistent_cpu_matches_two_uninterrupted_steps() -> Result<()> {
+    if let Some(root) = std::env::var_os(COLD_ROOT) {
+        let root = PathBuf::from(root);
+        let source = std::env::var("TNSR_TEST_GRPO_SOURCE")?;
+        let (output, epochs) = match source.as_str() {
+            "sft" => ("continuous", 2),
+            "converted" => ("cold", 1),
+            "legacy-parent" => ("old-restart", 1),
+            _ => anyhow::bail!("unexpected test source"),
+        };
+        return run(Options {
+            checkpoint: root.join(source),
+            output: root.join(output),
+            groups: root.join("groups.jsonl"),
+            tokenizer: root.join("tokenizer.json"),
+            persistent: true,
+            lr: 1e-5,
+            clip: 0.2,
+            beta: 0.01,
+            epochs,
+            #[cfg(feature = "cuda")]
+            cuda: false,
+            #[cfg(feature = "cuda")]
+            worker: false,
+        });
+    }
     continuity(false)
 }
 
@@ -184,8 +309,23 @@ fn session_rejects_another_valid_grpo_checkpoint() -> Result<()> {
         epochs: 2,
         ..args
     })?;
-    args.checkpoint = alternate;
+    let mut changed = Bundle::open(&args.output)?;
+    changed.state.as_mut().unwrap()["seed"] = json!(123);
+    args.checkpoint = root.join("same-weights");
     args.output = root.join("rejected");
+    let id = changed.publish_with_identity(&args.checkpoint)?;
+    assert_eq!(
+        id.model_sha256,
+        session.identity.as_ref().unwrap().model_sha256
+    );
+    assert!(
+        session
+            .update(&args, true)
+            .unwrap_err()
+            .to_string()
+            .contains("previously published")
+    );
+    args.checkpoint = alternate;
     assert!(
         session
             .update(&args, true)

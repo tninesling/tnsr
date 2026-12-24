@@ -2,6 +2,8 @@
 members = [
     "crates/tnsr-core",
     "crates/tnsr-io",
+    "crates/tnsr-hf",
+    "crates/tnsr-serve",
     "crates/tnsr-tile",
     "crates/tnsr-compiler",
     "crates/tnsr-ptx",
@@ -73,6 +75,7 @@ harness = false
 required-features = ["cuda"]
 
 [dev-dependencies]
+rustix = { version = "1", features = ["fs"] }
 tnsr-io = { path = "crates/tnsr-io" }
 tempfile = "3"
 safetensors = "0.8"

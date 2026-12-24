@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import time
 
+from ..checkpoints import model_digest
 from ..contracts import Tokenizer, digest, require
 from ..evaluation.harness import render
 from ..evaluation.runner import Checker
@@ -48,7 +49,7 @@ def score(root, checkpoint, split):
                          status=status, exact=edit==task["answer"]))
     result = dict(checkpoint=str(checkpoint), split=split, decoder_sha256=digest(root/"eval_cpu"),
                   tasks_sha256=sha256(json.dumps(records, sort_keys=True).encode()).hexdigest(),
-                  model_sha256=digest(checkpoint/"model/weights.f32"), rows=rows,
+                  model_sha256=model_digest(checkpoint), rows=rows,
                   scores=summarize(rows), seconds=time.monotonic()-started)
     tmp = target.with_suffix(".tmp")
     tmp.write_text(json.dumps(result, indent=2))

@@ -10,8 +10,13 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import sys
 import statistics
 import time
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import tnsr_bundle
 
 
 def file_sha256(path):
@@ -69,33 +74,31 @@ def generate(args):
     import numpy as np
 
     config = checked_config(json.loads(args.config.read_text()))
-    args.archive.mkdir(parents=True, exist_ok=False)
     generator = np.random.default_rng(17)
-    records, offset = [], 0
-    with (args.archive / "weights.f32").open("wb") as stream:
-        for name, shape in parameter_shapes(config).items():
-            if name.endswith(".bias"):
-                values = np.zeros(shape, dtype="<f4")
-            elif "_norm.weight" in name:
-                values = np.ones(shape, dtype="<f4")
-            else:
-                standard_deviation = 0.02 if name in {"token.weight", "position.weight"} else 1 / math.sqrt(shape[1])
-                if name.endswith((".out.weight", ".down.weight")):
-                    standard_deviation /= math.sqrt(2 * config["layers"])
-                values = generator.normal(0.0, standard_deviation, shape).astype("<f4")
-            records.append(dict(name=name, shape=shape, offset=offset, count=values.size, group="train"))
-            stream.write(values.tobytes(order="C"))
-            offset += values.size
-    manifest = dict(version=1, dtype="f32-le", data_file="weights.f32", config=config, tensors=records)
-    (args.archive / "manifest.json").write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n")
-    print(json.dumps(dict(archive=str(args.archive), tensors=len(records), elements=offset,
-                          seed=17, config=config), allow_nan=False))
+    shapes = parameter_shapes(config)
+
+    def values(name):
+        shape = shapes[name]
+        if name.endswith(".bias"):
+            return np.zeros(shape, dtype="<f4")
+        if "_norm.weight" in name:
+            return np.ones(shape, dtype="<f4")
+        std = 0.02 if name in {"token.weight", "position.weight"} else 1 / math.sqrt(shape[1])
+        if name.endswith((".out.weight", ".down.weight")):
+            std /= math.sqrt(2 * config["layers"])
+        return generator.normal(0.0, std, shape).astype("<f4")
+
+    tnsr_bundle.publish(args.archive, "transformer-bench", config, shapes,
+                        dict.fromkeys(shapes, "train"), values, preserve_order=True)
+    print(json.dumps(dict(archive=str(args.archive), tensors=len(shapes),
+                          elements=sum(map(math.prod, shapes.values())), seed=17, config=config),
+                     allow_nan=False))
 
 
 def load_archive(directory):
     import numpy as np
 
-    manifest = json.loads((directory / "manifest.json").read_text())
+    manifest = tnsr_bundle.benchmark_archive(directory)
     if manifest["version"] != 1 or manifest["dtype"] != "f32-le":
         raise ValueError("unsupported archive version or dtype")
     if Path(manifest["data_file"]).name != manifest["data_file"]:
@@ -103,11 +106,12 @@ def load_archive(directory):
     config = checked_config(manifest["config"])
     # Copy-on-write mapping is writable for torch.from_numpy but never mutated.
     # No whole-model host array/copy or Python float list is constructed.
-    values = np.memmap(directory / manifest["data_file"], dtype="<f4", mode="c")
+    values = np.memmap(directory / manifest["data_file"], dtype="<f4", mode="c",
+                       offset=manifest.get("header_bytes", 0))
     shapes = parameter_shapes(config)
     records = manifest["tensors"]
-    if [record["name"] for record in records] != list(shapes):
-        raise ValueError("archive parameters must match the sorted decoder contract")
+    if sorted(record["name"] for record in records) != list(shapes):
+        raise ValueError("archive parameters must match the decoder contract")
     offset, arrays = 0, {}
     for record in records:
         name, shape = record["name"], record["shape"]
@@ -116,7 +120,8 @@ def load_archive(directory):
             raise ValueError(f"invalid tensor record {name}")
         if offset + count > values.size:
             raise ValueError(f"truncated archive tensor {name}")
-        arrays[name] = values[offset:offset + count].reshape(shape)
+        start = manifest.get("offsets", {}).get(name, offset)
+        arrays[name] = values[start:start + count].reshape(shape)
         if not np.isfinite(arrays[name]).all():
             raise ValueError(f"nonfinite archive tensor {name}")
         offset += count

@@ -1,5 +1,6 @@
 """CPU-only behavioral checks for the GRPO round coordinator."""
 import json
+import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -9,6 +10,8 @@ from ..contracts import SPECIAL, Tokenizer, digest
 from ..evaluation.harness import render
 from ..expansion import bridge
 from . import loop, loop_data, rollouts
+from .checkpoint import weights, tensors
+from .worker_compare import tensor_errors
 
 
 class Schedule(unittest.TestCase):
@@ -80,7 +83,7 @@ class LoopTests(unittest.TestCase):
         use = len(set(status)) == 2 and "pass" in status and "timeout" not in status
         report = dict(split="train", checkpoint=str(parent), offset=settings["offset"],
                       level=settings["level"], seed=settings["seed"], temperature=settings["temperature"],
-                      model_sha256=digest(parent/"model/weights.f32"),
+                      model_sha256=digest(weights(parent)),
                       reference_sha256=digest(self.base/"model/weights.f32"),
                       decoder_sha256=digest(decoder), tokenizer_sha256=digest(tokenizer),
                       groups=[entry], stats=rollouts.summarize([entry], len(status)),
@@ -103,12 +106,25 @@ class LoopTests(unittest.TestCase):
         self.assertEqual(cmd[1], "grpo")
         parent, tokenizer, groups, child = map(Path, cmd[2:6])
         step = 0 if parent == self.base else loop.read(parent/"state.json")["step"]
-        state = dict(schedule=dict(name="grpo", parent_weights_sha256=digest(parent/"model/weights.f32")),
+        state = dict(schedule=dict(name="grpo", parent_weights_sha256=digest(weights(parent))),
                      dataset_sha256=digest(groups), tokenizer_sha256=digest(tokenizer),
                      step=step+int(cmd[cmd.index("--epochs")+1]),
                      optimizer=dict(cuda="--cuda" in cmd, model_only=False))
         child.mkdir()
         loop.write(child/"state.json", state)
+        if getattr(self, "native", False):
+            loop.write(child/"config.json", {})
+            header = b'{"w":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}  '
+            for name in ("model", "optimizer"):
+                (child/f"{name}.safetensors").write_bytes(
+                    struct.pack("<Q", len(header))+header+struct.pack("<f", step+1))
+            files = {p.name: dict(length=p.stat().st_size, sha256=digest(p)) for p in child.iterdir()}
+            layout = dict(groups=dict(w="train"))
+            loop.write(child/"checkpoint.json", dict(schema="tnsr.safetensors.v1",
+                       kind="training", application="rust-grpo", model=layout, optimizer=layout,
+                       files=files))
+            (child/"checkpoint.sha256").write_text(digest(child/"checkpoint.json"))
+            return
         files = ["state.json"]
         for name in ("model", "optimizer"):
             (child/name).mkdir()
@@ -116,6 +132,24 @@ class LoopTests(unittest.TestCase):
                 (child/name/filename).write_text(str(step+1))
                 files.append(name+"/"+filename)
         loop.write(child/"grpo.json", {k:digest(child/k) for k in files})
+
+    def test_native_resume_keeps_model_and_bundle_identities(self):
+        self.native = True
+        first = self.start("--run", "--rounds", "1")
+        path = Path(first["checkpoint"])
+        hashes = first["history"][0]["archive"]
+        self.assertEqual(hashes["checkpoint.json"], digest(path/"checkpoint.json"))
+        second = self.start("--run", "--resume")
+        self.assertEqual(second["history"][1]["parent"], digest(weights(path)))
+        other = Path(second["checkpoint"])
+        info, data = tensors(weights(other))
+        self.assertEqual(info["w"]["shape"], [1])
+        self.assertEqual(struct.unpack("<f", data), (2.0,))
+        self.assertEqual(tensor_errors(weights(path), weights(other))["max_abs"], 1.0)
+        (other/"optimizer.safetensors").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.start("--run", "--resume")
+        self.assertEqual(self.update.call_count, 2)
 
     def test_preview(self):
         with patch("builtins.print"):

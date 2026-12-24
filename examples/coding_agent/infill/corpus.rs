@@ -7,8 +7,7 @@ use std::{
     path::Path,
 };
 
-pub const LEN: usize = 256;
-pub const VOCAB: usize = 260;
+pub use super::checkpoint::{LEN, VOCAB};
 const PREFIX: u16 = 256;
 const SUFFIX: u16 = 257;
 const MIDDLE: u16 = 258;

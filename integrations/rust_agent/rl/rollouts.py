@@ -11,6 +11,7 @@ from time import monotonic
 
 from integrations.rust_agent.contracts import SPECIAL, Tokenizer, digest, require
 from integrations.rust_agent.evaluation.harness import render
+from integrations.rust_agent.rl.checkpoint import weights
 from integrations.rust_agent.rl.problems import tasks
 from integrations.rust_agent.rl.score import score_batch
 from integrations.rust_agent.rl.sampling import temperature_for
@@ -140,7 +141,7 @@ def run(decoder, checkpoint, tokenizer, out, split="dev", limit=12, offset=0,
         reference = Path(reference)
         ref_state = json.loads((reference/"state.json").read_bytes())
         require(ref_state["tokenizer_sha256"] == state["tokenizer_sha256"], "reference tokenizer mismatch")
-        reference_weights = reference/"model/weights.f32"
+        reference_weights = weights(reference)
         reference_sha = digest(reference_weights)
     make_prompt, scorer = render, score_batch
     if bash_bank is not None:
@@ -210,7 +211,7 @@ def run(decoder, checkpoint, tokenizer, out, split="dev", limit=12, offset=0,
                           for r, s in zip(replies[i:i+samples], scores, strict=True)]
             updates.append(dict(version=1, id=task["id"], prompt_ids=requests[i]["prompt_ids"],
                                 temperature=requests[i]["sampling"]["temperature"], candidates=candidates))
-    report = dict(split=split, checkpoint=str(checkpoint), model_sha256=digest(checkpoint/"model/weights.f32"),
+    report = dict(split=split, checkpoint=str(checkpoint), model_sha256=digest(weights(checkpoint)),
                   decoder_sha256=digest(decoder), tokenizer_sha256=digest(tokenizer),
                   seed=seed, temperature=temperature, offset=offset, level=level,
                   sampling_seconds=generated-started, scoring_seconds=monotonic()-generated,
@@ -259,7 +260,7 @@ def update(decoder, checkpoint, tokenizer, out, report):
         return
     groups = out/"groups.jsonl"
     require(digest(groups) == report["groups_sha256"] and
-            digest(checkpoint/"model/weights.f32") == report["model_sha256"] and
+            digest(weights(checkpoint)) == report["model_sha256"] and
             digest(tokenizer) == report["tokenizer_sha256"] and
             digest(decoder) == report["decoder_sha256"], "rollout inputs changed")
     penalty = ["--beta", "0.01"] if "reference_sha256" in report else []

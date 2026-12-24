@@ -42,7 +42,7 @@ fn looped_checkpoint_matches_graph_after_chunking_and_reset() -> Result<()> {
     fs::remove_dir_all(path)?;
     let restored = RotaryDecoder::from_parameters(serde_json::from_value(metadata)?, params)?;
     let mut decoder = Decoder::new(&restored)?;
-    assert_eq!(decoder.layers.len(), config.layers);
+    assert_eq!(decoder.weights.layers.len(), config.layers);
     assert_eq!(
         decoder.steps.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
         [0, 1, 2, 1, 2, 1, 2, 3]
@@ -221,5 +221,145 @@ fn reject_invalid_windows_and_mismatched_qkv() -> Result<()> {
             Decoder::from_grouped_parameters(c, model.parameters(), kv_heads, &[None]).is_err()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn chunking_forks_and_exact_prefix_reuse_are_independent() -> Result<()> {
+    let config = RotaryDecoderConfig {
+        layers: 2,
+        layer_loop: Some(tnsr_nn::LayerLoop {
+            start: 0,
+            end: 2,
+            repeats: 2,
+        }),
+        ..small()
+    };
+    let model = RotaryDecoder::new_grouped(config, 2, 42)?;
+    for windows in [[None; 4], [Some(3), None, Some(5), None]] {
+        let mut original = Decoder::with_windows(&model, &windows)?;
+        let prompt = [1, 2, 3, 4, 5, 6];
+        let expected = original.prefill(&prompt)?;
+        for chunk in 1..=7 {
+            let mut fork = original.fork();
+            assert!(Arc::ptr_eq(&original.weights, &fork.weights));
+            assert_eq!((fork.position(), fork.allocated_cache_bytes()), (0, 0));
+            assert_eq!(fork.prefill_chunked(&prompt, chunk)?, expected);
+            assert_eq!(fork.reused_tokens(), 0);
+            assert!(fork.prefill_chunked(&prompt, 0).is_err());
+            assert!(fork.prefill_chunked(&[1, 2, 3, u32::MAX], chunk).is_err());
+            assert_eq!(fork.position(), prompt.len());
+            assert_eq!(fork.prefill_chunked(&prompt, chunk)?, expected);
+            assert_eq!(fork.reused_tokens(), prompt.len());
+            let extended = [1, 2, 3, 4, 5, 6, 7];
+            assert_eq!(
+                fork.prefill_chunked(&extended, chunk)?,
+                original.fork().append(&extended)?
+            );
+            assert_eq!(fork.reused_tokens(), prompt.len());
+            fork.append(&[0, 1])?;
+            let changed = [1, 2, 3, 4, 8, 5];
+            assert_eq!(
+                fork.prefill_chunked(&changed, chunk)?,
+                original.fork().append(&changed)?
+            );
+            assert_eq!(
+                fork.reused_tokens(),
+                if windows[0].is_none() { 4 } else { 0 }
+            );
+            assert_eq!(
+                fork.prefill(&changed[..4])?,
+                original.fork().append(&changed[..4])?
+            );
+            assert_eq!(
+                fork.reused_tokens(),
+                if windows[0].is_none() { 3 } else { 0 }
+            );
+            assert_eq!(original.position(), prompt.len());
+        }
+    }
+    Ok(())
+}
+
+struct TestMatrix {
+    shape: [usize; 2],
+    data: Vec<f32>,
+}
+
+impl Matrix for TestMatrix {
+    fn shape(&self) -> [usize; 2] {
+        self.shape
+    }
+    fn row(&self, index: usize) -> Result<Vec<f32>> {
+        let width = self.shape[1];
+        Ok(self.data[index * width..(index + 1) * width].to_vec())
+    }
+}
+
+#[test]
+fn row_backed_grouped_decoder_matches_packed_output_and_biases() -> Result<()> {
+    use std::collections::BTreeMap;
+    let c = small();
+    let model = RotaryDecoder::new_grouped(c, 2, 37)?;
+    let params = model.parameters();
+    let mut matrices: BTreeMap<String, Arc<dyn Matrix>> = BTreeMap::new();
+    let mut vectors = BTreeMap::new();
+    for (name, entry) in params.iter() {
+        let data = entry.parameter.values()?;
+        match entry.parameter.shape().as_slice() {
+            &[rows, width] => {
+                matrices.insert(
+                    name.to_owned(),
+                    Arc::new(TestMatrix {
+                        shape: [rows, width],
+                        data,
+                    }),
+                );
+            }
+            [_] => {
+                vectors.insert(name.to_owned(), data);
+            }
+            _ => unreachable!(),
+        }
+    }
+    let prompt = [4, 1, 3, 5];
+    let mut rows = Decoder::from_matrices(c, 2, matrices.clone(), vectors.clone())?;
+    let tied = Decoder::new(&model)?.prefill(&prompt)?;
+    close(&rows.prefill(&prompt)?, &tied);
+    let mut output = params.get("token.weight", &[c.vocab, c.width])?.values()?;
+    output.reverse();
+    let biases = vec![vec![0.5; c.width * 2]];
+    let mut dense = Decoder::from_projections(c, params, 2, &[None], Some(&output), Some(&biases))?;
+    let result = dense.prefill(&prompt)?;
+    assert_ne!(result, tied);
+    vectors.insert("layer.0.qkv.bias".into(), biases[0].clone());
+    matrices.insert(
+        "output.weight".into(),
+        Arc::new(TestMatrix {
+            shape: [c.vocab, c.width],
+            data: output,
+        }),
+    );
+    let mut rows = Decoder::from_matrices(c, 2, matrices.clone(), vectors.clone())?;
+    close(&rows.prefill_chunked(&prompt, 2)?, &result);
+    close(&rows.append(&[6])?, &dense.append(&[6])?);
+    assert!(Decoder::from_projections(c, params, 2, &[None], Some(&[1.]), None).is_err());
+    assert!(
+        Decoder::from_projections(c, params, 2, &[None], None, Some(&[vec![0.; c.width]])).is_err()
+    );
+    vectors.insert("other.bias".into(), vec![]);
+    assert!(Decoder::from_matrices(c, 2, matrices.clone(), vectors.clone()).is_err());
+    vectors.remove("other.bias");
+    // A corrupt output row fails after populating all attention layers.
+    matrices.insert(
+        "output.weight".into(),
+        Arc::new(TestMatrix {
+            shape: [c.vocab, c.width],
+            data: vec![f32::NAN; c.width * c.vocab],
+        }),
+    );
+    let mut invalid = Decoder::from_matrices(c, 2, matrices, vectors)?;
+    assert!(invalid.prefill(&prompt).is_err());
+    assert_eq!((invalid.cache_bytes(), invalid.position()), (0, 0));
     Ok(())
 }

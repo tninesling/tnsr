@@ -1,8 +1,11 @@
 # From training checkpoints to local inference
 
 **Status** — Implementation started from `codex/framework-1222` at `1afd4b3`.
-The [CPU checkpoint fixture](safetensors-migration.md#cpu-fixture-verification)
-is implemented. Production migration, open model import and serving remain planned.
+New checkpoints use Safetensors. The [migration report](safetensors-migration.md)
+records CPU restart evidence and the outstanding retirement gates.
+[Local model qualification](local-model-qualification.md) covers loading,
+export, the CPU server and measured performance. The GPU execution and
+comparison sections below remain targets unless marked as measured.
 
 ## Decisions and order of work
 
@@ -14,9 +17,9 @@ is implemented. Production migration, open model import and serving remain plann
 | **4. Local serving** | OpenAI Chat Completions, streaming, function tools and model listing. | An unmodified client completes a chat and a tool round trip against a local base URL. |
 | **5. Performance** | Optimize the workloads that measured worst. | Reproducible comparisons for local chat, shared repository prompts and parallel rollouts. |
 
-**Next** — Follow the [checkpoint migration procedure](safetensors-migration.md).
-Extend the fixture coverage to packed moments, persistent GRPO and the other
-checkpoint families before switching the default writer.
+**Next** — Qualify device restarts and complete the inventory cutover
+before removing any legacy reader. The open-model and server work can run
+independently on CPU while the GPU is occupied.
 
 These milestones separate training recovery from deployment. A model-only
 export can initialize a run. Only a complete checkpoint with matching state can
@@ -59,9 +62,9 @@ different generation loop.
 | [`tnsr-io`](../crates/tnsr-io/src/lib.rs) | Depend on core. Provide format readers and writers, validated host tensor views, named parameter import/export and atomic bundle I/O. Start with the Rust Safetensors library. Add GGUF as a separate module. No CUDA, model routing or optimizer policy. |
 | [`tnsr-training`](../crates/tnsr-training/src/checkpoint.rs) and trainers | Own snapshot timing, restore policy and optimizer semantics. Use `tnsr-io` for storage. Applications own their state schemas and checks. |
 | [`tnsr-nn`](../crates/tnsr-nn/src/nn/rotary_decoder.rs) and [`tnsr-lm`](../crates/tnsr-lm/src/lib.rs) | Own layers and decoder semantics. Put normalized decoder descriptions and role validation in `tnsr-lm`. Keep game-specific policy and value heads in their application. |
-| **`tnsr-hf`** (new) | Resolve local or pinned Hub files. Map HF config, tensor names, tokenizer and prompt templates using `tnsr-io` and `tnsr-lm`. Isolate network access behind an optional feature. |
+| [`tnsr-hf`](../crates/tnsr-hf/src/lib.rs) | Resolve local or pinned Hub files. Map HF config, tensor names, tokenizer and prompt templates using `tnsr-io` and `tnsr-lm`. Isolate network access behind an optional feature. |
 | [`tnsr-inference`](../crates/tnsr-inference/src/lib.rs) | Bind validated views to execution plans, manage sessions, KV pages, scheduling and sampling. Accept a normalized model description from `tnsr-lm`. No dependency on the Hub or server. |
-| **`tnsr-serve`** (new) | Compose loaders and inference. Own the model registry, request admission, HTTP, cancellation and streaming. |
+| [`tnsr-serve`](../crates/tnsr-serve/README.md) | Compose loaders and inference. Own the model registry, request admission, HTTP, cancellation and streaming. |
 | [`tnsr-cuda-kernels`](../crates/tnsr-cuda-kernels/src/decoder/rotary.rs), `tnsr-tile`, `tnsr-ptx`, `tnsr-cuda` | Describe kernels in Tile IR, lower to PTX and launch in the existing backend. Keep checkpoint parsing and HTTP out of the backend. |
 
 Use free functions or extension traits in `tnsr-io` for named parameter I/O.
@@ -71,8 +74,12 @@ dependencies into training via the root facade.
 
 ### Shared contracts to settle before parallel work
 
-The [storage contracts](../crates/tnsr-io/src/lib.rs) currently cover dense FP32
-and U32. Block encodings and the model and generation interfaces remain proposals.
+The [dense codec](../crates/tnsr-io/src/codec.rs) and
+[GGUF block views](../crates/tnsr-io/src/gguf.rs) share immutable backing
+allocations. [ModelSpec and WeightBinding](../crates/tnsr-lm/src/binding.rs)
+validate roles. `tnsr_hf::Model` owns prepared weights, tokenizer and revision.
+The server currently translates generated tokens into events directly.
+The table describes the longer-term interfaces.
 
 | Contract | Invariant |
 | --- | --- |

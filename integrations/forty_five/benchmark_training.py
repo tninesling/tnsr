@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import copy
 import hashlib
+from checkpoint_io import weights_path
 import inspect
 import json
 import math
@@ -100,7 +101,7 @@ def run(args):
     model = load_archive(args.archive, args.forty_five_root)
     original, native = make_batch(model, args.forty_five_root, args.transitions)
     report = dict(archive=str(args.archive.resolve()),
-                  archive_weights_sha256=hashlib.sha256((args.archive / "weights.f32").read_bytes()).hexdigest(),
+                  archive_weights_sha256=hashlib.sha256((weights_path(args.archive)).read_bytes()).hexdigest(),
                   model_source_sha256=hashlib.sha256((args.forty_five_root / "python/forty_five_ai/model.py").read_bytes()).hexdigest(),
                   train_source_sha256=hashlib.sha256((args.forty_five_root / "python/forty_five_ai/train.py").read_bytes()).hexdigest(),
                   torch_version=torch.__version__, gpu=torch.cuda.get_device_name(),

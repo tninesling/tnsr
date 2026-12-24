@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from time import monotonic
 
 from ..contracts import Tokenizer, digest, require
+from .checkpoint import archive, model_hash
 from ..expansion import reward
 from . import loop_data, rollouts
 from .overnight import gpu_guard, read
@@ -44,16 +45,6 @@ def arguments(argv=None):
         if isinstance(value, Path):
             setattr(args, key, value.resolve())
     return args
-
-
-def archive(path, persistent):
-    files = ["model/manifest.json", "model/weights.f32", "state.json"]
-    if persistent:
-        files.extend(["optimizer/manifest.json", "optimizer/weights.f32"])
-    hashes = {k: digest(path/k) for k in files}
-    if persistent:
-        require(read(path/"grpo.json") == hashes, "GRPO checkpoint checksum mismatch")
-    return hashes
 
 
 def plan(args):
@@ -94,7 +85,7 @@ def plan(args):
                 and bank["generator_sha256"] == digest(reward.__file__), "invalid reward bank")
         inputs["bank"] = bank["sha256"]
     root = Path(__file__).resolve().parents[1]
-    modules = ["rl/loop", "rl/worker", "rl/overnight", "rl/sampling", "rl/loop_data", "rl/rollouts",
+    modules = ["rl/loop", "rl/checkpoint", "rl/worker", "rl/overnight", "rl/sampling", "rl/loop_data", "rl/rollouts",
                "rl/score", "rl/problems", "rl/contrast",
                "rl/curriculum", "expansion/bridge", "expansion/reward", "evaluation/harness",
                "evaluation/runner", "contracts", "night/build", "night/score", "retention/long_score"]
@@ -188,8 +179,8 @@ def sample_round(args, inputs, history, codec, folder, worker=None):
                           reference_worker=worker.reference if worker else None, **options)
     expected = dict(seed=seed, temperature=args.temperature, split="train", checkpoint=str(parent),
                     offset=options["offset"], level=options["level"], decoder_sha256=inputs["trainer"],
-                    model_sha256=before["model/weights.f32"], tokenizer_sha256=inputs["tokenizer"],
-                    reference_sha256=inputs["reference"]["model/weights.f32"])
+                    model_sha256=model_hash(before), tokenizer_sha256=inputs["tokenizer"],
+                    reference_sha256=model_hash(inputs["reference"]))
     if args.cuda_inference:
         expected["cuda_inference"] = args.cuda_inference
     if args.resident_reference:
@@ -236,12 +227,12 @@ def restore(args, config):
         record = read(folder/"round.json")
         require(record["round"] == number and record["previous_sha256"] == digest(previous)
                 and record["report_sha256"] == digest(folder/"report.json")
-                and record["parent"] == before["model/weights.f32"]
-                and record["reference"] == config["inputs"]["reference"]["model/weights.f32"],
+                and record["parent"] == model_hash(before)
+                and record["reference"] == model_hash(config["inputs"]["reference"]),
                 "broken round history")
         if record["eligible"]:
             require(record["groups_sha256"] == digest(folder/"groups.jsonl")
-                    and read(folder/"updated/grpo.json") == record["archive"],
+                    and archive(folder/"updated", True) == record["archive"],
                     "changed groups or checkpoint identity")
         else:
             require(record["archive"] == before and not (folder/"updated").exists(),

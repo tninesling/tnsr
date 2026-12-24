@@ -1,7 +1,17 @@
 use super::*;
+
+fn fixture_model(directory: &Path) -> Model {
+    let weights = directory
+        .parent()
+        .unwrap()
+        .join("safetensors")
+        .join(directory.file_name().unwrap());
+    Model::load(&weights).unwrap()
+}
+
 fn check(backend: &str) {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/forty_five/fixtures/tiny");
-    let model = Model::load(&directory).unwrap();
+    let model = fixture_model(&directory);
     let reference: serde_json::Value =
         serde_json::from_slice(&std::fs::read(directory.join("reference.json")).unwrap()).unwrap();
     let batch: Observations = serde_json::from_value(reference["batch"].clone()).unwrap();
@@ -67,7 +77,7 @@ fn check_ppo(backend: &str, fixture: &str, tree_reductions: bool, cuda_graphs: b
     let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("examples/forty_five/fixtures")
         .join(fixture);
-    let model = Model::load(&directory).unwrap();
+    let model = fixture_model(&directory);
     let reference: serde_json::Value =
         serde_json::from_slice(&std::fs::read(directory.join("ppo.json")).unwrap()).unwrap();
     let batch = serde_json::from_value(reference["batch"].clone()).unwrap();
@@ -190,7 +200,7 @@ fn cpu_ppo_rejects_tree_policy() {
 fn separate_critic_gradient_isolation() {
     let directory =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/forty_five/fixtures/tiny-separate");
-    let model = Model::load(&directory).unwrap();
+    let model = fixture_model(&directory);
     let reference: serde_json::Value =
         serde_json::from_slice(&std::fs::read(directory.join("ppo.json")).unwrap()).unwrap();
     let batch: forty_five::ppo::Batch = serde_json::from_value(reference["batch"].clone()).unwrap();
@@ -204,7 +214,7 @@ fn separate_critic_gradient_isolation() {
         let graph: TensorGraph<f32> = loss.into();
         let output = *graph.toposort().last().unwrap();
         let graph = graph.with_gradients(output);
-        let mut executor = SimpleExecutor::new();
+        let mut executor = tnsr::SimpleExecutor::new();
         let feeds = batch.observations.inputs(&model.config).unwrap();
         executor
             .execute_with_indices(&graph, feeds.floats, feeds.indices)
@@ -255,7 +265,7 @@ fn auxiliary_match_value_uses_real_rows_and_preserves_hand_predictions() {
     settings.match_value_coef = 0.2;
     settings.pad_microbatches = true;
     let mut worker = Worker {
-        model: Model::load(&directory).unwrap(),
+        model: fixture_model(&directory),
         backend: "cpu".into(),
         predictions: HashMap::new(),
         trainer: None,

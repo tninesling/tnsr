@@ -4,6 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from ..contracts import Tokenizer, digest, require
+from .checkpoint import model_hash
 from . import loop, loop_data, rollouts, sampling
 
 
@@ -55,8 +56,8 @@ def probe(decoder, prior, out, windows=1, workers=3, cuda_inference=0):
     policy, ref, tokenizer, archive, inputs, samples, plan, cases = prepare(prior, windows)
     codec = Tokenizer.load(tokenizer)
     frozen = dict(checkpoint=str(policy), split="train", decoder_sha256=digest(decoder),
-                  temperature=plan["base"], model_sha256=archive["model/weights.f32"],
-                  reference_sha256=inputs["reference"]["model/weights.f32"],
+                  temperature=plan["base"], model_sha256=model_hash(archive),
+                  reference_sha256=model_hash(inputs["reference"]),
                   tokenizer_sha256=inputs["tokenizer"])
     if cuda_inference:
         frozen["cuda_inference"] = cuda_inference

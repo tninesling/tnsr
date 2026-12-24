@@ -1,9 +1,10 @@
-"""Export a forty-five PyTorch checkpoint or v8.4 ONNX weights to tnsr f32 archives."""
+"""Export a forty-five PyTorch checkpoint or v8.4 ONNX weights to tnsr Safetensors bundles."""
 from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
 import sys
+from checkpoint_io import load_weights, save_weights
 
 
 def import_project(root: Path):
@@ -87,26 +88,20 @@ def model_config(model):
 
 def export_model(model, directory: Path):
     import numpy as np
-    directory.mkdir(parents=True, exist_ok=False)
     policy = {id(parameter) for parameter in model.policy_parameters()}
     value = {id(parameter) for parameter in model.value_parameters()}
-    assert not policy & value
-    records = []
-    offset = 0
-    with (directory / "weights.f32").open("wb") as stream:
-        for name, parameter in sorted(model.named_parameters()):
-            data = parameter.detach().cpu().numpy().astype("<f4", copy=False)
-            if not np.isfinite(data).all():
-                raise ValueError(f"nonfinite parameter: {name}")
-            if id(parameter) not in policy | value:
-                raise ValueError(f"ungrouped parameter: {name}")
-            records.append(dict(name=name, shape=list(data.shape), offset=offset,
-                                count=data.size, group="policy" if id(parameter) in policy else "value"))
-            stream.write(data.tobytes(order="C"))
-            offset += data.size
-    manifest = dict(version=1, dtype="f32-le", data_file="weights.f32", config=model_config(model), tensors=records)
-    (directory / "manifest.json").write_text(json.dumps(manifest, indent=2))
-    return manifest
+    if policy & value:
+        raise ValueError("overlapping parameter groups")
+    arrays, groups = {}, {}
+    for name, parameter in model.named_parameters():
+        data = parameter.detach().cpu().numpy()
+        if data.dtype != np.float32 or id(parameter) not in policy | value:
+            raise ValueError(f"expected grouped FP32 parameter: {name}")
+        arrays[name] = data.astype("<f4", copy=False)
+        groups[name] = "policy" if id(parameter) in policy else "value"
+    config = model_config(model)
+    save_weights(directory, config, arrays, groups)
+    return dict(config=config, tensors=[dict(name=k, count=v.size) for k, v in arrays.items()])
 
 
 def main():
@@ -122,16 +117,15 @@ def main():
 
 def load_archive(directory: Path, root: Path):
     """Restore native weights to the original architecture for serving/export."""
-    import numpy as np
     import torch
     PolicyValueNet, _ = import_project(root)
-    manifest = json.loads((directory / "manifest.json").read_text())
-    if manifest["version"] != 1 or manifest["dtype"] != "f32-le":
-        raise ValueError("unsupported tnsr archive")
-    model = PolicyValueNet(action_dim=46, **manifest["config"])
-    data = np.fromfile(directory / manifest["data_file"], dtype="<f4")
-    state = {record["name"]: torch.from_numpy(data[record["offset"]:record["offset"] + record["count"]]
-             .copy().reshape(record["shape"])) for record in manifest["tensors"]}
+    config, arrays, groups = load_weights(directory)
+    model = PolicyValueNet(action_dim=46, **config)
+    policy = {id(p) for p in model.policy_parameters()}
+    expected = {k: "policy" if id(p) in policy else "value" for k, p in model.named_parameters()}
+    if expected != groups:
+        raise ValueError("unexpected model parameters or groups")
+    state = {k: torch.from_numpy(v.copy()) for k, v in arrays.items()}
     model.load_state_dict(state, strict=True)
     model.eval()
     return model

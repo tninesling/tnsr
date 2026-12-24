@@ -1,12 +1,27 @@
 //! Explicit forty-five actor/critic model assembled from tnsr primitives.
 pub mod ppo;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use tnsr::nn;
 use tnsr::parameters::NamedParameters;
 use tnsr::tensor::{IndexInputs, IndexTensor, Parameter, Shape, TensorExpr, ValueDType};
+use tnsr::{Runtime, SimpleExecutor};
+use tnsr_io::{Bundle, Snapshot};
+
+pub fn runtime(backend: &str) -> Result<Runtime<f32>> {
+    match backend {
+        "cpu" => Ok(Runtime::Cpu(SimpleExecutor::new())),
+        #[cfg(feature = "cuda")]
+        "cuda" => {
+            let mut executor = tnsr::ptx::PtxExecutor::try_new()?;
+            executor.set_matmul_precision(tnsr::tile::MatMulPrecision::StrictF32);
+            Ok(Runtime::Ptx(executor))
+        }
+        _ => bail!("unsupported backend {backend}; compile with --features cuda for GPU execution"),
+    }
+}
 
 type Tensor = TensorExpr<f32>;
 type Specs = BTreeMap<String, (Shape, &'static str)>;
@@ -47,12 +62,29 @@ fn norm_specs(specs: &mut Specs, prefix: &str, width: usize, group: &'static str
 }
 impl Model {
     pub fn load(directory: &Path) -> Result<Self> {
-        let (parameters, config) = NamedParameters::load(directory)?;
+        Self::from_bundle(&ppo::checkpoint::read(directory)?)
+    }
+    pub fn weights(&self) -> Result<Bundle> {
+        self.validate()?;
+        Ok(Bundle {
+            application: ppo::checkpoint::APPLICATION.into(),
+            model: Snapshot::capture(&self.parameters)?,
+            config: serde_json::to_value(&self.config)?,
+            optimizer: None,
+            state: None,
+        })
+    }
+    fn from_bundle(bundle: &Bundle) -> Result<Self> {
+        ensure!(
+            bundle.application == ppo::checkpoint::APPLICATION
+                && bundle.model.layout.aliases.is_empty(),
+            "unexpected PPO application or tied tensors"
+        );
         let model = Self {
-            parameters,
+            parameters: bundle.model.load_weights()?,
             mixed_bf16: false,
             packed_ffn_rows: None,
-            config: serde_json::from_value(config)?,
+            config: serde_json::from_value(bundle.config.clone())?,
         };
         model.validate()?;
         Ok(model)

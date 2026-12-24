@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 from ..contracts import Tokenizer, digest, require
+from .checkpoint import weights
 from ..evaluation.harness import render
 from .overnight import read
 from .prepare import verify_oracles
@@ -77,7 +78,7 @@ def evaluate(cp, decoder, tokenizer, out, workers):
     unchanged = sum(edits[i].strip() == edits[i+1].strip() for i in range(1,len(rows),3))
     both = sum(cases[i]["status"] == cases[i+1]["status"] == "pass" for i in range(1,len(rows),3))
     with out.open("x") as stream:
-        print(json.dumps(dict(split="dev", model=digest(cp/"model/weights.f32"), decoder=digest(decoder),
+        print(json.dumps(dict(split="dev", model=digest(weights(cp)), decoder=digest(decoder),
                               generator=digest(Path(__file__)), greedy=True, counts=counts,
                               unchanged=unchanged, both=both, cases=cases), indent=2), file=stream)
     print(cp, counts, "identical outputs", unchanged, "both right", both, flush=True)

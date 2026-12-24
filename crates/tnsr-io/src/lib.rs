@@ -3,11 +3,14 @@
 //! before installing anything into a trainer.
 mod bundle;
 mod codec;
+pub mod gguf;
 mod json;
 mod parameters;
 
 use anyhow::Result;
+pub use bundle::{Identity, is_bundle};
 pub use codec::{TensorView, decode, encode};
+pub use json::parse as parse_json;
 pub use safetensors::Dtype;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

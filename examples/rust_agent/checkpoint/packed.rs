@@ -1,10 +1,11 @@
-//! Persist exact quantized state in the finite-f32 NamedParameters archive.
-//! Each packed u32 occupies two consecutive f32s (low u16 first). Raw f32
-//! bitcasts could create NaNs. Scales are saved verbatim, never recomputed.
+//! Native packed checkpoints store U32 words and original FP32 scales.
+//! Legacy archives split each packed word across two finite FP32 limbs.
+
 use super::{NamedParameters, RotaryDecoder};
 use anyhow::{Context, Result, ensure};
 use std::collections::HashMap;
 use tnsr::training::quantized::{BLOCK_SIZE, MomentKind, QuantizedMoment, QuantizedMoments};
+use tnsr_io::{Layout, Snapshot, TensorMap, TensorView};
 
 fn prefix(key: &str, name: &str, shape: &[usize]) -> String {
     // Packed dimensions alone cannot distinguish transposes or short tails.
@@ -16,6 +17,7 @@ fn prefix(key: &str, name: &str, shape: &[usize]) -> String {
     format!("q8.v1.{key}.{dims}.{name}")
 }
 
+#[cfg(test)]
 fn halves(words: &[u32]) -> Vec<f32> {
     words
         .iter()
@@ -43,6 +45,7 @@ fn words(values: &[f32]) -> Result<Vec<u32>> {
         .collect())
 }
 
+#[cfg(test)]
 pub(super) fn encode(
     model: &RotaryDecoder,
     mut moments: HashMap<usize, QuantizedMoments>,
@@ -79,6 +82,82 @@ pub(super) fn encode(
     }
     ensure!(moments.is_empty(), "unexpected packed optimizer state");
     Ok(archive)
+}
+
+pub(super) fn snapshot(
+    model: &RotaryDecoder,
+    mut moments: HashMap<usize, QuantizedMoments>,
+    is_muon: impl Fn(usize) -> bool,
+) -> Result<Snapshot> {
+    let mut tensors = TensorMap::new();
+    let mut layout = Layout::default();
+    for (name, entry) in model.parameters().iter() {
+        let id = entry.parameter.id();
+        let pair = moments
+            .remove(&id)
+            .with_context(|| format!("missing packed state for {name}"))?;
+        ensure!(
+            pair.first().element_count() == entry.parameter.shape().iter().product::<usize>()
+                && pair.second().is_none() == is_muon(id),
+            "packed moment layout mismatch for {name}"
+        );
+        for (key, moment) in [("first", Some(pair.first())), ("second", pair.second())] {
+            let Some(moment) = moment else { continue };
+            let words = TensorView::from_u32(vec![moment.words().len()], moment.words())?;
+            let scales = TensorView::from_f32(vec![moment.scales().len()], moment.scales())?;
+            for (field, view) in [("words", words), ("scales", scales)] {
+                let path = format!("{key}.{field}.{name}");
+                layout.groups.insert(path.clone(), entry.group.clone());
+                tensors.insert(path, view);
+            }
+        }
+    }
+    ensure!(moments.is_empty(), "unexpected packed optimizer state");
+    Ok(Snapshot { tensors, layout })
+}
+
+pub(super) fn restore(
+    model: &RotaryDecoder,
+    snapshot: &Snapshot,
+    is_muon: impl Fn(usize) -> bool,
+) -> Result<HashMap<usize, QuantizedMoments>> {
+    ensure!(
+        snapshot.layout.aliases.is_empty(),
+        "unexpected packed aliases"
+    );
+    let mut tensors: HashMap<_, _> = snapshot.tensors.iter().collect();
+    let mut moments = HashMap::new();
+    for (name, entry) in model.parameters().iter() {
+        let id = entry.parameter.id();
+        // ModelConfig fixes the original shape by name, including orientation.
+        // Do not infer it from rounded word or scale counts.
+        let n = entry.parameter.shape().iter().product::<usize>();
+        let mut read = |key: &str, kind| {
+            let mut take = |field: &str, count| {
+                let path = format!("{key}.{field}.{name}");
+                let tensor = tensors
+                    .remove(&path)
+                    .with_context(|| format!("missing {path}"))?;
+                ensure!(
+                    snapshot.layout.groups.get(&path) == Some(&entry.group)
+                        && tensor.shape() == [count],
+                    "wrong group or shape for {path}"
+                );
+                Ok(tensor)
+            };
+            let words = take("words", n.div_ceil(4))?.to_u32()?;
+            let scales = take("scales", n.div_ceil(BLOCK_SIZE))?.to_f32()?;
+            QuantizedMoment::from_parts(kind, n, words, scales)
+                .with_context(|| format!("invalid {key} moment for {name}"))
+        };
+        let first = read("first", MomentKind::First)?;
+        let second = (!is_muon(id))
+            .then(|| read("second", MomentKind::Second))
+            .transpose()?;
+        moments.insert(id, QuantizedMoments::from_parts(first, second)?);
+    }
+    ensure!(tensors.is_empty(), "unexpected packed optimizer tensors");
+    Ok(moments)
 }
 
 pub(super) fn decode(

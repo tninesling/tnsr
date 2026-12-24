@@ -19,33 +19,43 @@
 //! ```
 mod cache;
 mod linear;
+mod matrix;
+pub mod scheduler;
 mod session;
 use anyhow::{Context, Result, ensure};
 use cache::KvCache;
-use linear::Linear;
+pub use matrix::Matrix;
+use matrix::{Embedding, Projection};
 pub use session::{GptSession, TokenSession};
+use std::sync::Arc;
 use tnsr_core::parameters::NamedParameters;
 use tnsr_nn::{RotaryDecoder, RotaryDecoderConfig};
 
 struct Layer {
     attention_norm: Vec<f32>,
-    qkv: Linear,
-    out: Linear,
+    qkv: Projection,
+    qkv_bias: Option<Vec<f32>>,
+    out: Projection,
     ffn_norm: Vec<f32>,
-    gate: Linear,
-    up: Linear,
-    down: Linear,
+    gate: Projection,
+    up: Projection,
+    down: Projection,
 }
 
-/// A single request stream with packed CPU weights and independent KV caches.
-pub struct Decoder {
-    config: RotaryDecoderConfig,
-    embeddings: Vec<f32>,
-    output: Linear,
+struct PackedModel {
+    embeddings: Embedding,
+    output: Projection,
     layers: Vec<Layer>,
-    steps: Vec<(usize, KvCache)>,
     final_norm: Vec<f32>,
     rotations: Vec<(f32, f32)>,
+}
+
+/// A single request stream with shared immutable CPU weights and independent KV caches.
+pub struct Decoder {
+    config: RotaryDecoderConfig,
+    weights: Arc<PackedModel>,
+    steps: Vec<(usize, KvCache)>,
+    reused: usize,
     position: usize,
     prompt: Vec<u32>,
     prompt_logits: Vec<f32>,
@@ -85,22 +95,32 @@ impl Layer {
         c: RotaryDecoderConfig,
         rotations: &[(f32, f32)],
         position: usize,
-    ) {
-        let mut qkv = self.qkv.project(&norm(x, &self.attention_norm, c.epsilon));
+    ) -> Result<()> {
+        let mut qkv = self
+            .qkv
+            .project(&norm(x, &self.attention_norm, c.epsilon))?;
+        if let Some(bias) = &self.qkv_bias {
+            for row in qkv.chunks_exact_mut(bias.len()) {
+                for (value, offset) in row.iter_mut().zip(bias) {
+                    *value += offset;
+                }
+            }
+        }
         let context = cache.attention(&mut qkv, c.width, c.heads, rotations, position);
-        for (v, y) in x.iter_mut().zip(self.out.project(&context)) {
+        for (v, y) in x.iter_mut().zip(self.out.project(&context)?) {
             *v += y;
         }
         let normalized = norm(x, &self.ffn_norm, c.epsilon);
-        let mut gate = self.gate.project(&normalized);
-        for (v, u) in gate.iter_mut().zip(self.up.project(&normalized)) {
+        let mut gate = self.gate.project(&normalized)?;
+        for (v, u) in gate.iter_mut().zip(self.up.project(&normalized)?) {
             let z = (-v.abs()).exp();
             let sigmoid = if *v < 0. { z } else { 1. } / (1. + z);
             *v = (*v * sigmoid) * u;
         }
-        for (v, y) in x.iter_mut().zip(self.down.project(&gate)) {
+        for (v, y) in x.iter_mut().zip(self.down.project(&gate)?) {
             *v += y;
         }
+        Ok(())
     }
 }
 
@@ -132,11 +152,20 @@ impl Decoder {
         kv_heads: usize,
         windows: &[Option<usize>],
     ) -> Result<Self> {
-        config.parameter_count()?;
-        ensure!(
-            kv_heads > 0 && config.heads.is_multiple_of(kv_heads),
-            "KV heads must divide query heads"
-        );
+        Self::from_projections(config, params, kv_heads, windows, None, None)
+    }
+
+    /// Optional untied output rows [vocab, width] and one packed Q/K/V bias
+    /// per physical layer. Biases are applied before rotary encoding.
+    pub fn from_projections(
+        config: RotaryDecoderConfig,
+        params: &NamedParameters,
+        kv_heads: usize,
+        windows: &[Option<usize>],
+        output: Option<&[f32]>,
+        biases: Option<&[Vec<f32>]>,
+    ) -> Result<Self> {
+        config.parameter_count_with_kv_heads(kv_heads)?;
         ensure!(
             windows.len() == config.effective_layers()? && !windows.contains(&Some(0)),
             "expected one nonzero window or None per logical layer"
@@ -147,6 +176,21 @@ impl Decoder {
         );
         let w = config.width;
         let kv_width = (w / config.heads) * kv_heads;
+        if let Some(biases) = biases {
+            ensure!(
+                biases.len() == config.layers
+                    && biases
+                        .iter()
+                        .all(|b| b.len() == w + 2 * kv_width && b.iter().all(|x| x.is_finite())),
+                "invalid QKV projection biases"
+            );
+        }
+        if let Some(output) = output {
+            ensure!(
+                output.len() == config.vocab * w && output.iter().all(|x| x.is_finite()),
+                "invalid output projection"
+            );
+        }
         let mut steps = Vec::new();
         steps.try_reserve_exact(windows.len())?;
         for (index, &window) in config.layer_order()?.into_iter().zip(windows) {
@@ -157,7 +201,7 @@ impl Decoder {
         }
         let hidden = config.hidden;
         let embeddings = params.get("token.weight", &[config.vocab, w])?.values()?;
-        let output = Linear::new(&embeddings, w);
+        let output = Projection::new(output.unwrap_or(&embeddings), w);
         let final_norm = params.get("final_norm.weight", &[w])?.values()?;
         let mut layers = Vec::new();
         for i in 0..config.layers {
@@ -166,12 +210,13 @@ impl Decoder {
                     .get(&format!("layer.{i}.{part}.weight"), shape)?
                     .values()
             };
-            let linear = |part: &str, rows: usize, cols: usize| -> Result<Linear> {
-                Ok(Linear::new(&get(part, &[rows, cols])?, cols))
+            let linear = |part: &str, rows: usize, cols: usize| -> Result<Projection> {
+                Ok(Projection::new(&get(part, &[rows, cols])?, cols))
             };
             layers.push(Layer {
                 attention_norm: get("attn_norm", &[w])?,
                 qkv: linear("qkv", w + 2 * kv_width, w)?,
+                qkv_bias: biases.map(|b| b[i].clone()),
                 out: linear("out", w, w)?,
                 ffn_norm: get("ffn_norm", &[w])?,
                 gate: linear("gate", hidden, w)?,
@@ -180,18 +225,46 @@ impl Decoder {
             });
         }
         let rotations = rotation_table(config, config.max_sequence)?;
-        Ok(Self {
-            config,
-            embeddings,
+        let weights = PackedModel {
+            embeddings: Embedding::Dense(embeddings),
             output,
             layers,
-            steps,
             final_norm,
             rotations,
+        };
+        Ok(Self::empty(config, Arc::new(weights), steps))
+    }
+
+    fn empty(
+        config: RotaryDecoderConfig,
+        weights: Arc<PackedModel>,
+        steps: Vec<(usize, KvCache)>,
+    ) -> Self {
+        Self {
+            config,
+            weights,
+            steps,
+            reused: 0,
             position: 0,
             prompt: Vec::new(),
             prompt_logits: Vec::new(),
-        })
+        }
+    }
+
+    /// Start an empty session at this exact weight revision. No request state
+    /// (tokens, KV storage, logits or sampling history) crosses the boundary.
+    pub fn fork(&self) -> Self {
+        let steps = self
+            .steps
+            .iter()
+            .map(|(i, c)| (*i, KvCache::new(c.width, c.limit)))
+            .collect();
+        Self::empty(self.config, Arc::clone(&self.weights), steps)
+    }
+
+    /// Number of prompt tokens skipped by the most recent successful prefill.
+    pub fn reused_tokens(&self) -> usize {
+        self.reused
     }
 
     /// Bytes occupied by live key and value elements at all logical layers.
@@ -213,6 +286,7 @@ impl Decoder {
     /// Drop the live prefix while keeping its backing storage for the next call.
     pub fn reset(&mut self) {
         self.position = 0;
+        self.reused = 0;
         self.prompt.clear();
         self.prompt_logits.clear();
         for (_, cache) in &mut self.steps {
@@ -221,26 +295,44 @@ impl Decoder {
         }
     }
 
-    /// Rewind to the exact same prefix when sampling multiple answers. Only
-    /// prompt state survives. Neither response tokens nor RNG state are shared.
+    /// Replace the current request. Reuse an exact leading sequence from the
+    /// previous prompt within this session, never tokens from its response.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        self.prefill_chunked(tokens, 128)
+    }
+
+    /// Process at most `chunk_size` token rows per forward pass. Only the
+    /// final row needs a vocabulary projection. Call [Self::reset] first to
+    /// disable reuse when switching isolation scopes.
+    pub fn prefill_chunked(&mut self, tokens: &[u32], chunk_size: usize) -> Result<Vec<f32>> {
+        ensure!(chunk_size > 0, "empty prefill chunk size");
         session::validate_prompt(self, tokens)?;
-        // Recompute if a response overwrote any part of a prompt ring.
-        // This keeps local caches bounded even across many sampled branches.
-        if tokens == self.prompt
-            && (self.position == tokens.len()
-                || self.steps.iter().all(|(_, c)| self.position <= c.limit))
-        {
-            self.position = tokens.len();
-            for (_, cache) in &mut self.steps {
-                let len = self.position.min(cache.limit) * cache.width;
-                cache.keys.truncate(len);
-                cache.values.truncate(len);
-            }
+        let mut shared = tokens
+            .iter()
+            .zip(&self.prompt)
+            .take_while(|(a, b)| a == b)
+            .count();
+        if shared == tokens.len() && tokens.len() != self.prompt.len() {
+            // We only retained logits at the end of the previous prompt.
+            shared -= 1;
+        }
+        if shared != self.position && self.steps.iter().any(|(_, c)| self.position > c.limit) {
+            // Rewinding a wrapped ring would require evicted rows.
+            shared = 0;
+        }
+        self.position = shared;
+        self.reused = shared;
+        for (_, cache) in &mut self.steps {
+            let len = shared.min(cache.limit) * cache.width;
+            cache.keys.truncate(len);
+            cache.values.truncate(len);
+        }
+        if shared == tokens.len() {
             return Ok(self.prompt_logits.clone());
         }
-        self.reset();
-        let logits = self.append(tokens)?;
+        self.prompt.clear();
+        self.prompt_logits.clear();
+        let logits = self.forward(&tokens[shared..], chunk_size)?;
         self.prompt.extend_from_slice(tokens);
         self.prompt_logits.clone_from(&logits);
         Ok(logits)
@@ -255,6 +347,21 @@ impl Decoder {
                 && tokens.iter().all(|&t| (t as usize) < c.vocab),
             "invalid decoder input"
         );
+        self.forward(tokens, tokens.len())
+    }
+
+    fn forward(&mut self, tokens: &[u32], chunk_size: usize) -> Result<Vec<f32>> {
+        let result = self.forward_chunks(tokens, chunk_size);
+        if result.is_err() {
+            // A fallible row reader may fail after some logical layers advanced.
+            self.reset();
+        }
+        result
+    }
+
+    fn forward_chunks(&mut self, tokens: &[u32], chunk_size: usize) -> Result<Vec<f32>> {
+        let c = self.config;
+        let model = &self.weights;
         // Reserve all layers before mutating the live prefix.
         for (_, cache) in &mut self.steps {
             cache.reserve(self.position + tokens.len())?;
@@ -262,21 +369,23 @@ impl Decoder {
         let mut x = Vec::new();
         x.try_reserve_exact(
             c.width
-                .checked_mul(tokens.len())
+                .checked_mul(tokens.len().min(chunk_size))
                 .context("input shape overflow")?,
         )?;
-        for &token in tokens {
-            let start = token as usize * c.width;
-            x.extend_from_slice(&self.embeddings[start..start + c.width]);
+        for chunk in tokens.chunks(chunk_size) {
+            x.clear();
+            for &token in chunk {
+                model.embeddings.append(&mut x, token as usize, c.width)?;
+            }
+            for (index, cache) in &mut self.steps {
+                model.layers[*index].apply(cache, &mut x, c, &model.rotations, self.position)?;
+            }
+            self.position += chunk.len();
         }
-        for (index, cache) in &mut self.steps {
-            self.layers[*index].apply(cache, &mut x, c, &self.rotations, self.position);
-        }
-        self.position += tokens.len();
         let last = &x[x.len() - c.width..];
-        Ok(self
+        model
             .output
-            .project(&norm(last, &self.final_norm, c.epsilon)))
+            .project(&norm(last, &model.final_norm, c.epsilon))
     }
 }
 

@@ -1,15 +1,15 @@
 //! CUDA training for an editor that reconstructs a missing span of Rust.
-mod checkpoint;
+pub mod checkpoint;
+use checkpoint::model;
 mod corpus;
 mod evaluation;
 use anyhow::{Context, Result, ensure};
 use clap::Args;
-use corpus::{Corpus, LEN, VOCAB};
+use corpus::{Corpus, LEN};
 pub use evaluation::{fill, score};
 use std::{fs, path::PathBuf, time::Instant};
 use tnsr::{
     graph::{GradientOptions, TensorGraph},
-    nn::{Gpt, GptConfig},
     ptx::{
         PtxReductionMode,
         resident::{AdamGroup, ResidentAdam},
@@ -38,18 +38,6 @@ pub struct Options {
     /// Stop after this many consecutive validations without improvement.
     #[arg(long, default_value_t = 10)]
     patience: usize,
-}
-
-fn model() -> Gpt {
-    Gpt::new(GptConfig {
-        vocab_size: VOCAB,
-        max_sequence_length: LEN,
-        embed_dim: 512,
-        num_heads: 8,
-        feed_forward_dim: 2048,
-        num_layers: 8,
-        layer_norm_epsilon: 1e-5,
-    })
 }
 
 fn rate(step: usize, total: usize, peak: f32) -> f32 {
@@ -217,8 +205,16 @@ pub fn run(args: Options) -> Result<()> {
         retained.push(dir.clone());
         for old in &retained {
             if old != &dir && Some(old) != best_path.as_ref() {
-                fs::remove_file(old.join("manifest.json"))?;
-                fs::remove_file(old.join("weights.f32"))?;
+                for file in [
+                    "checkpoint.json",
+                    "checkpoint.sha256",
+                    "config.json",
+                    "state.json",
+                    "model.safetensors",
+                    "optimizer.safetensors",
+                ] {
+                    fs::remove_file(old.join(file))?;
+                }
                 fs::remove_dir(old)?;
             }
         }

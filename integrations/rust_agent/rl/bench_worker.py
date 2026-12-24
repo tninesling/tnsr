@@ -10,7 +10,8 @@ import subprocess
 import time
 
 from ..contracts import digest, require
-from .worker_compare import archive, check_atol, compare, read
+from .checkpoint import archive, model_hash
+from .worker_compare import check_atol, compare, read
 
 
 def arguments(argv=None):
@@ -124,7 +125,7 @@ def run_arm(args, inputs, mode):
             rows.extend(records)
 
     # Hash off the clock, independently of the markers emitted by the trainer.
-    previous = inputs["checkpoint"]["model/weights.f32"]
+    previous = model_hash(inputs["checkpoint"])
     phases = Counter()
     for row, req, group, step in zip(rows, requests, inputs["groups"], steps, strict=True):
         checkpoint = Path(req["output"])
@@ -135,7 +136,7 @@ def run_arm(args, inputs, mode):
                 and state["dataset_sha256"] == group and state["optimizer"]["cuda"]
                 and not state["optimizer"]["model_only"], "wrong checkpoint lineage")
         row["archive"] = archive(checkpoint, True)
-        previous = row["archive"]["model/weights.f32"]
+        previous = model_hash(row["archive"])
         phases.update(row["phase_seconds"])
     return dict(process_seconds=elapsed, phase_seconds=dict(phases), requests=rows,
                 warm_seconds=sum(row["wall_seconds"] for row in rows[1:]))
@@ -154,7 +155,7 @@ def benchmark(args):
         (args.out/mode/"timings.json").write_text(json.dumps(arms[mode], indent=2)+"\n")
     require(digest(args.trainer) == inputs["trainer"] and digest(args.tokenizer) == inputs["tokenizer"]
             and list(map(digest, args.groups)) == inputs["groups"]
-            and archive(args.checkpoint, "optimizer/weights.f32" in inputs["checkpoint"])
+            and archive(args.checkpoint, inputs["first_step"] > 0)
             == inputs["checkpoint"], "benchmark inputs changed")
     result = summary(args.out, inputs, arms, args.atol, rehash=False)
     (args.out/"comparison.json").write_text(json.dumps(result["comparisons"], indent=2)+"\n")

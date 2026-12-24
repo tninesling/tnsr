@@ -1,6 +1,6 @@
 """Build a Forty-Five ONNX actor directly from a native tnsr archive."""
 import argparse
-import json
+from checkpoint_io import load_weights
 import math
 from pathlib import Path
 
@@ -10,31 +10,8 @@ from onnx import TensorProto, helper, numpy_helper
 
 
 def load_policy(directory):
-    manifest = json.loads((directory / "manifest.json").read_text())
-    filename = manifest["data_file"]
-    if manifest["version"] != 1 or manifest["dtype"] != "f32-le":
-        raise ValueError("expected a version 1 little-endian f32 archive")
-    if not filename or Path(filename).name != filename or filename == "..":
-        raise ValueError("expected a single-component data filename")
-    data = np.frombuffer((directory / filename).read_bytes(), dtype="<f4")
-    if not np.isfinite(data).all():
-        raise ValueError("nonfinite weights")
-    cursor, names, policy = 0, set(), {}
-    for record in manifest["tensors"]:
-        name, shape, count = record["name"], record["shape"], record["count"]
-        if name in names or record["group"] not in ("policy", "value"):
-            raise ValueError(f"{name}: duplicate tensor or unknown group")
-        names.add(name)
-        if (any(type(x) is not int or x <= 0 for x in shape)
-                or record["offset"] != cursor or math.prod(shape) != count
-                or cursor + count > data.size):
-            raise ValueError(f"{name}: invalid offset, count or shape")
-        if record["group"] == "policy":
-            policy[name] = data[cursor:cursor + count].reshape(shape)
-        cursor += count
-    if cursor != data.size:
-        raise ValueError("unclaimed weights in archive")
-    return manifest["config"], policy
+    config, weights, groups = load_weights(directory)
+    return config, {name: data for name, data in weights.items() if groups[name] == "policy"}
 
 
 class Actor:

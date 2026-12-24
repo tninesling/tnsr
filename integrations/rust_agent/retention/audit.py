@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 
+from ..checkpoints import model_digest
 from ..contracts import digest, require
 from .run import DEFAULT, config, load
 
@@ -42,7 +43,7 @@ def audit(day, root, recipe):
     rows = []
     validation = None
     task_hashes = {}
-    weights = digest(day/recipe["base"]/"model/weights.f32")
+    weights = model_digest(day/recipe["base"])
     trainer = digest(root/"trainer")
     decoder = digest(day/"eval_cpu")
     tokenizer = digest(day/"tokenizer.json")
@@ -71,7 +72,7 @@ def audit(day, root, recipe):
                     state["schedule"]["total"]==recipe["schedule_targets"] and
                     math.isclose(state["schedule"]["peak"],arm["peak_lr"],rel_tol=1e-6),
                     "checkpoint does not match recipe")
-            sha = digest(cp/"model/weights.f32")
+            sha = model_digest(cp)
             agreement = load(cp/"agreement.json")
             word = load(root/"cloze"/f"{name}-{step}.json")
             require(agreement["weights"]==word["weights"]==sha, "wrong language checkpoint")

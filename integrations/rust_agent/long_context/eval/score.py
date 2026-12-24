@@ -4,6 +4,7 @@ import json
 import math
 import subprocess
 
+from ...checkpoints import model_digest
 from ...contracts import digest, require
 from . import BANDS, CHOICES, LENGTHS, line
 
@@ -86,7 +87,7 @@ def run(panel, trainer, checkpoint, output, sequence=None, timeout=7200):
     lengths = sequence or [n for n in LENGTHS if n <= state["sequence"]]
     require(lengths and max(lengths) <= state["sequence"], "checkpoint context too short")
     requests, labels = read_panel(panel, lengths)
-    weight_hash = digest(checkpoint / "model/weights.f32")
+    weight_hash = model_digest(checkpoint)
     command = [trainer.resolve(), "score-next", checkpoint, tokenizer]
     result = subprocess.run(command, input="".join(map(line, requests)), text=True,
                             check=True, stdout=subprocess.PIPE, timeout=timeout)

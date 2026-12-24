@@ -257,7 +257,8 @@ def update(torch, np, args, native):
     metadata_path.write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n")
     return dict(scope="first-update numerical screen only; other operators and Adam are PyTorch, not tnsr",
                 native_project_qualification=False, performance_claim=False, config=config,
-                archive=fingerprint(args.archive / "manifest.json"), fixture=fingerprint(args.archive / manifest["data_file"]),
+                archive=fingerprint(args.archive / ("checkpoint.json" if "header_bytes" in manifest else "manifest.json")),
+                fixture=fingerprint(args.archive / manifest["data_file"]),
                 metrics=metrics, memory=reference.memory(torch))
 
 

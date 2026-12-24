@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 
+from ..checkpoints import model_digest
 from ..contracts import digest, require
 from ..evaluation.runner import Checker
 from ..night.build import read_tasks, source
@@ -51,7 +52,7 @@ def score(day, bank, cp, split, paired=False):
     checker = Checker(True, 5)
     rows = evaluate(day, cp, tasks, checker)
     results = dict(counts=Counter(r["status"] for r in rows),rows=rows,
-                   tasks=digest(bank/f"{split}.jsonl"),model=digest(cp/"model/weights.f32"),
+                   tasks=digest(bank/f"{split}.jsonl"),model=model_digest(cp),
                    decoder=digest(day/"eval_cpu"))
     results["by_domain"] = {
         domain: Counter(r["status"] for r in rows if r["domain"] == domain)

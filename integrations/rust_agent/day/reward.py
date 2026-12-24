@@ -6,6 +6,7 @@ from pathlib import Path
 import select
 import subprocess
 
+from ..checkpoints import model_digest
 from ..contracts import Tokenizer, digest, require
 from ..evaluation.harness import decode, render
 from ..evaluation.runner import Checker
@@ -59,7 +60,7 @@ def trial(root, checkpoint, samples=8, temperature=.8):
                  successes=sum(r["passed"] for r in rows),
                  histogram=Counter(r["passed"] for r in rows))
     print(checkpoint, stats, flush=True)
-    result = dict(stats=stats, rows=rows, weights=digest(checkpoint/"model/weights.f32"),
+    result = dict(stats=stats, rows=rows, weights=model_digest(checkpoint),
                   tasks=digest(root/"tree_dev.jsonl"), decoder=digest(root/"sample_cpu"))
     target.write_text(json.dumps(result, indent=2))
 

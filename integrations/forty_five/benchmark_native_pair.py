@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from checkpoint_io import weights_path
 import json
 import math
 import os
@@ -39,7 +40,7 @@ def run(args):
         raise ValueError('the compute-only BF16 experiment substitutes TF32x3 matmuls')
     report = dict(microbatch=args.microbatch, settings=settings, warmup_count=args.warmups,
                   repeats=args.repeats, archive=str(args.archive.resolve()),
-                  archive_weights_sha256=hashlib.sha256((args.archive/'weights.f32').read_bytes()).hexdigest(),
+                  archive_weights_sha256=hashlib.sha256((weights_path(args.archive)).read_bytes()).hexdigest(),
                   batch_sha256=hashlib.sha256(args.batch.read_bytes()).hexdigest(),
                   worker_paths=[str(path) for path in paths],
                   worker_hashes=[hashlib.sha256(path.read_bytes()).hexdigest() for path in paths],

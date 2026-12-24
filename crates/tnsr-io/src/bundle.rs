@@ -15,6 +15,25 @@ const CONFIG: &str = "config.json";
 const OPTIMIZER: &str = "optimizer.safetensors";
 const STATE: &str = "state.json";
 
+/// Digest of the exact descriptor and of its verified policy payload.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity {
+    pub descriptor_sha256: String,
+    pub model_sha256: String,
+}
+
+/// A partial or malformed bundle must never fall back to a legacy reader.
+pub fn is_bundle(directory: &Path) -> Result<bool> {
+    for name in [DESCRIPTOR, MODEL, OPTIMIZER] {
+        match directory.join(name).symlink_metadata() {
+            Ok(_) => return Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(false)
+}
+
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum Kind {
@@ -104,6 +123,10 @@ impl Bundle {
     /// Verify the complete generation, including any training payloads.
     /// No fallback to another format is attempted on failure.
     pub fn open(directory: &Path) -> Result<Self> {
+        Ok(Self::open_with_identity(directory)?.0)
+    }
+
+    pub fn open_with_identity(directory: &Path) -> Result<(Self, Identity)> {
         let mut actual = BTreeSet::new();
         for entry in fs::read_dir(directory).context("list checkpoint")? {
             let entry = entry?;
@@ -120,8 +143,9 @@ impl Bundle {
         }
         let descriptor =
             fs::read(directory.join(DESCRIPTOR)).context("read checkpoint descriptor")?;
+        let descriptor_sha256 = sha256(&descriptor);
         ensure!(
-            fs::read(directory.join(CHECKSUM))? == sha256(&descriptor).as_bytes(),
+            fs::read(directory.join(CHECKSUM))? == descriptor_sha256.as_bytes(),
             "checkpoint descriptor checksum mismatch"
         );
         let desc: Descriptor = serde_json::from_value(json::parse(&descriptor)?)
@@ -166,7 +190,13 @@ impl Bundle {
                 .transpose()?,
         };
         bundle.validate()?;
-        Ok(bundle)
+        Ok((
+            bundle,
+            Identity {
+                descriptor_sha256,
+                model_sha256: desc.files[MODEL].sha256.clone(),
+            },
+        ))
     }
 
     /// Require a complete training generation for the expected application.
@@ -229,6 +259,10 @@ impl Bundle {
     /// Stage, verify and atomically publish to a fresh sibling on Linux and macOS.
     /// A parent sync error after rename leaves the completed generation in place.
     pub fn publish(&self, directory: &Path) -> Result<()> {
+        self.publish_with_identity(directory).map(|_| ())
+    }
+
+    pub fn publish_with_identity(&self, directory: &Path) -> Result<Identity> {
         publish_with(directory, |staging| self.write(staging))
     }
 }
@@ -240,7 +274,7 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn publish_with(directory: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
+fn publish_with(directory: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Result<Identity> {
     let parent = directory.parent().context("missing checkpoint parent")?;
     let parent = if parent.as_os_str().is_empty() {
         Path::new(".")
@@ -254,14 +288,16 @@ fn publish_with(directory: &Path, write: impl FnOnce(&Path) -> Result<()>) -> Re
         .suffix(".tmp")
         .tempdir_in(parent)?;
     write(staging.path()).context("write staged checkpoint")?;
-    Bundle::open(staging.path()).context("verify staged checkpoint")?;
+    let (_, identity) =
+        Bundle::open_with_identity(staging.path()).context("verify staged checkpoint")?;
     File::open(staging.path())?.sync_all()?;
     rename_new(staging.path(), directory).context("publish checkpoint without replacement")?;
     // Disarm cleanup so a subsequent user of the old staging path is safe.
     let _ = staging.keep();
     File::open(parent)?
         .sync_all()
-        .context("sync checkpoint parent")
+        .context("sync checkpoint parent")?;
+    Ok(identity)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

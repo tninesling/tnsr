@@ -8,6 +8,7 @@ import subprocess
 
 from ..apollo.eval_loss import score
 from ..contracts import SPECIAL, Tokenizer, digest, require
+from .checkpoint import weights
 from ..day.language import prompts
 from ..evaluation.harness import render
 from ..evaluation.runner import Checker
@@ -105,7 +106,7 @@ def assess(trainer, checkpoint, tokenizer, out, workers, samples, seed, apollo):
         second = attempts([tasks[i] for i in retry], queries)
         for i, (edit, result) in zip(retry, second, strict=True):
             cases[i].update(revision=edit, retry_status=result["status"], final=result["hidden_pass"])
-    summary = dict(split="dev", checkpoint=str(checkpoint), model_sha256=digest(checkpoint/"model/weights.f32"),
+    summary = dict(split="dev", checkpoint=str(checkpoint), model_sha256=digest(weights(checkpoint)),
                    decoder_sha256=digest(trainer), tokenizer_sha256=digest(tokenizer), seed=seed,
                    greedy=summarize(cases, "greedy"), after_repair=summarize(cases, "final"),
                    compiled=sum(c["compiled"] for c in cases), prompts=len(cases),

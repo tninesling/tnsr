@@ -62,6 +62,18 @@ class ValidationTests(unittest.TestCase):
         function(value)
         path.write_text(json.dumps(value))
 
+    def test_safetensors_qualification_and_digest(self):
+        self.archive = self.root / "native_fixture"
+        values = {"a": self.original[:2], "b": self.original[2:]}
+        validator.tnsr_bundle.publish(self.archive, "transformer-bench", self.config,
+                                      {"a": [2], "b": [3]}, dict.fromkeys(values, "train"),
+                                      values.__getitem__, preserve_order=True)
+        self.assertTrue(self.run_validation()["qualified"])
+        with (self.archive / "model.safetensors").open("ab") as stream:
+            stream.write(b"!")
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.run_validation()
+
     def test_correct_clipped_gradient_and_first_adam_update_qualify(self):
         result = self.run_validation()
         self.assertTrue(result["qualified"])

@@ -16,6 +16,10 @@ import tarfile
 import threading
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import tnsr_bundle
+
+
 try:
     from . import desktop_contexts
 except ImportError:
@@ -74,9 +78,9 @@ def implementation_hashes(archive):
                         hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
         if not {"Cargo.toml", "Cargo.lock", "examples/transformer_training_bench.rs"} <= hashes.keys():
             raise ValueError("candidate source archive is missing compilation inputs")
-    # These three programs actually execute from the current environment.
+    # These programs actually execute from the current environment.
     for path in [REFERENCE, Path(__file__).resolve(), Path(__file__).with_name("validate.py").resolve(),
-                 Path(desktop_contexts.__file__).resolve()]:
+                 Path(desktop_contexts.__file__).resolve(), Path(tnsr_bundle.__file__).resolve()]:
         hashes[str(path.relative_to(ROOT))] = sha256(path)
     return hashes
 
@@ -348,10 +352,10 @@ def main():
             archive = case_dir / "archive"
             subprocess.run([sys.executable, str(REFERENCE), "generate", "--config", str(config_path),
                             "--archive", str(archive)], check=True)
-            manifest = json.loads((archive / "manifest.json").read_text())
+            manifest = tnsr_bundle.benchmark_archive(archive)
             count = sum(t["count"] for t in manifest["tensors"])
             entry = dict(name=name, config=config, parameter_elements=count,
-                         fixture_sha256=sha256(archive / "weights.f32"),
+                         fixture_sha256=sha256(archive / manifest["data_file"]),
                          runs={mode: [] for mode in modes}, qualification=[],
                          qualification_by_reference={mode: [] for mode in modes if mode != "native"})
             report["cases"].append(entry)

@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import time
 
+from ..checkpoints import model_digest
 from ..contracts import ROUTER_SPLIT, Tokenizer, digest, require
 from ..evaluation.harness import render
 from ..evaluation.runner import Checker
@@ -75,7 +76,7 @@ def score(day, checkpoint, out, condition, label):
             print(label, condition, len(rows), round(time.monotonic()-started,1), flush=True)
     require(len(rows)==len(eligible), "incomplete evaluation")
     result = dict(version=1, split="dev", checkpoint=str(checkpoint), condition=condition,
-                  model_sha256=digest(checkpoint/"model/weights.f32"),
+                  model_sha256=model_digest(checkpoint),
                   state_sha256=digest(checkpoint/"state.json"), decoder_sha256=digest(day/"eval_cpu"),
                   dev_sha256=digest(out/"dev.jsonl"), tokenizer_sha256=digest(day/"tokenizer.json"),
                   seconds=time.monotonic()-started, excluded_context=len(tasks)-len(rows),

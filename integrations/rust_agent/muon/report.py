@@ -2,6 +2,8 @@
 import json
 import math
 
+from ..checkpoints import parts
+from ..rl.checkpoint import native
 from ..contracts import require
 
 
@@ -20,6 +22,9 @@ def verify_checkpoint(folder, plan, arm, step, targets, elapsed):
             and opt["name"] == ("AdamW" if scale is None else "Muon")
             and (scale is None or opt["muon"]["lr_scale"] == scale),
             f"checkpoint mismatch at {cp}")
+    if native(cp):
+        parts(cp, training=True)
+        return
     for part in ("model", "optimizer"):
         require((cp/part/"weights.f32").stat().st_size > 0 and (cp/part/"manifest.json").is_file(),
                 f"missing {part} archive at {cp}")

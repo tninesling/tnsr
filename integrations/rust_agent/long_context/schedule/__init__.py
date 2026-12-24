@@ -7,6 +7,8 @@ from math import prod
 from struct import pack, unpack
 import subprocess
 
+from ...checkpoints import parts
+from ...rl.checkpoint import native
 from ...contracts import ROUTER_SPLIT, SPECIAL, Tokenizer, digest, require, validate_row
 
 LENGTHS = (2048, 4096, 8192)
@@ -27,11 +29,15 @@ def tensor_shapes():
     return shapes
 
 
-def archive(path, config, moments=False):
-    manifest = json.loads((path / "manifest.json").read_bytes())
-    require(manifest["config"] == config and manifest["version"] == 1
-            and manifest["dtype"] == "f32-le" and manifest["data_file"] == "weights.f32",
-            f"incompatible model or archive configuration at {path}")
+def archive(path, config, moments=False, generation=None):
+    if generation is not None:
+        manifest = generation[path.name]
+        require(manifest["config"] == config, f"incompatible model configuration at {path}")
+    else:
+        manifest = json.loads((path / "manifest.json").read_bytes())
+        require(manifest["config"] == config and manifest["version"] == 1
+                and manifest["dtype"] == "f32-le" and manifest["data_file"] == "weights.f32",
+                f"incompatible model or archive configuration at {path}")
     expected = tensor_shapes()
     if moments:
         expected = {f"{prefix}.{k}": v for k, v in expected.items() for prefix in ("first", "second")}
@@ -41,6 +47,9 @@ def archive(path, config, moments=False):
         require(shape and shape == t["shape"] and t["count"] == prod(shape)
                 and t["offset"] == offset and t["group"] == "train", f"invalid tensor {t['name']}")
         offset += t["count"]
+    if generation is not None:
+        require(not expected, f"incomplete archive {path}")
+        return {key: manifest[key] for key in ("manifest", "weights")}
     weights = path / "weights.f32"
     require(not expected and weights.stat().st_size == 4 * offset, f"incomplete archive {path}")
     return {"manifest": digest(path / "manifest.json"), "weights": digest(weights)}
@@ -53,7 +62,9 @@ def checked_checkpoint(root, arm, tokenizer, recovery=None):
             and step > 0 and state["tokenizer_sha256"] == tokenizer
             and state["split_sha256"] == digest(ROUTER_SPLIT) and 2 <= state["sequence"] <= 8192,
             f"checkpoint policy, tokenizer or split mismatch at {root}")
-    hashes = {"state": digest(root / "state.json"), "model": archive(root / "model", MODEL | ARMS[arm])}
+    generation = parts(root, training=recovery is not None) if native(root) else None
+    hashes = {"state": digest(root / "state.json"),
+              "model": archive(root / "model", MODEL | ARMS[arm], generation=generation)}
     if recovery is not None:
         # The trainer compares the peak after rounding it to binary32.
         peak = state["schedule"]["peak"]
@@ -61,7 +72,7 @@ def checked_checkpoint(root, arm, tokenizer, recovery=None):
         for key, value in recovery.items():
             require(state.get(key) == value, f"resume mismatch: {key}")
         require(state.get("training_seconds") is None, "timed checkpoint incompatible with step pilot")
-        hashes["optimizer"] = archive(root / "optimizer", {"step": step}, moments=True)
+        hashes["optimizer"] = archive(root / "optimizer", {"step": step}, moments=True, generation=generation)
     return hashes
 
 

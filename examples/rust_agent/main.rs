@@ -1,8 +1,9 @@
 //! Offline interchange check, bounded CUDA training and reference generation.
 #[cfg(any(feature = "cuda", test))]
 mod batch;
-#[cfg(any(feature = "cuda", test))]
 mod checkpoint;
+pub use checkpoint::import_lm;
+pub use grpo::import_grpo;
 mod dataset;
 mod generate;
 mod grpo;
@@ -13,7 +14,7 @@ mod optimizer;
 use tnsr_lm::{Decoder as RotaryDecoder, Preset};
 #[cfg(feature = "cuda")]
 mod train;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand, ValueEnum};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -76,6 +77,7 @@ enum Command {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct State {
     version: u32,
     tokenizer_sha256: String,
@@ -100,14 +102,48 @@ fn checkpoint_version(config: tnsr_lm::ModelConfig) -> u32 {
 }
 
 fn load(path: &Path) -> Result<(State, RotaryDecoder)> {
+    if tnsr_io::is_bundle(path)? {
+        return load_bundle(&tnsr_io::Bundle::open(path)?);
+    }
+    load_legacy(path)
+}
+
+fn load_legacy(path: &Path) -> Result<(State, RotaryDecoder)> {
     let state: State = serde_json::from_slice(&fs::read(path.join("state.json"))?)?;
+    let (params, config) = NamedParameters::load(path.join("model"))?;
+    bind(state, params, config)
+}
+
+fn load_bundle(bundle: &tnsr_io::Bundle) -> Result<(State, RotaryDecoder)> {
+    let state: State = serde_json::from_value(
+        bundle
+            .state
+            .clone()
+            .context("missing Rust checkpoint state")?,
+    )?;
+    let grpo = state.schedule["name"] == "grpo";
+    ensure!(
+        bundle.application == if grpo { "rust-grpo" } else { "rust-lm" },
+        "checkpoint application mismatch"
+    );
+    bind(state, bundle.model.load_weights()?, bundle.config.clone())
+}
+
+fn bind(
+    state: State,
+    params: NamedParameters,
+    config: serde_json::Value,
+) -> Result<(State, RotaryDecoder)> {
     ensure!(
         matches!(state.version, 1..=3)
             && state.step > 0
             && state.split_sha256 == dataset::split_hash(),
         "incompatible checkpoint"
     );
-    let (params, config) = NamedParameters::load(path.join("model"))?;
+    ensure!(
+        params.aliases().is_empty() && params.iter().all(|(_, p)| p.group == "train"),
+        "invalid decoder parameter groups or aliases"
+    );
     let model = RotaryDecoder::from_parameters(serde_json::from_value(config)?, params)?;
     ensure!(
         state.version == checkpoint_version(model.config()),

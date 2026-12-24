@@ -132,6 +132,38 @@ pub struct Model {
 
 impl Model {
     pub fn load(directory: &Path) -> Result<Self> {
+        if tnsr_io::is_bundle(directory)? {
+            let bundle = tnsr_io::Bundle::open(directory)?;
+            ensure!(
+                bundle.application == "transformer-bench"
+                    && bundle.optimizer.is_none()
+                    && bundle.model.layout.aliases.is_empty(),
+                "wrong benchmark checkpoint kind"
+            );
+            let mut offset = 0usize;
+            let mut records = Vec::new();
+            for name in &bundle.model.layout.order {
+                let view = &bundle.model.tensors[name];
+                let count = view.data().len() / 4;
+                records.push(TensorRecord {
+                    name: name.clone(),
+                    shape: view.shape().to_vec(),
+                    count,
+                    offset,
+                    group: bundle.model.layout.groups[name].clone(),
+                });
+                offset = offset
+                    .checked_add(count)
+                    .context("benchmark offset overflow")?;
+            }
+            let model = Self {
+                parameters: bundle.model.load_weights()?,
+                config: serde_json::from_value(bundle.config)?,
+                records,
+            };
+            model.validate()?;
+            return Ok(model);
+        }
         let (parameters, config) = NamedParameters::load(directory)?;
         let manifest: serde_json::Value =
             serde_json::from_slice(&std::fs::read(directory.join("manifest.json"))?)?;

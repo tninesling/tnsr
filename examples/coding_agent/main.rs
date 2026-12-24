@@ -1,5 +1,11 @@
+#[cfg(all(test, not(feature = "cuda")))]
+#[path = "infill/checkpoint.rs"]
+#[allow(dead_code)]
+mod checkpoint;
 #[cfg(feature = "cuda")]
 mod infill;
+#[cfg(feature = "cuda")]
+pub use infill::checkpoint::import_infill;
 mod policy;
 mod train;
 
@@ -10,6 +16,7 @@ use std::path::{Path, PathBuf};
 use tnsr::Runtime;
 use tnsr::nn::{Gpt, GptConfig};
 use tnsr::parameters::NamedParameters;
+use tnsr_io::{Bundle, Snapshot};
 
 #[derive(Parser)]
 enum Command {
@@ -94,15 +101,52 @@ fn save(gpt: &Gpt, path: &Path) -> Result<()> {
     for (name, p) in gpt.named_parameters() {
         archive.insert(name, p.values()?, p.shape().clone(), "gpt".into())?;
     }
-    std::fs::create_dir(path)
-        .with_context(|| format!("create fresh checkpoint {}", path.display()))?;
-    archive.save(path, config(gpt))
+    Bundle {
+        application: "coding-agent".into(),
+        model: Snapshot::capture(&archive)?,
+        config: config(gpt),
+        optimizer: None,
+        state: None,
+    }
+    .publish(path)
+}
+
+pub fn import_gpt(path: &Path) -> Result<Bundle> {
+    let (archive, metadata) = NamedParameters::load(path)?;
+    let bundle = Bundle {
+        application: "coding-agent".into(),
+        model: Snapshot::capture(&archive)?,
+        config: metadata,
+        optimizer: None,
+        state: None,
+    };
+    restore(&bundle)?;
+    Ok(bundle)
 }
 
 fn load(path: &Path) -> Result<Gpt> {
-    let (archive, metadata) = NamedParameters::load(path)?;
+    let bundle = if tnsr_io::is_bundle(path)? {
+        Bundle::open(path)?
+    } else {
+        import_gpt(path)?
+    };
+    restore(&bundle)
+}
+
+fn restore(bundle: &Bundle) -> Result<Gpt> {
+    ensure!(
+        bundle.application == "coding-agent"
+            && bundle.optimizer.is_none()
+            && bundle.model.layout.aliases.is_empty()
+            && bundle.model.layout.groups.values().all(|g| g == "gpt"),
+        "incompatible GPT archive"
+    );
+    let archive = bundle.model.load_weights()?;
     let gpt = model();
-    ensure!(metadata == config(&gpt), "incompatible model or tokenizer");
+    ensure!(
+        bundle.config == config(&gpt),
+        "incompatible model or tokenizer"
+    );
     let parameters = gpt.named_parameters();
     archive.validate_names(&parameters.iter().map(|(name, _)| name.clone()).collect())?;
     for (name, p) in parameters {

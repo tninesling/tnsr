@@ -13,6 +13,7 @@ from pathlib import Path
 import subprocess
 import time
 
+from ..checkpoints import model_digest
 from ..contracts import SPECIAL, Tokenizer, digest, require
 from ..evaluation.harness import render
 from .eval_score import load_tasks
@@ -113,7 +114,7 @@ def score(day, cp, out, binary, label, *, integrated=False):
     for k in ("kind","domain"):
         for group in sorted({r[k] for r in rows}):
             scores[group] = summarize([r for r in rows if r[k]==group])
-    result = dict(version=1, checkpoint=str(cp), model_sha256=digest(cp/"model/weights.f32"),
+    result = dict(version=1, checkpoint=str(cp), model_sha256=model_digest(cp),
                   decoder_sha256=digest(binary), dev_sha256=digest(out/"dev.jsonl"),
                   seconds=time.monotonic()-start, includes_eos=True,
                   excluded_context=len(tasks)-len(rows), scores=scores, rows=rows)

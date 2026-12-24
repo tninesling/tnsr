@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0"
+rayon = "1.11"
 tnsr-core = { path = "../tnsr-core", default-features = false }
 tnsr-nn = { path = "../tnsr-nn", default-features = false }
 tnsr-cuda = { path = "../tnsr-cuda", optional = true, features = ["cuda"] }
@@ -17,3 +18,7 @@ parallel = ["tnsr-core/parallel", "tnsr-nn/parallel"]
 [dev-dependencies]
 rand = "0.9.2"
 serde_json = "1.0"
+
+[[bench]]
+name = "prefill"
+harness = false

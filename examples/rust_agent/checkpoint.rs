@@ -1,42 +1,92 @@
 //! Publish model, optimizer state and the next row together at an update boundary.
 mod packed;
+
+use super::State;
 use anyhow::{Context, Result, ensure};
-use std::collections::HashMap;
-use tnsr::{parameters::NamedParameters, training::AdamMoments};
+use serde_json::{json, to_value};
+use std::{collections::HashMap, path::Path};
+use tnsr::{
+    parameters::NamedParameters,
+    training::{AdamMoments, MuonConfig, TokenCosineSchedule, quantized::QuantizedMoments},
+};
+use tnsr_io::{Bundle, Snapshot};
 use tnsr_lm::Decoder as RotaryDecoder;
 
 #[cfg(feature = "cuda")]
-use {
-    super::State,
-    serde_json::{json, to_value},
-    std::{fs, path::Path},
-    tnsr::training::ResidentAdam,
-    tnsr::training::checkpoint::CheckpointWriter,
-};
+use tnsr::training::{ResidentAdam, checkpoint::CheckpointWriter};
 
-// A regular clone shares parameter handles. Copy every value before the next
-// optimizer update to keep background serialization independent of the device.
-fn snapshot(source: &NamedParameters) -> Result<NamedParameters> {
-    let mut result = NamedParameters::default();
-    for (name, entry) in source.iter() {
-        result.insert(
-            name.to_owned(),
-            entry.parameter.values()?,
-            entry.parameter.shape().clone(),
-            entry.group.clone(),
-        )?;
-    }
-    Ok(result)
+const APPLICATION: &str = "rust-lm";
+const PACKING: &str = "block256_i8_u8_v1";
+
+pub(super) enum Moments {
+    Dense(HashMap<usize, AdamMoments>),
+    Packed(HashMap<usize, QuantizedMoments>),
 }
 
-#[test]
-fn snapshot_is_independent_of_subsequent_updates() -> Result<()> {
-    let mut params = NamedParameters::default();
-    params.insert("weight".into(), vec![1.0], vec![1], "matrix".into())?;
-    let saved = snapshot(&params)?;
-    params.get("weight", &[1])?.set_values(vec![2.0])?;
-    assert_eq!(saved.get("weight", &[1])?.values()?, [1.0]);
-    Ok(())
+// Check invariants available offline. Training additionally replays the data
+// cursor and compares every saved setting with the requested run.
+fn policy(state: &State, model: &RotaryDecoder) -> Result<(bool, Vec<usize>)> {
+    ensure!(
+        state.rows_per_update > 0
+            && state.step.checked_mul(state.rows_per_update) == Some(state.next_row)
+            && state
+                .training_seconds
+                .is_none_or(|s| s.is_finite() && s >= 0.),
+        "invalid training cursor"
+    );
+    let schedule = &state.schedule;
+    let cosine = TokenCosineSchedule::new(
+        serde_json::from_value(schedule["peak"].clone())?,
+        serde_json::from_value(schedule["total"].clone())?,
+    )?;
+    ensure!(
+        schedule["name"] == "cosine"
+            && schedule["warmup"] == cosine.warmup()
+            && schedule["floor_ratio"] == 0.1
+            && state.valid_tokens <= cosine.total(),
+        "incompatible Rust LM schedule"
+    );
+    let optimizer = &state.optimizer;
+    let packed = optimizer.get("moments").is_some();
+    ensure!(
+        !packed || optimizer["moments"] == PACKING,
+        "unsupported optimizer packing"
+    );
+    let ids = match optimizer["name"].as_str() {
+        Some("AdamW") if optimizer.get("muon").is_none() => vec![],
+        Some("Muon") => {
+            let muon = &optimizer["muon"];
+            ensure!(
+                muon["variant"] == "nesterov_quintic_v1"
+                    && muon["routing"] == "decoder_matrices_v1",
+                "unsupported Muon routing or variant"
+            );
+            serde_json::from_value::<MuonConfig>(muon.clone())?.validate()?;
+            model.muon_parameter_ids()
+        }
+        _ => anyhow::bail!("unsupported Rust LM optimizer"),
+    };
+    Ok((packed, ids))
+}
+
+fn bundle(state: &State, model: &RotaryDecoder, moments: Moments) -> Result<Bundle> {
+    let (packed, ids) = policy(state, model)?;
+    ensure!(
+        packed == matches!(moments, Moments::Packed(_)),
+        "optimizer precision mismatch"
+    );
+    let is_muon = |id| ids.contains(&id);
+    let optimizer = match moments {
+        Moments::Packed(values) => packed::snapshot(model, values, is_muon)?,
+        Moments::Dense(values) => Snapshot::capture(&encode(model, values, is_muon)?)?,
+    };
+    Ok(Bundle {
+        application: APPLICATION.into(),
+        model: Snapshot::capture(model.parameters())?,
+        optimizer: Some(optimizer),
+        config: to_value(model.config())?,
+        state: Some(to_value(state)?),
+    })
 }
 
 #[cfg(feature = "cuda")]
@@ -47,32 +97,16 @@ pub fn save(
     adam: &ResidentAdam,
     writer: Option<&mut CheckpointWriter>,
 ) -> Result<()> {
-    let background = writer.is_some();
     let prepare = || -> Result<_> {
         let dest = root.join(format!("step-{}", state.step));
         ensure!(!dest.try_exists()?, "checkpoint already exists");
-        let temp = root.join(format!(".step-{}-{}.tmp", state.step, std::process::id()));
-        let weights = if background {
-            snapshot(model.parameters())?
+        let moments = if adam.uses_packed_moments() {
+            Moments::Packed(adam.packed_moments()?)
         } else {
-            model.parameters().clone()
+            Moments::Dense(adam.moments()?)
         };
-        let config = to_value(model.config())?;
-        let archive = if adam.uses_packed_moments() {
-            packed::encode(model, adam.packed_moments()?, |id| adam.is_muon(id))?
-        } else {
-            encode(model, adam.moments()?, |id| adam.is_muon(id))?
-        };
-        let metadata = archive_config(state.step, adam.uses_packed_moments());
-        let state_bytes = serde_json::to_vec_pretty(state)?;
-        Ok(move || -> Result<()> {
-            fs::create_dir(&temp)?;
-            weights.save(temp.join("model"), config)?;
-            archive.save(temp.join("optimizer"), metadata)?;
-            fs::write(temp.join("state.json"), state_bytes)?;
-            fs::rename(&temp, &dest)?;
-            Ok(())
-        })
+        let saved = bundle(state, model, moments)?;
+        Ok(move || saved.publish(&dest))
     };
     match writer {
         Some(w) => w.submit(prepare),
@@ -80,33 +114,66 @@ pub fn save(
     }
 }
 
-#[cfg(feature = "cuda")]
 fn archive_config(step: usize, packed: bool) -> serde_json::Value {
     if packed {
-        json!({"step":step, "format":"block256_i8_u8_v1"})
+        json!({"step":step, "format":PACKING})
     } else {
         json!({"step":step})
     }
 }
 
+/// Load all payloads at once. Do not reopen a path to look up the optimizer
+/// after validating a different generation of the model and state.
+pub(super) fn resume(path: &Path) -> Result<(State, RotaryDecoder, Moments)> {
+    let (state, model, native) = if tnsr_io::is_bundle(path)? {
+        let saved = Bundle::resume(path, APPLICATION)?;
+        let (state, model) = super::load_bundle(&saved)?;
+        (state, model, saved.optimizer)
+    } else {
+        ensure!(
+            !path.join("grpo.json").try_exists()?,
+            "unexpected GRPO checkpoint"
+        );
+        let (state, model) = super::load_legacy(path)?;
+        (state, model, None)
+    };
+    let (packed, ids) = policy(&state, &model)?;
+    let is_muon = |id| ids.contains(&id);
+    let moments = if let Some(archive) = native {
+        if packed {
+            Moments::Packed(packed::restore(&model, &archive, is_muon)?)
+        } else {
+            Moments::Dense(decode(&model, &archive.load_weights()?, is_muon)?)
+        }
+    } else {
+        let (archive, config) = NamedParameters::load(path.join("optimizer"))?;
+        ensure!(
+            config == archive_config(state.step, packed),
+            "incompatible optimizer archive"
+        );
+        if packed {
+            Moments::Packed(packed::decode(&model, &archive, is_muon)?)
+        } else {
+            Moments::Dense(decode(&model, &archive, is_muon)?)
+        }
+    };
+    Ok((state, model, moments))
+}
+
+/// Validate and detach a complete generation without constructing a CUDA owner.
+pub fn import_lm(path: &Path) -> Result<Bundle> {
+    let (state, model, moments) = resume(path)?;
+    bundle(&state, &model, moments)
+}
+
 #[cfg(feature = "cuda")]
-pub fn restore(
-    path: &Path,
-    step: usize,
-    model: &RotaryDecoder,
-    adam: &mut ResidentAdam,
-) -> Result<()> {
-    let (archive, config) = NamedParameters::load(path.join("optimizer"))?;
-    ensure!(
-        config == archive_config(step, adam.uses_packed_moments()),
-        "incompatible optimizer archive"
-    );
-    if adam.uses_packed_moments() {
-        let moments = packed::decode(model, &archive, |id| adam.is_muon(id))?;
-        return adam.restore_packed_moments(step, &moments);
+impl Moments {
+    pub(super) fn restore(self, step: usize, adam: &mut ResidentAdam) -> Result<()> {
+        match self {
+            Self::Packed(values) => adam.restore_packed_moments(step, &values),
+            Self::Dense(values) => adam.restore_moments(step, &values),
+        }
     }
-    let moments = decode(model, &archive, |id| adam.is_muon(id))?;
-    adam.restore_moments(step, &moments)
 }
 
 // A Muon matrix stores its velocity in first.<name>. No second moment
@@ -130,6 +197,10 @@ fn encode(
             if key == "second" && values.is_empty() {
                 continue;
             }
+            ensure!(
+                key != "second" || values.iter().all(|v| *v >= 0.),
+                "negative variance for {name}"
+            );
             archive.insert(
                 format!("{key}.{name}"),
                 values,
@@ -148,14 +219,25 @@ fn decode(
     is_muon: impl Fn(usize) -> bool,
 ) -> Result<HashMap<usize, AdamMoments>> {
     let mut moments = HashMap::new();
-    let mut expected = 0;
+    ensure!(archive.aliases().is_empty(), "unexpected optimizer aliases");
+    let mut entries: HashMap<_, _> = archive.iter().collect();
     for (name, p) in model.parameters().iter() {
         let id = p.parameter.id();
         let mut values = |key| {
-            expected += 1;
-            archive
-                .get(&format!("{key}.{name}"), p.parameter.shape())?
-                .values()
+            let path = format!("{key}.{name}");
+            let entry = entries
+                .remove(path.as_str())
+                .with_context(|| format!("missing {path}"))?;
+            ensure!(
+                entry.group == p.group && entry.parameter.shape() == p.parameter.shape(),
+                "wrong group or shape for {path}"
+            );
+            let values = entry.parameter.values()?;
+            ensure!(
+                key != "second" || values.iter().all(|v| *v >= 0.),
+                "negative variance for {name}"
+            );
+            Ok::<_, anyhow::Error>(values)
         };
         moments.insert(
             id,
@@ -169,10 +251,7 @@ fn decode(
             },
         );
     }
-    ensure!(
-        archive.iter().count() == expected,
-        "unexpected optimizer tensors"
-    );
+    ensure!(entries.is_empty(), "unexpected optimizer tensors");
     Ok(moments)
 }
 
@@ -255,3 +334,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod migration;

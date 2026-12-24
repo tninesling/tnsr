@@ -45,6 +45,15 @@ an actionable error. Mixed execution must use `MixedExecutor` explicitly.
 The fixed-shape owner compiles generated Tile IR/PTX programs, retains every
 buffer/function through capture, and synchronizes its private stream before
 destruction. Source uploads validate all shapes before changing device values.
+
+Constructor warmup uploads the initial unbound parameters. Each subsequent
+`upload` or `upload_with_indices` refreshes only parameters whose shared storage
+revision changed. The cache is local to each executor's pinned source nodes.
+Host writes and resident optimizer updates both advance the revision. A failed
+feed leaves the old revision in place so a retry still sees pending changes.
+Dynamic feeds are always copied. Resident bindings follow their existing
+device refresh path. Call upload before run to observe new parameter values.
+
 Each run refreshes casts from current f32 sources. Uploads, readbacks and
 compilation are outside replay and event timing. Identity casts of an already
 matching storage dtype alias their source; narrowing followed by promotion

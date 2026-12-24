@@ -187,6 +187,8 @@ pub struct MixedInfo {
     pub reused_allocations: usize,
     /// Retained tensor payload before resident lifetime reuse (not peak process memory).
     pub unpooled_bytes: usize,
+    /// Owned tensor storage across lifetime compaction passes.
+    pub reuse: crate::memory::ReuseProfile,
     pub exact_index_bytes: usize,
     pub immutable_source_bytes: usize,
     pub kernels: usize,

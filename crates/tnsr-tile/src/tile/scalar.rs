@@ -11,6 +11,7 @@ pub enum ScalarBinaryOp {
     AddRn,
     SubRn,
     MulRn,
+    DivRn,
 }
 
 #[derive(Debug, Clone, PartialEq)]

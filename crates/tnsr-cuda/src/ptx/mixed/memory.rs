@@ -2,7 +2,7 @@
 use super::*;
 use std::collections::HashSet;
 
-use tnsr_training::memory::{Allocation, plan_slots};
+use tnsr_training::memory::{Allocation, plan_slots_profiled};
 
 impl MixedExecutor {
     pub(super) fn reuse_intermediates<G>(
@@ -89,12 +89,13 @@ impl MixedExecutor {
             .as_ref()
             .map(|p| p.prospective_uses(&self.kernels))
             .unwrap_or_default();
-        let (slots, remap) = plan_slots(
+        let (slots, remap) = plan_slots_profiled(
             &allocations,
             uses.chain(prospective)
                 .chain(attention_uses)
                 .chain(online_uses),
             end,
+            &mut self.info.reuse,
         )?;
         if let Some(preparation) = &mut self.attention_training_preparation {
             preparation.remap(&remap);

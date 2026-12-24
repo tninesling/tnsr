@@ -58,7 +58,8 @@ impl TileIR {
                 _ => false,
             });
             anyhow::ensure!(
-                param.is_input && indexed_slot,
+                (param.is_input && indexed_slot)
+                    || packed_access(&self.body.stmts, &param.name, param.is_input),
                 "integer storage is only supported for indexed arguments"
             );
         }
@@ -790,6 +791,24 @@ fn validate(
                     "index load requires a u32 input"
                 );
             }
+            Stmt::LoadByte { dest, source, .. } => {
+                anyhow::ensure!(
+                    params
+                        .iter()
+                        .any(|p| p.name == *source && p.is_input && p.dtype == DType::U32),
+                    "byte load requires packed u32 input"
+                );
+                define_scalar(*dest, tiles)?;
+            }
+            Stmt::StoreByte { target, value, .. } => {
+                anyhow::ensure!(
+                    params
+                        .iter()
+                        .any(|p| p.name == *target && !p.is_input && p.dtype == DType::U32),
+                    "byte store requires packed u32 output"
+                );
+                validate_scalar(&super::ScalarExpr::Var(*value), tiles)?;
+            }
             Stmt::SetScalar { dest, value } => {
                 validate_scalar(value, tiles)?;
                 define_scalar(*dest, tiles)?;
@@ -887,6 +906,17 @@ fn scalar_tile() -> Tile {
         cols: 1,
     }
 }
+fn packed_access(stmts: &[Stmt], name: &str, input: bool) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::LoadByte { source, .. } => input && source == name,
+        Stmt::StoreByte { target, .. } => !input && target == name,
+        Stmt::If { body, .. } | Stmt::ForLoop { body, .. } => {
+            packed_access(&body.stmts, name, input)
+        }
+        _ => false,
+    })
+}
+
 fn validate_scalar(value: &super::ScalarExpr, tiles: &HashMap<TileVar, Tile>) -> Result<()> {
     use super::ScalarExpr;
     match value {

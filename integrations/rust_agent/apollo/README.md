@@ -1,8 +1,48 @@
 # Apollo Rust continuation · local handoff
 
+## Weighted Rust packs
+
+Use the [reviewed registry and workspace banks](../collection/REGISTRY.md) with the frozen v2
+split. The v3 sampler keeps the existing file quality, license, deduplication and holdout checks.
+The Apollo dependency collector has no per-family byte budget. The frozen v2 packs remain
+auditable with their original manifests.
+
+1. **Broad** gives each eligible span one causal row, including the last partial group. Only
+   the overall row count rounds to a multiple of eight. The intended mix is 60% causal Rust,
+   25% Rust infill, 8% English, 5% school and 2% papers. Prose cycles if its pool runs out.
+2. **Focus** replays 36,000 causal Rust spans by default. It retains every Apollo Compiler and
+   Parser span and gives each other (bucket, family) pair a slot. The rest of the slots use
+   weights proportional to eligible span count raised to 0.75, multiplied by four for other
+   Apollo buckets, rustc and Servo, two for Oxide, and one elsewhere. These are initial
+   experimental weights. Source lengths and infill masks affect the actual share of loss.
+3. Both profiles allocate up to five disjoint gaps per Compiler and Parser span, then weight
+   the other selected spans by the same rule, with at most one gap each. Causal examples
+   already cover those hidden tokens. Count source coverage separately from loss targets.
+
+With the same bank, seed and budget, increment `--epoch` for each new focus pack. Each family
+uses a stable permutation and advances by its quota, wrapping only after all its spans have
+been visited. Rows shuffle across domains within each pack. A new pack requires a new training
+stage. Keep the exact dataset manifest when resuming a checkpoint. Generate a position-matched
+workday control with the same arguments plus `--control` and a different output directory.
+
+```bash
+day="$STORE/runs/rust-day"
+split="$STORE/rust-data/split-v2"
+mod=integrations.rust_agent.apollo
+for profile in broad focus
+do
+    python3 -m "$mod.pack" "$day" "$split" "$BANK" "$OUT/$profile" --profile "$profile" --epoch 0
+    python3 -m "$mod.check" "$day" "$split" "$BANK" "$STORE/rust-data/eval/dev.jsonl" \
+        "$OUT/$profile" --report "$OUT/$profile.families.json"
+    "${CARGO_TARGET_DIR:-target}/release/examples/rust_agent" inspect "$OUT/$profile"
+done
+```
+
+## Historical baseline
+
 The [sprint plan](../../../docs/rust-agent-data-sprint.md) produced two inspected packs on December 18, 2026. Training has not started. Both use the 32M workday foundation at step 96,000 and its tokenizer. Keep the GPU free until Forty-Five hands it over.
 
-## Prepared inputs
+## December 18 inputs
 
 Use `data/tonight-focused` and `data/tonight-control` in the Rust data worktree. Earlier intermediate packs lack the seven reviewed files. Neither the raw corpus nor the weights belong in Git.
 
@@ -22,7 +62,7 @@ The whole Apollo group supplies 22.54% of supervised Rust targets. Independent o
 ## Evidence and limits
 
 - [Source collection](source.md) includes snapshots and historical Rust functions through the training cutoff. The 2,033 parent/child edits are unverified candidates kept apart from training. Seven exact files flagged for lexer variable names or documentation passed a digest and line-specific review. The bulk filters remain unchanged.
-- The dependency audit checked 2,115 additional candidate files from 138 archives. Cross-source checks reject frozen families, normalized development target substrings, whole target documents and near-identical files. Span identity removes whitespace and ordinary dependency families have a 1,024 causal-row cap. The token total includes prior exposure. Deduplication cannot rule out semantic clones, overlaps among versions or every repeated function inside larger files.
+- The dependency audit checked 2,115 additional candidate files from 138 archives. Cross-source checks reject frozen families, normalized development target substrings, whole target documents and near-identical files. Span identity removes whitespace and the historical v2 packs limited dependency families to 1,024 causal rows. The token total includes prior exposure. Deduplication cannot rule out semantic clones, overlaps among versions or every repeated function inside larger files.
 - Split v2 retires all old apollo-rs validation results. It reserves 85 other dependency families. Both packs use the same 320 validation rows across five groups. The final Router test interval stays sealed. The new dev suite contains 24 historical Router edits and 76 other function bodies from 30 families. Only two have independently executable constant assertions with negative controls. Exact reconstruction is a strict diagnostic and may reject valid alternatives.
 - The foundation got 0/100 exact and 0/2 executable, with reference loss 2.3291 nats per token including EOS. All three prompt controls got zero exact. On the 76 common functions, the foundation scored 2.3696 and Run C scored 2.4925. Both got 0/76 exact. Run C's 128-token limit excludes all 24 Router edits. These baselines favor starting from the foundation.
 
@@ -46,7 +86,7 @@ data/trainer train "data/tonight-$arm" "$out" --model 32m \
 
 Monitor the first 250 steps for nonfinite loss, memory and throughput. The previous workday rate suggests roughly 32 minutes per arm before additional checks. Compare development loss on the same reference tokens, individual domain regressions and the original language checks. Hold off on additional passes if loss stalls or language regresses. Keep instruction tuning and RL separate.
 
-## Reproduction on CPU
+## Building from source on CPU
 
 Use a fresh output directory layout from the worktree root, with the [workday Python dependencies](../day/README.md), Git, Rust, Bubblewrap, and a built Rust-agent example. The original day directory supplies the tokenizer and banks. Source checkouts are under `~/code`. Use an already verified archive cache or explicitly enable `--download` on the inventory command for missing public crate archives. Missing packages can reduce coverage and change the manifest. The following commands perform no training.
 

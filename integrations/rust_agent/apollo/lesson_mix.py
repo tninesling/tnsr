@@ -52,7 +52,7 @@ def prepare(source, lessons, dev, out):
     require(not out.exists(), "choose a fresh output directory")
     cfg = json.loads((source/"dataset.json").read_bytes())
     info = json.loads((lessons/"manifest.json").read_bytes())
-    require(cfg["recipe"] in ("apollo-v2", "screened-workday-control")
+    require(cfg["recipe"] in ("apollo-v2", "apollo-v3", "screened-workday-control")
             and cfg["sequence"] == 1024 and cfg["tokenizer_sha256"] == digest(source/"tokenizer.json")
             and cfg["provenance_sha256"] == digest(source/"provenance.jsonl"),
             "incompatible parent")

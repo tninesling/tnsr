@@ -4,6 +4,7 @@ pub mod memory;
 pub mod mixed;
 pub mod muon;
 pub mod optimizer;
+pub mod quantized;
 pub mod resident;
 
 pub use mixed::{MixedInfo, MixedOptions, MixedTransfers, TrainingPatterns};

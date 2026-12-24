@@ -361,17 +361,13 @@ fn flat_storage_root<G>(
     }
 }
 fn contiguous_values(
-    region: &SwiGluPair,
+    shape: &[usize],
     available: &HashMap<NodeIndex, Value>,
-    backward: bool,
+    roots: &[NodeIndex],
 ) -> Option<Vec<Value>> {
-    let count = region
-        .shape
-        .iter()
-        .try_fold(1_usize, |n, &d| n.checked_mul(d))?;
-    let number = if backward { 3 } else { 2 };
+    let count = shape.iter().try_fold(1_usize, |n, &d| n.checked_mul(d))?;
     let mut result = Vec::new();
-    for &root in &region.storage_roots[..number] {
+    for &root in roots {
         let value = available.get(&root)?;
         let extent = |s: &[usize]| s.iter().try_fold(1_usize, |n, &d| n.checked_mul(d));
         if value.binding.dtype != DType::BF16
@@ -406,8 +402,61 @@ fn contiguous_values(
     }
     Some(result)
 }
-/// No runtime selection/flag is declared by this preparation module.
+/// Checkpointing redirects the VJP to the copied hidden activation. The
+/// original forward now has no VJP neighbors. Match it separately so it
+/// retains exactly the same scalar program and rounding as the paired copy.
+pub(super) struct Primal {
+    pub roots: [NodeIndex; 2],
+    pub hidden: NodeIndex,
+    pub members: HashSet<NodeIndex>,
+}
+
+fn original_forward<G>(
+    g: &TensorGraph<f32, G>,
+    dtypes: &HashMap<NodeIndex, ValueDType>,
+    pattern: &Pattern,
+    copy: NodeIndex,
+    claimed: &HashSet<NodeIndex>,
+) -> Option<Primal> {
+    let hidden = g.checkpoint_source(copy)?;
+    let mut found = Match::default();
+    match_value(
+        g,
+        dtypes,
+        &pattern.program,
+        pattern.forward,
+        hidden,
+        g[copy].shape(),
+        &mut found,
+    )?;
+    let members = members(&pattern.program, &found);
+    if !members.contains(&hidden)
+        || members.iter().any(|&n| {
+            claimed.contains(&n)
+                || (n != hidden && g.graph.neighbors(n).any(|c| !members.contains(&c)))
+        })
+    {
+        return None;
+    }
+    let roots = [
+        flat_storage_root(g, dtypes, found.inputs[&0])?,
+        flat_storage_root(g, dtypes, found.inputs[&1])?,
+    ];
+    Some(Primal {
+        roots,
+        hidden,
+        members,
+    })
+}
+
+pub(super) enum Phase<'a> {
+    Original(&'a Primal),
+    Forward,
+    Backward,
+}
+
 pub(super) struct SwiGluPair {
+    pub original: Option<Primal>,
     pub shape: Vec<usize>,
     pub inputs: [NodeIndex; 3],
     pub storage_roots: [NodeIndex; 3],
@@ -549,7 +598,12 @@ pub(super) fn recognize<G>(g: &TensorGraph<f32, G>) -> Result<Vec<SwiGluPair>> {
                 let f = ScalarProgram::extract(g, &[hidden], &input_map)?;
                 let b = ScalarProgram::extract(g, &[gate_gradient, up_gradient], &input_map)?;
                 claimed.extend(members.iter().copied());
+                let original = original_forward(g, &dtypes, &pattern, hidden, &claimed);
+                if let Some(first) = &original {
+                    claimed.extend(first.members.iter().copied());
+                }
                 found.push(SwiGluPair {
+                    original,
                     shape: shape.clone(),
                     inputs,
                     storage_roots,
@@ -796,26 +850,39 @@ pub(super) fn planned_contiguous<G>(
     dtypes: &HashMap<NodeIndex, ValueDType>,
     options: MixedOptions,
 ) -> bool {
-    region.storage_roots.iter().all(|&root| match graph[root] {
-        TensorGraphNode::Binary { .. } | TensorGraphNode::Linear { .. } => true,
-        TensorGraphNode::MatMul { .. } => {
-            !options.transposed_bf16_outputs
-                || !super::transpose_output::eligible(graph, root, dtypes)
-        }
-        _ => false,
-    })
+    region
+        .storage_roots
+        .iter()
+        .chain(region.original.iter().flat_map(|p| &p.roots))
+        .all(|&root| match graph[root] {
+            TensorGraphNode::Binary { .. } | TensorGraphNode::Linear { .. } => true,
+            TensorGraphNode::MatMul { .. } => {
+                !options.transposed_bf16_outputs
+                    || !super::transpose_output::eligible(graph, root, dtypes)
+            }
+            _ => false,
+        })
 }
 
 impl MixedExecutor {
-    pub(super) fn swiglu_pair(&mut self, region: &SwiGluPair, backward: bool) -> Result<()> {
+    pub(super) fn swiglu_pair(&mut self, region: &SwiGluPair, phase: Phase<'_>) -> Result<()> {
         const THREADS: usize = 256;
-        let inputs = contiguous_values(region, &self.values, backward)
+        let backward = matches!(phase, Phase::Backward);
+        let (roots, output_nodes): (&[NodeIndex], _) = match phase {
+            Phase::Original(first) => (&first.roots, vec![first.hidden]),
+            Phase::Forward => (&region.storage_roots[..2], vec![region.hidden]),
+            Phase::Backward => (
+                &region.storage_roots,
+                vec![region.gate_gradient, region.up_gradient],
+            ),
+        };
+        let inputs = contiguous_values(&region.shape, &self.values, roots)
             .context("SwiGLU physical descriptor violated its contiguous producer proof")?;
         let sources: Vec<_> = inputs
             .iter()
             .enumerate()
             .map(|(i, value)| RegionInput {
-                node: region.storage_roots[i],
+                node: roots[i],
                 value: crate::tile::RegionValue(i),
                 tensor: value.view.clone(),
                 source_shape: value.source_shape.clone(),
@@ -825,11 +892,6 @@ impl MixedExecutor {
             region.lower_backward(&sources, THREADS)?
         } else {
             region.lower_forward(&sources, THREADS)?
-        };
-        let output_nodes = if backward {
-            vec![region.gate_gradient, region.up_gradient]
-        } else {
-            vec![region.hidden]
         };
         let mut outputs = Vec::new();
         for &node in &output_nodes {
@@ -875,7 +937,8 @@ impl MixedExecutor {
         }
         if backward {
             self.info.swiglu_pair_backward_regions += 1;
-        } else {
+        } else if matches!(phase, Phase::Forward) {
+            // Count pairs once even when the primal also ran before replay.
             self.info.swiglu_pair_forward_regions += 1;
         }
         Ok(())

@@ -11,6 +11,48 @@ pub(super) fn lower_scalar_stmt<'a>(
     stmt: &Stmt,
 ) {
     match stmt {
+        Stmt::LoadByte {
+            dest,
+            source,
+            index,
+            signed,
+        } => {
+            let offset = lower_expr(func, ctx, index);
+            let addr = func.add_u64_register();
+            func.add_inst(Inst::add_u64(
+                addr.clone(),
+                ctx.param_ptrs[source].clone(),
+                offset,
+            ));
+            let src = func.add_i32_register();
+            func.add_inst(Inst::LdGlobalByte {
+                dst: src.clone(),
+                addr,
+                signed: *signed,
+            });
+            let dst = ctx.get_or_alloc_reg(func, *dest);
+            func.add_inst(Inst::ConvertF32I32 { dst, src });
+        }
+        Stmt::StoreByte {
+            target,
+            index,
+            value,
+        } => {
+            let offset = lower_expr(func, ctx, index);
+            let addr = func.add_u64_register();
+            func.add_inst(Inst::add_u64(
+                addr.clone(),
+                ctx.param_ptrs[target].clone(),
+                offset,
+            ));
+            let src = ctx.get_or_alloc_reg(func, *value);
+            let code = func.add_i32_register();
+            func.add_inst(Inst::RoundI32F32 {
+                dst: code.clone(),
+                src,
+            });
+            func.add_inst(Inst::StGlobalByte { src: code, addr });
+        }
         Stmt::SetScalar { dest, value } => {
             let value = expression(func, ctx, value);
             let dest = ctx.get_or_alloc_reg(func, *dest);
@@ -221,6 +263,11 @@ fn expression<'a>(
                 ScalarBinaryOp::Arithmetic(BinaryOp::Sub) => Inst::sub_f32(dest.clone(), lhs, rhs),
                 ScalarBinaryOp::Arithmetic(BinaryOp::Mul) => Inst::mul_f32(dest.clone(), lhs, rhs),
                 ScalarBinaryOp::Arithmetic(BinaryOp::Div) => Inst::div_f32(dest.clone(), lhs, rhs),
+                ScalarBinaryOp::DivRn => Inst::DivRnF32 {
+                    dst: dest.clone(),
+                    a: lhs,
+                    b: rhs,
+                },
                 ScalarBinaryOp::Max => Inst::max_f32(dest.clone(), lhs, rhs),
                 ScalarBinaryOp::AddRn => Inst::add_rn_f32(dest.clone(), lhs, rhs),
                 ScalarBinaryOp::SubRn => Inst::sub_rn_f32(dest.clone(), lhs, rhs),

@@ -138,6 +138,14 @@ fn repeated_operand_keeps_slot_order_and_forward_sinks() -> Result<()> {
         .checkpoint_activations(&[activation, activation])?;
     assert_eq!(stats.recomputed_nodes, 1);
     assert!(stats.redirected_edges >= 2);
+    let copies: Vec<_> = replay
+        .graph
+        .node_indices()
+        .filter_map(|n| replay.checkpoint_source(n))
+        .collect();
+    assert_eq!(copies, vec![activation]);
+    assert!(baseline.checkpoint_source(activation).is_none());
+    assert!(replay.checkpoint_source(NodeIndex::end()).is_none());
     let (a, b, _) = evaluate(&baseline, output)?;
     let (c, d, _) = evaluate(&replay, output)?;
     assert_eq!(a, c);

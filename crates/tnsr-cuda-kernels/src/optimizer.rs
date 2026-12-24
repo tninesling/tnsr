@@ -1,5 +1,6 @@
 //! Tile IR for gradient accumulation, Adam and AdamW.
 pub mod muon;
+pub mod quantized;
 use crate::tile::ir::MatrixLayout;
 use crate::tile::{
     Block, DType, Dim, Expr, RegionInput, RegionValue, ScalarExpr, ScalarMemory, ScalarPredicate,

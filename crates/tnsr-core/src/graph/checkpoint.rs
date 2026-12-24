@@ -21,6 +21,16 @@ pub struct CheckpointStats {
 }
 
 impl<D, G> TensorGraph<D, G> {
+    /// Original forward node for a rematerialized copy. Backends can use
+    /// this hint to match fusion boundaries across passes. Revalidate the
+    /// pattern before lowering since callers can edit graph storage.
+    pub fn checkpoint_source(&self, copy: NodeIndex) -> Option<NodeIndex> {
+        let sources = self.checkpoint_sources.as_ref()?;
+        let offset = copy.index().checked_sub(sources.first()?.0.index())?;
+        let &(expected, source) = sources.get(offset)?;
+        (copy == expected && self.graph.node_weight(source).is_some()).then_some(source)
+    }
+
     fn checkpoint_baseline_order(&self) -> Vec<NodeIndex> {
         // The generic DFS order can eagerly start independent derivative
         // branches (for example, a reciprocal of each saved activation).
@@ -178,6 +188,7 @@ impl<D: DType> TensorGraph<D, WithGrad> {
             }
         }
 
+        let mut sources = Vec::new();
         let mut before = vec![Vec::new(); original.len()];
         let mut replacement: Vec<_> = self.graph.node_indices().collect();
         let mut stats = CheckpointStats {
@@ -191,6 +202,7 @@ impl<D: DType> TensorGraph<D, WithGrad> {
                 for (slot, input) in self.inputs(n).into_iter().enumerate() {
                     self.graph.add_edge(replacement[input.index()], copy, slot);
                 }
+                sources.push((copy, n));
                 self.gradients.gradient_nodes.insert(copy);
                 replacement[n.index()] = copy;
                 before[deadline].push(copy);
@@ -214,6 +226,7 @@ impl<D: DType> TensorGraph<D, WithGrad> {
             order.push(n);
         }
         self.checkpoint_order = Some(order.into());
+        self.checkpoint_sources = Some(sources.into());
         ensure!(
             self.checkpoint_schedule().is_some(),
             "invalid recomputation schedule"

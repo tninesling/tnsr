@@ -136,3 +136,68 @@ fn muon_tensor_core_projection_matches_cpu() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires an exclusive CUDA turn"]
+fn packed_adamw_and_muon_restore_and_reject_invalid_updates() -> Result<()> {
+    use tnsr_training::{quantized::QuantizedMoments, resident::AdamUpdate};
+    for use_muon in [false, true] {
+        let config = MuonConfig::default();
+        let group = AdamGroup {
+            weight_decay: 0.1,
+            ..AdamGroup::new(0.005)
+        };
+        let mut expected = vec![0.2; 33 * 9];
+        let matrix = Parameter::new(expected.clone(), vec![33, 9]);
+        let bias = Parameter::new(vec![0.5; 9], vec![9]);
+        let ids = [matrix.id()];
+        let create = || {
+            ResidentAdam::new_packed_with_graph_replay(
+                vec![(bias.clone(), 0), (matrix.clone(), 0), (matrix.clone(), 0)],
+                vec![group.clone()],
+                use_muon.then_some((config, ids.as_slice())),
+            )
+        };
+        let mut owner = create()?;
+        assert!(owner.uses_packed_moments());
+        assert_eq!(owner.moment.len(), 297);
+        assert_eq!(owner.variance.len(), if use_muon { 9 } else { 297 });
+        let mut cpu = QuantizedMoments::encode(&AdamMoments {
+            first: vec![0.; 297],
+            second: if use_muon { vec![] } else { vec![0.; 297] },
+        })?;
+        for step in 0..3 {
+            let grad: Vec<_> = (0..297).map(|i| ((i + step) % 13) as f32 - 6.).collect();
+            feed(&mut owner, matrix.id(), &grad)?;
+            let actual = owner.step(0.)?;
+            if use_muon {
+                cpu.muon_step([33, 9], &mut expected, &grad, &group, 1., config)?;
+            } else {
+                let update = AdamUpdate::new(step, 1., 0.)?;
+                cpu.adamw_step(&mut expected, &grad, &group, &update)?;
+            }
+            close(&matrix.values()?, &expected, 2e-4);
+            let packed = owner.packed_moments()?;
+            assert_eq!(packed[&matrix.id()].first().words(), cpu.first().words());
+            assert!(packed[&bias.id()].second().is_some());
+            if step == 1 {
+                let mut restored = create()?;
+                restored.restore_packed_moments(actual.timestep, &packed)?;
+                assert_eq!(packed, restored.packed_moments()?);
+                owner = restored;
+            }
+        }
+        let before = owner.packed_moments()?;
+        let weights = matrix.values()?;
+        let small = bias.values()?;
+        owner.groups[0].weight_decay = f32::MAX;
+        owner.set_learning_rate(0, 2.)?;
+        feed(&mut owner, matrix.id(), &vec![1.; 297])?;
+        assert!(owner.step(1.).is_err());
+        assert_eq!(owner.timestep, 3);
+        assert_eq!(owner.packed_moments()?, before);
+        assert_eq!(matrix.values()?, weights);
+        assert_eq!(bias.values()?, small);
+    }
+    Ok(())
+}

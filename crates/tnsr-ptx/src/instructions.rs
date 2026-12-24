@@ -443,6 +443,28 @@ impl<'a, T: PtxType> SelpInst<'a, T> {
 
 #[derive(Clone, Debug)]
 pub enum Inst<'a> {
+    LdGlobalByte {
+        dst: Operand<'a, I32>,
+        addr: Operand<'a, U64>,
+        signed: bool,
+    },
+    StGlobalByte {
+        src: Operand<'a, I32>,
+        addr: Operand<'a, U64>,
+    },
+    ConvertF32I32 {
+        dst: Operand<'a, F32>,
+        src: Operand<'a, I32>,
+    },
+    RoundI32F32 {
+        dst: Operand<'a, I32>,
+        src: Operand<'a, F32>,
+    },
+    DivRnF32 {
+        dst: Operand<'a, F32>,
+        a: Operand<'a, F32>,
+        b: Operand<'a, F32>,
+    },
     LdGlobalU32 {
         dst: Operand<'a, U32>,
         addr: Operand<'a, U64>,

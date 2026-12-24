@@ -356,6 +356,20 @@ pub enum Stmt {
     },
 
     /// Assign an f32 scalar expression, including loop-state updates.
+    /// Byte offset into packed U32 storage, sign or zero extended to F32.
+    LoadByte {
+        dest: TileVar,
+        source: String,
+        index: Expr,
+        signed: bool,
+    },
+    /// Round to nearest integer (ties to even) and store its low byte.
+    /// The producer is responsible for clamping and bounds.
+    StoreByte {
+        target: String,
+        index: Expr,
+        value: TileVar,
+    },
     SetScalar {
         dest: TileVar,
         value: super::ScalarExpr,

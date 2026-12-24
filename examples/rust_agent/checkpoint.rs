@@ -1,4 +1,5 @@
 //! Publish model, optimizer state and the next row together at an update boundary.
+mod packed;
 use anyhow::{Context, Result, ensure};
 use std::collections::HashMap;
 use tnsr::{parameters::NamedParameters, training::AdamMoments};
@@ -21,11 +22,27 @@ pub fn save(root: &Path, state: &State, model: &RotaryDecoder, adam: &ResidentAd
     model
         .parameters()
         .save(temp.join("model"), to_value(model.config())?)?;
-    let archive = encode(model, adam.moments()?, |id| adam.is_muon(id))?;
-    archive.save(temp.join("optimizer"), json!({"step":state.step}))?;
+    let archive = if adam.uses_packed_moments() {
+        packed::encode(model, adam.packed_moments()?, |id| adam.is_muon(id))?
+    } else {
+        encode(model, adam.moments()?, |id| adam.is_muon(id))?
+    };
+    archive.save(
+        temp.join("optimizer"),
+        archive_config(state.step, adam.uses_packed_moments()),
+    )?;
     fs::write(temp.join("state.json"), serde_json::to_vec_pretty(state)?)?;
     fs::rename(&temp, &dest)?;
     Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn archive_config(step: usize, packed: bool) -> serde_json::Value {
+    if packed {
+        json!({"step":step, "format":"block256_i8_u8_v1"})
+    } else {
+        json!({"step":step})
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -37,9 +54,13 @@ pub fn restore(
 ) -> Result<()> {
     let (archive, config) = NamedParameters::load(path.join("optimizer"))?;
     ensure!(
-        config == json!({"step":step}),
+        config == archive_config(step, adam.uses_packed_moments()),
         "incompatible optimizer archive"
     );
+    if adam.uses_packed_moments() {
+        let moments = packed::decode(model, &archive, |id| adam.is_muon(id))?;
+        return adam.restore_packed_moments(step, &moments);
+    }
     let moments = decode(model, &archive, |id| adam.is_muon(id))?;
     adam.restore_moments(step, &moments)
 }

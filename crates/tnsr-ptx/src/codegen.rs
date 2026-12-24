@@ -610,6 +610,15 @@ impl<'a> fmt::Display for Inst<'a> {
                     dst.iter().join(", ")
                 ),
             },
+            Inst::LdGlobalByte { dst, addr, signed } => write!(
+                f,
+                "ld.global.{}8 {dst}, [{addr}];",
+                if *signed { "s" } else { "u" }
+            ),
+            Inst::StGlobalByte { src, addr } => write!(f, "st.global.u8 [{addr}], {src};"),
+            Inst::ConvertF32I32 { dst, src } => write!(f, "cvt.rn.f32.s32 {dst}, {src};"),
+            Inst::RoundI32F32 { dst, src } => write!(f, "cvt.rni.s32.f32 {dst}, {src};"),
+            Inst::DivRnF32 { dst, a, b } => write!(f, "div.rn.f32 {dst}, {a}, {b};"),
             Inst::LdGlobalU32 { dst, addr } => write!(f, "ld.global.u32 {dst}, [{addr}];"),
             Inst::LdGlobalF16 { dst, addr } => write!(f, "ld.global.b16 {dst}, [{addr}];"),
             Inst::LdGlobalBF16 { dst, addr } => write!(f, "ld.global.b16 {dst}, [{addr}];"),

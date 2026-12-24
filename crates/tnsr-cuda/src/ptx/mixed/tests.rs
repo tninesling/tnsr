@@ -1565,6 +1565,9 @@ fn checkpointed_ffn_preserves_paired_streaming_plan() -> Result<()> {
             compact_softmax: true,
         },
     );
+    let baseline = swiglu_pair::recognize(&graph)?;
+    assert_eq!(baseline.len(), cfg.layers);
+    assert!(baseline.iter().all(|pair| pair.original.is_none()));
     let (replay, stats) = graph.checkpoint_activations(&ffn)?;
     assert!(stats.recomputed_nodes > 0);
     let plan =
@@ -1578,7 +1581,40 @@ fn checkpointed_ffn_preserves_paired_streaming_plan() -> Result<()> {
             );
         }
     }
-    assert_eq!(swiglu_pair::recognize(&replay)?.len(), cfg.layers);
+    let pairs = swiglu_pair::recognize(&replay)?;
+    assert_eq!(pairs.len(), cfg.layers);
+    for region in pairs {
+        let first = region
+            .original
+            .as_ref()
+            .context("original forward lost SwiGLU fusion")?;
+        let plain = baseline
+            .iter()
+            .find(|r| r.hidden == first.hidden)
+            .context("wrong forward paired with replay")?;
+        assert_eq!(first.roots, plain.storage_roots[..2]);
+        let saved: std::collections::HashSet<_> = region
+            .saved_f32_checkpoints
+            .iter()
+            .map(|&n| replay.checkpoint_source(n).unwrap())
+            .collect();
+        assert_eq!(saved, plain.saved_f32_checkpoints);
+        assert_eq!(replay.checkpoint_source(region.hidden), Some(first.hidden));
+        assert!(region.members.is_disjoint(&first.members));
+        assert!(
+            first
+                .roots
+                .iter()
+                .zip(region.storage_roots)
+                .all(|(&n, copy)| replay.checkpoint_source(copy) == Some(n))
+        );
+        assert!(swiglu_pair::planned_contiguous(
+            &region,
+            &replay,
+            &value_dtypes(&replay),
+            MixedOptions::default()
+        ));
+    }
     Ok(())
 }
 

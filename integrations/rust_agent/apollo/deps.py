@@ -144,7 +144,6 @@ def collect(root, packages, bank, prior, admit):
             quarantined[reason] += 1
             continue
         group = bucket(p["name"], family)
-        cap = 2_400_000 if group != "deps" else 1_200_000
         prefix = filename(p)[:-6] + "/"
         with tarfile.open(path, "r:gz") as archive:
             for member in sorted(archive, key=lambda m: ("/src/" not in m.name, m.name)):
@@ -155,8 +154,6 @@ def collect(root, packages, bank, prior, admit):
                 reason = None
                 if member.size > 192 * 1024:
                     reason = "oversized"
-                elif sizes[family] + member.size > cap:
-                    reason = "family_cap"
                 else:
                     raw = archive.extractfile(member).read()
                     reason = reject(member.name, raw) or novelty.check(raw)

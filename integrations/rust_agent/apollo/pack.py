@@ -1,6 +1,6 @@
 """Build a Rust-heavy stream and a position-matched workday control on CPU."""
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter
 import json
 from pathlib import Path
 from random import Random
@@ -10,64 +10,7 @@ from tempfile import TemporaryDirectory
 from ..contracts import SPECIAL, digest, require
 from ..day.dataset import BATCH, GROUP_ROWS, GROUPS, SEQUENCE, finish, row, shard
 from .freeze import matrix, metadata, policy, unpack
-
-SEED = 18732
-FOCUS = ("compiler", "parser")
-FAMILY_CAP = 1024
-
-
-def plan(spans, seed=SEED):
-    """One causal row per selected Rust span, then distinct gaps for infill.
-
-    Reserve up to five infills per compiler/parser span, one for other Apollo
-    code, and fill the remainder without replacement. Shuffle across domains.
-    """
-    rng = Random(seed)
-    families = defaultdict(list)
-    selected = []
-    for i, t in enumerate(spans):
-        if t["bucket"] == "deps":
-            families[t["family"]].append(i)
-        else:
-            selected.append(i)
-    for indices in families.values():
-        rng.shuffle(indices)
-        selected.extend(indices[:FAMILY_CAP])
-    require(len(selected) >= 120, "insufficient Rust spans")
-    # Round the 60% causal allocation down only within the ordinary crates.
-    blocks, tail = divmod(len(selected), 120)
-    require(sum(len(v[:FAMILY_CAP]) for v in families.values()) >= tail, "too few crate rows")
-    if tail:
-        first = len(selected) - sum(min(len(v), FAMILY_CAP) for v in families.values())
-        deps = selected[first:]
-        rng.shuffle(deps)
-        selected = selected[:first] + deps[:-tail]
-    priority, apollo, ordinary = [], [], []
-    for i in selected:
-        bucket = spans[i]["bucket"]
-        if bucket in FOCUS:
-            priority.append(i)
-        elif bucket == "deps":
-            ordinary.append(i)
-        else:
-            apollo.append(i)
-    require(priority and ordinary, "missing focus or dependency rows")
-    extra = []
-    for pool in [priority]*5 + [apollo, ordinary]:
-        rng.shuffle(pool)
-        extra.extend(pool[:blocks*50-len(extra)])
-        if len(extra) == blocks*50:
-            break
-    counts = Counter(extra)
-    rows = [("causal", i, 0, 0) for i in selected]
-    for i, n in counts.items():
-        for j in range(n):
-            rows.append(("infill", i, j, n))
-    for domain, share in (("english", 16), ("school", 10), ("papers", 4)):
-        rows.extend((domain, i, 0, 0) for i in range(blocks*share))
-    require(len(rows) == blocks*200, "incomplete plan")
-    rng.shuffle(rows)
-    return rows
+from .sampling import FOCUS_ROWS, PROFILES, SEED, plan
 
 
 def gap(tokens, index, count, rng):
@@ -92,8 +35,8 @@ def infill(key, tokens, start, length):
                 loss_mask=[0]*(len(head)-1)+[1]*len(answer)+[0]*pad)
 
 
-def examples(day, bank, plan_rows, spans, stats, control):
-    rng = Random(SEED+1)
+def examples(day, bank, plan_rows, spans, stats, control, profile, epoch):
+    rng = Random(f"{SEED}:examples:{profile}:{epoch}")
     prose = {}
     for name in GROUPS[:3]:
         data = matrix(day/"bank"/f"{name}-train.bin")
@@ -115,7 +58,7 @@ def examples(day, bank, plan_rows, spans, stats, control):
     for n, (kind, i, j, count) in enumerate(plan_rows):
         if kind in prose:
             data, indices = prose[kind]
-            idx = indices[i]
+            idx = indices[i % len(indices)]
             tokens, end = unpack(data[idx])
             bucket = kind
         else:
@@ -134,7 +77,7 @@ def examples(day, bank, plan_rows, spans, stats, control):
         yield kind, example
 
 
-def prepare(day, split, bank, out, control=False):
+def prepare(day, split, bank, out, control=False, *, profile="broad", epoch=0, focus_rows=FOCUS_ROWS):
     require(not out.exists(), "choose a fresh pack path")
     frozen = policy(day, split)
     info = json.loads((bank/"bank.json").read_bytes())
@@ -146,7 +89,8 @@ def prepare(day, split, bank, out, control=False):
     held = set(frozen["held"])
     require(all(t["family"] not in held and t["split"] == "train" for t in spans),
             "validation source in training")
-    plan_rows = plan(spans)
+    sampling = dict(profile=profile, epoch=epoch, focus_rows=focus_rows)
+    plan_rows = plan(spans, **sampling)
     stats = {k: Counter() for k in ("rows", "targets", "source_tokens")}
     out.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=out.parent) as folder:
@@ -154,11 +98,12 @@ def prepare(day, split, bank, out, control=False):
         copyfile(split/"validation.jsonl", tmp/"validation.jsonl")
         provenance = day/"bank/rust.jsonl" if control else bank/"spans.jsonl"
         copyfile(provenance, tmp/"provenance.jsonl")
-        rows = examples(day, bank, plan_rows, spans, stats, control)
+        rows = examples(day, bank, plan_rows, spans, stats, control, profile, epoch)
         train = shard(tmp, "train", "train", rows, SEQUENCE)
         require(train["rows"] % BATCH == 0, "partial last batch")
         finish(day, tmp, [frozen["validation"], train], SEQUENCE,
-               recipe="screened-workday-control" if control else "apollo-v2",
+               recipe="screened-workday-control" if control else "apollo-v3",
+               sampling=sampling,
                groups=GROUPS, group_rows=GROUP_ROWS, rows_per_update=BATCH,
                steps=train["rows"]//BATCH, seed=SEED, exposure=stats,
                provenance_sha256=digest(tmp/"provenance.jsonl"),
@@ -172,4 +117,7 @@ if __name__ == "__main__":
     for name in ("day", "split", "bank", "out"):
         p.add_argument(name, type=Path)
     p.add_argument("--control", action="store_true")
+    p.add_argument("--profile", choices=PROFILES, default="broad")
+    p.add_argument("--epoch", type=int, default=0)
+    p.add_argument("--focus-rows", type=int, default=FOCUS_ROWS)
     prepare(**vars(p.parse_args()))

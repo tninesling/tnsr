@@ -48,13 +48,13 @@ def summarize(output, case):
             for line in output.splitlines()]
     rows = [row for row in rows if row]
     header = {k: v for row in rows if "step" not in row for k, v in row.items()}
-    require(int(header["parameters"]) == 44_577_280 and
+    require(int(header["parameters"]) == case.get("parameters", 44_577_280) and
             int(header["sequence"]) == case["sequence"], "wrong probe model or context")
-    require(int(header["streaming_pairs"]) == int(header["swiglu_pairs"]) == 12,
+    require(int(header["streaming_pairs"]) == int(header["swiglu_pairs"]) == case.get("layers", 12),
             "incomplete attention or SwiGLU fusion")
     if case["compare_to"]:
         require(int(header["recomputed_nodes"]) > 0 and int(header["redirected_edges"]) > 0,
-                "missing FFN recomputation")
+                "missing activation recomputation")
     else:
         require("recomputed_nodes" not in header, "unexpected recomputation")
     setup = float(header["setup_s"])
@@ -77,7 +77,7 @@ def summarize(output, case):
         trajectory.append(dict(loss=loss, grad_norm=norm))
     return dict(setup_s=setup, trajectory=trajectory, pool_used_mib=used,
                 pool_reserved_mib=reserved, median_tokens_per_s=median(speeds[WARMUP:]),
-                streaming_pairs=12, swiglu_pairs=12)
+                streaming_pairs=int(header["streaming_pairs"]), swiglu_pairs=int(header["swiglu_pairs"]))
 
 
 def compare(actual, baseline):

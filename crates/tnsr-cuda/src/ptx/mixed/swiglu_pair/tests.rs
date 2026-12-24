@@ -207,16 +207,26 @@ fn actual_decoder_mixed_pair_matcher_and_selective_saved_primal_checkpoints() {
                 )
             })
             .collect();
-        assert_eq!(contiguous_values(r, &bindings, false).unwrap().len(), 2);
-        assert_eq!(contiguous_values(r, &bindings, true).unwrap().len(), 3);
+        assert_eq!(
+            contiguous_values(&r.shape, &bindings, &r.storage_roots[..2])
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            contiguous_values(&r.shape, &bindings, &r.storage_roots)
+                .unwrap()
+                .len(),
+            3
+        );
         let value = bindings.get_mut(&r.storage_roots[2]).unwrap();
         value.view = value.view.permute(&[1, 0, 2]).unwrap();
         value.chain.push(TensorGraphNode::Permute {
             axes: vec![1, 0, 2],
             shape: value.view.shape.clone(),
         });
-        assert!(contiguous_values(r, &bindings, false).is_some());
-        assert!(contiguous_values(r, &bindings, true).is_none());
+        assert!(contiguous_values(&r.shape, &bindings, &r.storage_roots[..2]).is_some());
+        assert!(contiguous_values(&r.shape, &bindings, &r.storage_roots).is_none());
     }
     let mut reordered = graph.clone();
     let input = regions[0].inputs[0];

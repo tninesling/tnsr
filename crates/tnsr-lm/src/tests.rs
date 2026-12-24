@@ -2,7 +2,7 @@ use super::*;
 use std::collections::HashMap;
 use tnsr_core::{
     Executor, SimpleExecutor,
-    graph::{GradientOptions, TensorGraph},
+    graph::{GradientOptions, TensorGraph, TensorGraphNode, WithGrad},
 };
 use tnsr_nn::LayerLoop;
 
@@ -181,18 +181,57 @@ fn checkpoint_gradients_match_for_grouped_looped_hybrid() -> Result<()> {
         assert!(stats.recomputed_nodes >= 2 * base.effective_layers()?);
         let mut original = SimpleExecutor::new();
         original.execute(&baseline, HashMap::new())?;
-        let mut checked = SimpleExecutor::new();
-        checked.execute(&replay, HashMap::new())?;
-        assert_eq!(original.get_value(out), checked.get_value(out));
         let gradients = original.get_gradients(&baseline);
         assert_eq!(gradients.len(), model.parameters().iter().count());
         assert!(gradients.values().flatten().all(|x| x.is_finite()));
-        assert_eq!(gradients, checked.get_gradients(&replay));
-        eprintln!(
-            "{precision:?} {stats:?}, peak live bytes {} -> {}",
-            original.stats().peak_live_bytes,
-            checked.stats().peak_live_bytes
-        );
+        let streaming = model.checkpoint_streaming_blocks(baseline.clone(), 2)?;
+        let full = model.checkpoint_blocks(baseline.clone(), 2)?;
+        assert!(streaming.1.recomputed_nodes > stats.recomputed_nodes);
+        assert!(full.1.recomputed_nodes > streaming.1.recomputed_nodes);
+        // Every logical layer has a QK and a probability/value product.
+        // Only full replay may clone them and their quadratic dependencies.
+        let attention_products = |g: &TensorGraph<f32, WithGrad>| {
+            g.graph
+                .node_indices()
+                .skip(baseline.len())
+                .filter(|&n| {
+                    matches!(g[n], TensorGraphNode::MatMul { .. }) && g[n].shape().len() == 4
+                })
+                .count()
+        };
+        assert_eq!(attention_products(&streaming.0), 0);
+        assert_eq!(attention_products(&full.0), 2 * base.effective_layers()?);
+        for (graph, info) in [(replay, stats), streaming, full] {
+            let mut checked = SimpleExecutor::new();
+            checked.execute(&graph, HashMap::new())?;
+            assert_eq!(original.get_value(out), checked.get_value(out));
+            assert_eq!(gradients, checked.get_gradients(&graph));
+            eprintln!(
+                "{precision:?} {info:?}, peak live bytes {} -> {}",
+                original.stats().peak_live_bytes,
+                checked.stats().peak_live_bytes
+            );
+        }
     }
+    Ok(())
+}
+
+#[test]
+fn block_boundaries_and_invalid_requests() -> Result<()> {
+    let model = Decoder::new(tiny(), 17)?;
+    let ids = IndexTensor::constant(vec![1, 2, 3], vec![1, 3])?;
+    let mut graph = TensorGraph::new();
+    let out = graph.add_expr(&model.loss(ids.clone(), ids, ValueDType::F32)?, false);
+    let baseline = graph.with_gradients(out);
+    let (one, first) = model.checkpoint_blocks(baseline.clone(), 1)?;
+    let (_, two) = model.checkpoint_blocks(baseline.clone(), 2)?;
+    let (_, all) = model.checkpoint_blocks(baseline.clone(), 3)?;
+    assert!(first.recomputed_nodes < two.recomputed_nodes);
+    assert!(two.recomputed_nodes < all.recomputed_nodes);
+    assert!(model.checkpoint_blocks(one, 1).is_err());
+    assert!(model.checkpoint_blocks(baseline.clone(), 0).is_err());
+    assert!(model.checkpoint_blocks(baseline.clone(), 4).is_err());
+    let other = Decoder::new(tiny(), 19)?;
+    assert!(other.checkpoint_blocks(baseline, 1).is_err());
     Ok(())
 }

@@ -1,5 +1,7 @@
 //! Pure physical-slot planning, shared by final and prefix compaction.
+mod profile;
 use anyhow::{Result, ensure};
+pub use profile::ReuseProfile;
 use std::collections::HashMap;
 pub use tnsr_tile::tile::DType;
 
@@ -28,6 +30,16 @@ pub fn plan_slots(
     uses: impl IntoIterator<Item = (usize, u64)>,
     end: usize,
 ) -> Result<(Vec<Slot>, HashMap<u64, u64>)> {
+    plan_slots_profiled(allocations, uses, end, &mut ReuseProfile::default())
+}
+
+/// Plan the same slots, accumulating storage diagnostics across prefixes.
+pub fn plan_slots_profiled(
+    allocations: &[Allocation],
+    uses: impl IntoIterator<Item = (usize, u64)>,
+    end: usize,
+    profile: &mut ReuseProfile,
+) -> Result<(Vec<Slot>, HashMap<u64, u64>)> {
     let mut indices = HashMap::new();
     for (index, a) in allocations.iter().enumerate() {
         ensure!(
@@ -54,6 +66,7 @@ pub fn plan_slots(
     }
     let mut order: Vec<_> = (0..allocations.len()).collect();
     order.sort_by_key(|&i| ranges[i].0);
+    profile.record(allocations, &ranges, &order)?;
     let mut slots: Vec<Slot> = Vec::new();
     let mut remap = HashMap::new();
     for index in order {
@@ -110,6 +123,43 @@ mod tests {
             future_live,
         }
     }
+    #[test]
+    fn profile_counts_overlaps_and_reused_storage_once() -> Result<()> {
+        let a = [
+            allocation(1, 32, DType::F32, false, false),
+            allocation(2, 16, DType::BF16, false, true),
+            allocation(3, 16, DType::F32, true, true),
+            allocation(4, 12, DType::F32, false, true),
+            allocation(5, 16, DType::F32, false, false),
+        ];
+        let mut profile = ReuseProfile::default();
+        let uses = [(0, 1), (1, 1), (1, 2), (1, 2), (2, 4), (2, 999)];
+        let (_, map) = plan_slots_profiled(&a, uses, 3, &mut profile)?;
+        assert_eq!(map[&4], 1);
+        // The unused buffer is allocated but not live. The pinned future
+        // value counts only as pinned. Duplicate and external reads are free.
+        assert_eq!(profile.peak_allocated_bytes, 336);
+        assert_eq!(profile.peak_live_bytes, 224);
+        assert_eq!(profile.peak_pinned_bytes, 64);
+        assert_eq!(profile.peak_future_bytes, 80);
+        assert_eq!(profile.peak_future_bf16_bytes, 32);
+        assert_eq!(profile.peak_future_f32_bytes, 48);
+        let before = profile.clone();
+        plan_slots_profiled(&a[3..4], [], 0, &mut profile)?;
+        assert_eq!(profile, before);
+        Ok(())
+    }
+
+    #[test]
+    fn profile_rejects_overflow_and_ignores_external_bindings() -> Result<()> {
+        let mut profile = ReuseProfile::default();
+        let a = allocation(1, usize::MAX, DType::F32, false, false);
+        assert!(plan_slots_profiled(&[a], [], 1, &mut profile).is_err());
+        plan_slots_profiled(&[], [(usize::MAX - 1, 9)], usize::MAX, &mut profile)?;
+        assert_eq!(profile, ReuseProfile::default());
+        Ok(())
+    }
+
     #[test]
     fn prefix_future_live_keeps_actual_birth_and_blocks_later_overwrite() {
         let a = [

@@ -27,9 +27,14 @@ struct Args {
     model: Preset,
     #[command(flatten)]
     attention: tnsr_lm::Attention,
-    /// Discard and recompute feed-forward activations during backpropagation.
+    #[command(flatten)]
+    activation: tnsr_lm::ActivationPolicy,
+    /// Use Muon for hidden matrices and AdamW for embedding and norms.
     #[arg(long)]
-    checkpoint_ffn: bool,
+    muon: bool,
+    /// Store both current and staged optimizer moments in 8-bit blocks.
+    #[arg(long)]
+    packed_moments: bool,
     /// Check graph patterns on CPU. Never acquire a CUDA context.
     #[arg(long)]
     plan_only: bool,
@@ -54,6 +59,7 @@ fn main() -> Result<()> {
         attention: args.attention,
     };
     let depth = config.effective_layers()?;
+    args.activation.validate(depth)?;
     let start = Instant::now();
     let model = RotaryDecoder::new(config, 42)?;
     let input = |name| IndexTensor::input(name, vec![1, s]);
@@ -71,16 +77,24 @@ fn main() -> Result<()> {
         config.parameter_count()?,
         start.elapsed().as_secs_f64()
     );
-    let graph = if args.checkpoint_ffn {
-        let (graph, info) = model.checkpoint_ffn(graph)?;
+    println!(
+        "optimizer={} checkpoint_interval={}",
+        if args.muon { "muon" } else { "adamw" },
+        args.activation.checkpoint_blocks.map_or(0, |n| n.get())
+    );
+    println!("moment_bits={}", if args.packed_moments { 8 } else { 32 });
+    let (graph, info) = args.activation.apply(&model, graph, streaming)?;
+    if info.recomputed_nodes > 0 {
+        let policy = if args.activation.checkpoint_ffn {
+            "checkpoint_ffn"
+        } else {
+            "checkpoint_blocks"
+        };
         eprintln!(
-            "checkpoint_ffn recomputed_nodes={} redirected_edges={}",
+            "{policy} recomputed_nodes={} redirected_edges={}",
             info.recomputed_nodes, info.redirected_edges
         );
-        graph
-    } else {
-        graph
-    };
+    }
     let options = MixedOptions {
         swiglu_pair_fusion: fused,
         streaming_attention_layers: if streaming { depth } else { 0 },
@@ -117,29 +131,43 @@ fn main() -> Result<()> {
     }
     let memory = memory::Memory::new()?;
     memory.reset_highs()?;
-    let mut adam = ResidentAdam::new_adamw_with_graph_replay(
-        model
-            .parameters()
-            .iter()
-            .map(|(_, p)| {
-                (
-                    p.parameter.clone(),
-                    usize::from(p.parameter.shape().len() == 1),
-                )
-            })
-            .collect(),
-        vec![
-            AdamGroup {
-                weight_decay: 0.1,
-                beta2: 0.95,
-                ..AdamGroup::new(1e-4)
-            },
-            AdamGroup {
-                beta2: 0.95,
-                ..AdamGroup::new(1e-4)
-            },
-        ],
-    )?;
+    let parameters = model
+        .parameters()
+        .iter()
+        .map(|(_, p)| {
+            (
+                p.parameter.clone(),
+                usize::from(p.parameter.shape().len() == 1),
+            )
+        })
+        .collect();
+    let groups = vec![
+        AdamGroup {
+            weight_decay: 0.1,
+            beta2: 0.95,
+            ..AdamGroup::new(1e-4)
+        },
+        AdamGroup {
+            beta2: 0.95,
+            ..AdamGroup::new(1e-4)
+        },
+    ];
+    let mut adam = if args.packed_moments {
+        let ids = model.muon_parameter_ids();
+        let muon = args
+            .muon
+            .then_some((tnsr::training::MuonConfig::default(), ids.as_slice()));
+        ResidentAdam::new_packed_with_graph_replay(parameters, groups, muon)?
+    } else if args.muon {
+        ResidentAdam::new_muon_with_graph_replay(
+            parameters,
+            groups,
+            model.muon_parameter_ids(),
+            tnsr::training::MuonConfig::default(),
+        )?
+    } else {
+        ResidentAdam::new_adamw_with_graph_replay(parameters, groups)?
+    };
     adam.set_update_batch_size(8)?;
     adam.begin_step()?;
     let mut executor =
@@ -161,6 +189,10 @@ fn main() -> Result<()> {
         executor.info().swiglu_pair_backward_regions,
         executor.info().f32_bytes >> 20,
         executor.info().bf16_bytes >> 20
+    );
+    println!(
+        "reuse_profile={}",
+        serde_json::to_string(&executor.info().reuse)?
     );
     println!("setup_s={:.3}", start.elapsed().as_secs_f64());
     let ids = (0..=s)
@@ -242,19 +274,24 @@ fn hybrid_checkpoint_plan_for_weighted_pretraining() -> Result<()> {
             compact_softmax: true,
         },
     );
-    let (graph, _) = model.checkpoint_ffn(graph)?;
-    let mut plan = tnsr::ptx::mixed::inspect_training_patterns(
-        &graph,
-        MixedOptions {
-            streaming_attention_layers: 3,
-            swiglu_pair_fusion: true,
-            incremental_allocation_reuse: true,
-            direct_master_bindings: true,
-            ..Default::default()
-        },
-    )?;
-    plan.windows.sort_unstable();
-    assert_eq!(plan.windows, [67, 67, 192]);
-    assert_eq!(plan.swiglu_pairs, 3);
+    for (graph, _) in [
+        model.checkpoint_ffn(graph.clone())?,
+        model.checkpoint_streaming_blocks(graph.clone(), 1)?,
+        model.checkpoint_streaming_blocks(graph, 2)?,
+    ] {
+        let mut plan = tnsr::ptx::mixed::inspect_training_patterns(
+            &graph,
+            MixedOptions {
+                streaming_attention_layers: 3,
+                swiglu_pair_fusion: true,
+                incremental_allocation_reuse: true,
+                direct_master_bindings: true,
+                ..Default::default()
+            },
+        )?;
+        plan.windows.sort_unstable();
+        assert_eq!(plan.windows, [67, 67, 192]);
+        assert_eq!(plan.swiglu_pairs, 3);
+    }
     Ok(())
 }

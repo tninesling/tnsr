@@ -15,6 +15,9 @@ pub struct OptimizerArgs {
     /// Muon updates hidden block matrices. The tied vocabulary and norms keep AdamW.
     #[arg(long, value_enum, default_value = "adamw")]
     optimizer: Optimizer,
+    /// Experimental blockwise 8-bit first and second moments, including Muon velocity.
+    #[arg(long)]
+    packed_moments: bool,
     /// Scale the shape-adjusted Muon update only (default 1.0).
     #[arg(long)]
     muon_lr_scale: Option<f32>,
@@ -28,11 +31,12 @@ pub struct OptimizerArgs {
 
 pub struct Settings {
     muon: Option<MuonConfig>,
-    checkpoint_ffn: bool,
+    packed_moments: bool,
+    activation: tnsr_lm::ActivationPolicy,
 }
 
 impl OptimizerArgs {
-    pub fn settings(&self, checkpoint_ffn: bool) -> Result<Settings> {
+    pub fn settings(&self, activation: tnsr_lm::ActivationPolicy) -> Result<Settings> {
         let muon = match self.optimizer {
             Optimizer::Adamw => {
                 ensure!(
@@ -56,7 +60,8 @@ impl OptimizerArgs {
         };
         Ok(Settings {
             muon,
-            checkpoint_ffn,
+            activation,
+            packed_moments: self.packed_moments,
         })
     }
 }
@@ -74,8 +79,14 @@ impl Settings {
             meta["muon"]["variant"] = json!("nesterov_quintic_v1");
             meta["muon"]["routing"] = json!("decoder_matrices_v1");
         }
-        if self.checkpoint_ffn {
+        if self.packed_moments {
+            meta["moments"] = json!("block256_i8_u8_v1");
+        }
+        if self.activation.checkpoint_ffn {
             meta["checkpoint_ffn"] = json!(true);
+        }
+        if let Some(n) = self.activation.checkpoint_blocks {
+            meta["checkpoint_blocks"] = json!(n);
         }
         meta
     }
@@ -121,6 +132,14 @@ impl Settings {
                 ..AdamGroup::new(peak)
             })
             .to_vec();
+        if self.packed_moments {
+            let ids = model.muon_parameter_ids();
+            return ResidentAdam::new_packed_with_graph_replay(
+                params,
+                groups,
+                self.muon.map(|config| (config, ids.as_slice())),
+            );
+        }
         match self.muon {
             Some(config) => ResidentAdam::new_muon_with_graph_replay(
                 params,
@@ -142,12 +161,13 @@ mod tests {
     struct Command {
         #[command(flatten)]
         args: OptimizerArgs,
+        #[command(flatten)]
+        activation: tnsr_lm::ActivationPolicy,
     }
 
     fn parse(args: &[&str]) -> Result<Settings> {
-        Command::try_parse_from(["train"].into_iter().chain(args.iter().copied()))?
-            .args
-            .settings(false)
+        let cli = Command::try_parse_from(["train"].into_iter().chain(args.iter().copied()))?;
+        cli.args.settings(cli.activation)
     }
 
     #[test]
@@ -163,6 +183,33 @@ mod tests {
                 .check_resume(&mut legacy.clone())
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn checkpoint_policy_is_part_of_resume_contract() -> Result<()> {
+        assert!(parse(&["--checkpoint-blocks", "0"]).is_err());
+        assert!(parse(&["--checkpoint-blocks", "2", "--checkpoint-ffn"]).is_err());
+        for optimizer in ["muon", "adamw"] {
+            let mut saved = parse(&["--optimizer", optimizer, "--packed-moments"])?.metadata();
+            assert!(
+                parse(&["--optimizer", optimizer])?
+                    .check_resume(&mut saved)
+                    .is_err()
+            );
+        }
+        let blocked = parse(&["--checkpoint-blocks", "2"])?;
+        assert!(blocked.activation.validate(1).is_err());
+        let mut saved = blocked.metadata();
+        assert_eq!(saved["checkpoint_blocks"], 2);
+        blocked.check_resume(&mut saved)?;
+        for other in [
+            parse(&[])?,
+            parse(&["--checkpoint-ffn"])?,
+            parse(&["--checkpoint-blocks", "1"])?,
+        ] {
+            assert!(other.check_resume(&mut saved).is_err());
+        }
         Ok(())
     }
 

@@ -71,7 +71,10 @@ fn roots(stmt: &mut Stmt) -> Vec<&mut Expr> {
             }
             roots
         }
-        Stmt::LoadScalar { index, .. } | Stmt::StoreScalar { index, .. } => vec![index],
+        Stmt::LoadByte { index, .. }
+        | Stmt::StoreByte { index, .. }
+        | Stmt::LoadScalar { index, .. }
+        | Stmt::StoreScalar { index, .. } => vec![index],
         Stmt::SetScalar { value, .. } => value.index_roots(),
         Stmt::If { condition, .. } => condition.index_roots(),
         Stmt::SelectSharedStage { stage, .. } => vec![stage],

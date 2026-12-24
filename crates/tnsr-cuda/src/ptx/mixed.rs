@@ -481,6 +481,7 @@ impl MixedExecutor {
                 column_reduction_eight_regions: 0,
                 reused_allocations: 0,
                 unpooled_bytes: 0,
+                reuse: Default::default(),
                 exact_index_bytes: 0,
                 immutable_source_bytes: 0,
                 kernels: 0,
@@ -526,8 +527,13 @@ impl MixedExecutor {
         } else {
             Vec::new()
         };
-        let swiglu_forward_at: HashMap<_, _> =
-            swiglu_regions.iter().map(|r| (r.forward_emit, r)).collect();
+        let mut swiglu_forward_at = HashMap::new();
+        for region in &swiglu_regions {
+            swiglu_forward_at.insert(region.forward_emit, (region, None));
+            if let Some(first) = &region.original {
+                swiglu_forward_at.insert(first.hidden, (region, Some(first)));
+            }
+        }
         let swiglu_backward_at: HashMap<_, _> = swiglu_regions
             .iter()
             .map(|r| (r.backward_emit, r))
@@ -558,6 +564,9 @@ impl MixedExecutor {
                 .copied()
                 .filter(move |n| *n != r.forward_emit && *n != r.backward_emit)
         }));
+        for first in swiglu_regions.iter().filter_map(|r| r.original.as_ref()) {
+            attention_skipped.extend(first.members.iter().copied().filter(|&n| n != first.hidden));
+        }
         let mut last_consumer = HashMap::new();
         if options.incremental_allocation_reuse {
             for (ordinal, &node) in topo.iter().enumerate() {
@@ -602,6 +611,14 @@ impl MixedExecutor {
         if options.incremental_allocation_reuse {
             let ordinals: HashMap<_, _> = topo.iter().enumerate().map(|(i, &n)| (n, i)).collect();
             for region in &swiglu_regions {
+                if let Some(first) = &region.original {
+                    for &root in &first.roots {
+                        last_consumer
+                            .entry(root)
+                            .and_modify(|last| *last = (*last).max(ordinals[&first.hidden]))
+                            .or_insert(ordinals[&first.hidden]);
+                    }
+                }
                 for &input in region.inputs.iter().chain(region.storage_roots.iter()) {
                     last_consumer
                         .entry(input)
@@ -653,16 +670,19 @@ impl MixedExecutor {
             if attention_skipped.contains(&node) {
                 continue;
             }
-            if let Some(region) = swiglu_forward_at.get(&node) {
+            if let Some(&(region, original)) = swiglu_forward_at.get(&node) {
                 result.f32_region(graph, &f32_region, precision)?;
                 f32_region.clear();
-                result.swiglu_pair(region, false)?;
+                result.swiglu_pair(
+                    region,
+                    original.map_or(swiglu_pair::Phase::Forward, swiglu_pair::Phase::Original),
+                )?;
                 continue;
             }
             if let Some(region) = swiglu_backward_at.get(&node) {
                 result.f32_region(graph, &f32_region, precision)?;
                 f32_region.clear();
-                result.swiglu_pair(region, true)?;
+                result.swiglu_pair(region, swiglu_pair::Phase::Backward)?;
                 continue;
             }
             if let Some(region) = qkv_pack_at.get(&node) {

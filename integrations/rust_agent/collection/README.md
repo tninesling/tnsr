@@ -28,4 +28,28 @@ python3.12 -m integrations.rust_agent.collection.review "$out" "$store"
 
 Use only the reviewed `bank/` directory. It contains **additional rows** for the existing Apollo and Oxide bank. Its `inputs.wave_parent` must equal the SHA-256 of that parent's `bank.json`. Append both `rust.bin` and `spans.jsonl` in identical order, add the `deps` counts, and regenerate digests before running the Apollo sampler. Keep the parents unchanged. Source provenance uses `origin=wave`, `bucket=deps`, `prior_file=false`, and `permitted_use=local-training`.
 
-The reviewed result contains 60,702,286 source tokens in 66,738 spans from 15,991 files across 25 repositories. The existing 1,024-row family cap and block rounding select 16,149,327 of these tokens in a dry run against the December 18 Oxide v2 parent. The combined plan is 15,575 updates. Selected source-token counts omit repeated context for infill and differ from supervised targets. No model was trained by these commands.
+The reviewed result contains 60,702,286 source tokens in 66,738 spans from 15,991 files across 25 repositories. The historical v2 sampler selected 16,149,327 of these tokens in a dry run against the December 18 Oxide v2 parent. That plan was 15,575 updates. The [v3 sampler](../apollo/README.md#weighted-rust-packs) retains all eligible spans in broad training. Selected source-token counts omit repeated context for infill and differ from supervised targets. No model was trained by these commands.
+
+## Additional Rust sources
+
+The next workspace scan uses the same scanner with a separate pin file
+and a frozen copy of the earlier combined bank as its parent. The local
+scale-sources-1220 snapshot also seeds near-duplicate checks with the
+earlier workspace scan. Keep this snapshot with its pinned archives and
+notices. The [registry supplement](REGISTRY.md) follows the new workspace
+scan. The [educational material](LESSONS.md) remains a separate candidate
+pool pending content review.
+
+Given the reviewed sibling directories under STORE and a new OUT directory,
+the following commands verify the input hashes, reject duplicate span keys,
+check payloads and produce a full-coverage Rust pack. The manifest reports
+selected source tokens by bank. It also records exact lesson matches against
+source file hashes and normalized spans. The lesson text stays out of the
+pack regardless of the match count. Use the same Python environment as above.
+
+```bash
+mkdir "$OUT"
+python3 -m integrations.rust_agent.collection.combine "$STORE" "$OUT/bank"
+python3 -m integrations.rust_agent.apollo.pack "$STORE/runs/rust-day" "$STORE/rust-data/split-v2" "$OUT/bank" "$OUT/broad"
+"${CARGO_TARGET_DIR:-target}/release/examples/rust_agent" inspect "$OUT/broad"
+```

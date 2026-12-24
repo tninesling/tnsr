@@ -294,6 +294,7 @@ pub struct TensorGraph<D, G = NoGrad> {
     pub graph: Graph<TensorGraphNode<D>, usize>,
     gradients: G,
     checkpoint_order: Option<Arc<[NodeIndex]>>,
+    checkpoint_sources: Option<Arc<[(NodeIndex, NodeIndex)]>>,
 }
 
 impl<D> Default for TensorGraph<D, NoGrad> {
@@ -308,6 +309,7 @@ impl<D> TensorGraph<D, NoGrad> {
         Self {
             graph: Graph::new(),
             checkpoint_order: None,
+            checkpoint_sources: None,
             gradients: NoGrad,
         }
     }
@@ -1364,6 +1366,7 @@ where
         TensorGraph {
             graph: self.graph,
             checkpoint_order: None,
+            checkpoint_sources: None,
             gradients: WithGrad {
                 param_to_grad,
                 gradient_nodes,
@@ -1430,6 +1433,7 @@ impl<D: crate::tensor::DType> TensorGraph<D, WithGrad> {
         TensorGraph {
             graph: new_graph,
             checkpoint_order: None,
+            checkpoint_sources: None,
             gradients: NoGrad,
         }
     }

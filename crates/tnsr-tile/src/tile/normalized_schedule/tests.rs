@@ -93,6 +93,7 @@ impl Machine {
                     ScalarBinaryOp::Max => lhs.max(rhs),
                     ScalarBinaryOp::AddRn => lhs + rhs,
                     ScalarBinaryOp::SubRn => lhs - rhs,
+                    ScalarBinaryOp::DivRn => lhs / rhs,
                     ScalarBinaryOp::MulRn => lhs * rhs,
                     ScalarBinaryOp::Arithmetic(BinaryOp::Add) => lhs + rhs,
                     ScalarBinaryOp::Arithmetic(BinaryOp::Sub) => lhs - rhs,

@@ -1,5 +1,6 @@
-//! Activation checkpointing for the feed-forward branch. This option has no
-//! effect on inference or on the attention mask stored in the model archive.
+//! Activation checkpointing policies for differentiated decoder graphs.
+//! These leave inference and serialized model weights unchanged.
+mod blocks;
 use super::Decoder;
 use anyhow::{Result, ensure};
 use std::collections::HashSet;

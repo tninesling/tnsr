@@ -2030,7 +2030,9 @@ fn lower_stmt<'a>(func: &mut Function<'a>, ctx: &mut LoweringContext<'a>, stmt: 
                 func.add_inst(Inst::mov_f32(dest_reg, accumulator));
             }
         }
-        Stmt::SetScalar { .. }
+        Stmt::LoadByte { .. }
+        | Stmt::StoreByte { .. }
+        | Stmt::SetScalar { .. }
         | Stmt::LoadScalar { .. }
         | Stmt::StoreScalar { .. }
         | Stmt::WarpReduce { .. }

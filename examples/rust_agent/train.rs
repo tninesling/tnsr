@@ -47,9 +47,8 @@ pub struct Options {
     model: Option<Preset>,
     #[command(flatten)]
     attention: tnsr_lm::Attention,
-    /// Discard and recompute feed-forward activations during backpropagation.
-    #[arg(long)]
-    checkpoint_ffn: bool,
+    #[command(flatten)]
+    activation: tnsr_lm::ActivationPolicy,
     #[arg(long)]
     resume: Option<PathBuf>,
     /// Start a fresh optimizer and schedule from a compatible model checkpoint.
@@ -134,7 +133,7 @@ impl Schedule {
 }
 
 pub fn run(args: Options) -> Result<()> {
-    let optimizer = args.optimizer.settings(args.checkpoint_ffn)?;
+    let optimizer = args.optimizer.settings(args.activation)?;
     let stop_at_deadline = !args.checkpoint_seconds.is_empty();
     let milestones = if stop_at_deadline {
         &args.checkpoint_seconds
@@ -186,6 +185,7 @@ pub fn run(args: Options) -> Result<()> {
         attention: args.attention,
     };
     config.parameter_count()?;
+    args.activation.validate(config.effective_layers()?)?;
     let mut rows = data.iter("train");
     let (mut state, model) = if let Some(path) = &args.resume {
         let (mut st, model) = load(path)?;
@@ -304,16 +304,18 @@ pub fn run(args: Options) -> Result<()> {
             compact_softmax: true,
         },
     );
-    let graph = if args.checkpoint_ffn {
-        let (graph, info) = model.checkpoint_ffn(graph)?;
+    let (graph, info) = args.activation.apply(&model, graph, true)?;
+    if info.recomputed_nodes > 0 {
+        let policy = if args.activation.checkpoint_ffn {
+            "checkpoint_ffn"
+        } else {
+            "checkpoint_blocks"
+        };
         eprintln!(
-            "checkpoint_ffn recomputed_nodes={} redirected_edges={}",
+            "{policy} recomputed_nodes={} redirected_edges={}",
             info.recomputed_nodes, info.redirected_edges
         );
-        graph
-    } else {
-        graph
-    };
+    }
     let mut adam = optimizer.create(&model, schedule.peak)?;
     adam.set_update_batch_size(8)?;
     if let Some(path) = &args.resume {

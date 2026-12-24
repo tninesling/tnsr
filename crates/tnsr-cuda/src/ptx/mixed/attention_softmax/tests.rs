@@ -287,6 +287,7 @@ impl RowMachine {
                     ScalarBinaryOp::Max => a.max(b),
                     ScalarBinaryOp::AddRn => a + b,
                     ScalarBinaryOp::SubRn => a - b,
+                    ScalarBinaryOp::DivRn => a / b,
                     ScalarBinaryOp::MulRn => a * b,
                     ScalarBinaryOp::Arithmetic(op) => match op {
                         BinaryOp::Add => a + b,

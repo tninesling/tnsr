@@ -32,7 +32,7 @@ The coordinator owns split assignment and the final manifest. Pin the new evalua
 2. Prioritize actual Router dependencies used in parsing, schema validation, async services, routing, serialization and error handling. Separate direct, transitive, test and platform-only crates. Keep legitimate unit tests and docs. Remove generated tables, fixtures dominated by literals, bindings and vendored copies.
 3. Scan candidates for likely credentials, private values, license gaps and prohibited sources before publication. Quarantine uncertain data. Record provenance for every retained span.
 4. Cluster exact and near duplicates at file, function and edit level across repositories, releases, forks, registry archives and previous banks. Keep related examples in the same split. Check target overlap against held-out material without exporting test answers to workers.
-5. Produce a sampling report showing new source versus repeated exposure, effective passes by family, top contributors and padding. Cap dominant crates and repeated versions. No target volume justifies relaxing the quality filters.
+5. Produce a sampling report showing new source versus repeated exposure, effective passes by family, top contributors and padding. Use [full coverage and weighted sampling](../integrations/rust_agent/apollo/README.md#weighted-rust-packs) after removing duplicate spans across versions. No target volume justifies relaxing the quality filters.
 
 ### C · Independent evaluation and verification
 

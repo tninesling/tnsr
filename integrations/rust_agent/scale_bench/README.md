@@ -21,6 +21,28 @@ Host mode checks every requested graph, including the expected fusion and
 local attention counts. It invokes only the trusted probe's `--plan-only`
 path. A successful plan does not demonstrate device fit or parity.
 
+## Host memory estimates
+
+Use the built probe for one proposed microbatch, checkpoint policy and optimizer.
+The budget and reserve are in MiB. The probe keeps these options on the host path.
+
+```bash
+"$probe" 1024 --model 126m --plan-only --streaming-swiglu --window 512 --global-every 4 \
+  --microbatch-rows 2 --checkpoint-blocks 2 --packed-moments --budget-mib 16384 --reserve-mib 2048
+```
+
+`logical_plan` counts one executor's graph values in scheduled order, current
+and staged FP32 master weights, gradient accumulation, current and staged
+optimizer state, plus packed codec and Muon matrix scratch. The graph estimate
+counts views as materialized and can overstate fused or streaming execution.
+Allow extra headroom for reductions, runtime allocations, allocator slack,
+other cached executors and other processes. Check actual peak usage separately.
+
+For several alternatives, build a `tnsr_training::memory::TrainingFootprint`
+for each graph after checkpoint selection. Pass them in preference order to
+`MemoryBudget::select` to get the first candidate index within the estimate.
+This API takes bytes. It never switches optimizer or precision automatically.
+
 ## Opt-in device measurement
 
 Use only after the existing training queue has completed. Run the device

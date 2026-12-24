@@ -1,7 +1,7 @@
 //! Disposable synthetic updates. No corpus, files, or checkpoint writes.
 #[path = "transformer_training_bench/memory.rs"]
 mod memory;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use std::{collections::HashMap, time::Instant};
 use tnsr::{
@@ -12,6 +12,7 @@ use tnsr::{
     },
     tensor::{IndexTensor, ValueDType},
     tile::MatMulPrecision,
+    training::memory::{MemoryBudget, TrainingFootprint},
 };
 use tnsr_lm::{Decoder as RotaryDecoder, Preset};
 
@@ -38,6 +39,15 @@ struct Args {
     /// Check graph patterns on CPU. Never acquire a CUDA context.
     #[arg(long)]
     plan_only: bool,
+    /// Plan a training graph of this batch width (defaults to one).
+    #[arg(long, requires = "plan_only")]
+    microbatch_rows: Option<std::num::NonZeroUsize>,
+    /// Compare estimated tensor payload against this device capacity in MiB.
+    #[arg(long, requires = "plan_only")]
+    budget_mib: Option<usize>,
+    /// Leave headroom for runtime, other executors and external allocations.
+    #[arg(long, requires = "budget_mib")]
+    reserve_mib: Option<usize>,
     #[arg(long, default_value_t = 2)]
     steps: usize,
 }
@@ -45,6 +55,12 @@ struct Args {
 fn main() -> Result<()> {
     let args = Args::parse();
     let s = args.sequence;
+    let batch = args.microbatch_rows.map_or(1, |n| n.get());
+    let mib = |n: usize| n.checked_mul(1 << 20).context("MiB conversion overflow");
+    let budget = args
+        .budget_mib
+        .map(|n| MemoryBudget::new(mib(n)?, mib(args.reserve_mib.unwrap_or(0))?))
+        .transpose()?;
     let fused = args.streaming_swiglu;
     let streaming = args.streaming || fused;
     ensure!(args.steps > 0, "steps must be positive");
@@ -58,11 +74,18 @@ fn main() -> Result<()> {
         base: args.model.config(),
         attention: args.attention,
     };
+    ensure!(
+        batch
+            .checked_mul(s)
+            .and_then(|n| n.checked_mul(config.vocab))
+            .is_some_and(|n| u32::try_from(n).is_ok()),
+        "microbatch logits exceed device index range"
+    );
     let depth = config.effective_layers()?;
     args.activation.validate(depth)?;
     let start = Instant::now();
     let model = RotaryDecoder::new(config, 42)?;
-    let input = |name| IndexTensor::input(name, vec![1, s]);
+    let input = |name| IndexTensor::input(name, vec![batch, s]);
     let loss = model.loss(input("tokens"), input("targets"), ValueDType::BF16)?;
     let mut graph = TensorGraph::new();
     let output = graph.add_expr(&loss, false);
@@ -102,35 +125,6 @@ fn main() -> Result<()> {
         direct_master_bindings: true,
         ..Default::default()
     };
-    if args.plan_only {
-        let planned = tnsr::ptx::mixed::inspect_training_patterns(&graph, options)?;
-        let local = planned.windows.iter().filter(|&&w| w < s).count();
-        println!(
-            "streaming_pairs={} local_pairs={} swiglu_pairs={} fp32_kv_bytes={}",
-            planned.windows.len(),
-            local,
-            planned.swiglu_pairs,
-            config.kv_elements(s)? * size_of::<f32>()
-        );
-        if streaming {
-            let mut expected = config
-                .windows()?
-                .into_iter()
-                .map(|w| w.unwrap_or(s).min(s))
-                .collect::<Vec<_>>();
-            let mut found = planned.windows;
-            found.sort_unstable();
-            expected.sort_unstable();
-            ensure!(expected == found, "streaming windows differ from model");
-        }
-        ensure!(
-            !fused || planned.swiglu_pairs == depth,
-            "incomplete SwiGLU fusion"
-        );
-        return Ok(());
-    }
-    let memory = memory::Memory::new()?;
-    memory.reset_highs()?;
     let parameters = model
         .parameters()
         .iter()
@@ -152,6 +146,57 @@ fn main() -> Result<()> {
             ..AdamGroup::new(1e-4)
         },
     ];
+    if args.plan_only {
+        let planned = tnsr::ptx::mixed::inspect_training_patterns(&graph, options)?;
+        let local = planned.windows.iter().filter(|&&w| w < s).count();
+        println!(
+            "streaming_pairs={} local_pairs={} swiglu_pairs={} fp32_kv_bytes={}",
+            planned.windows.len(),
+            local,
+            planned.swiglu_pairs,
+            config
+                .kv_elements(s)?
+                .checked_mul(batch)
+                .and_then(|n| n.checked_mul(size_of::<f32>()))
+                .context("KV payload overflow")?
+        );
+        if streaming {
+            let mut expected = config
+                .windows()?
+                .into_iter()
+                .map(|w| w.unwrap_or(s).min(s))
+                .collect::<Vec<_>>();
+            let mut found = planned.windows;
+            found.sort_unstable();
+            expected.sort_unstable();
+            ensure!(expected == found, "streaming windows differ from model");
+        }
+        ensure!(
+            !fused || planned.swiglu_pairs == depth,
+            "incomplete SwiGLU fusion"
+        );
+        let ids = if args.muon {
+            model.muon_parameter_ids()
+        } else {
+            Vec::new()
+        };
+        let estimate =
+            TrainingFootprint::estimate(&graph, parameters, &groups, &ids, args.packed_moments)?;
+        println!(
+            "microbatch_rows={batch} estimated_bytes={} logical_plan={}",
+            estimate.total_bytes()?,
+            serde_json::to_string(&estimate)?
+        );
+        if let Some(budget) = budget {
+            println!(
+                "estimated_within_budget={}",
+                budget.select(&[estimate])?.is_some()
+            );
+        }
+        return Ok(());
+    }
+    let memory = memory::Memory::new()?;
+    memory.reset_highs()?;
     let mut adam = if args.packed_moments {
         let ids = model.muon_parameter_ids();
         let muon = args

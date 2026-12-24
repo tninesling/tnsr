@@ -1,4 +1,6 @@
 //! Pure physical-slot planning, shared by final and prefix compaction.
+mod budget;
+pub use budget::{MemoryBudget, TrainingFootprint, logical_peak_bytes};
 mod profile;
 use anyhow::{Result, ensure};
 pub use profile::ReuseProfile;

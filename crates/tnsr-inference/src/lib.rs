@@ -5,11 +5,25 @@
 //! [Decoder::new] retains the full causal history. [Decoder::with_windows]
 //! selects a recent suffix per logical depth. [Decoder::from_grouped_parameters]
 //! supports compact key/value projections for grouped-query checkpoints.
+//!
+//! Use [TokenSession] when code only needs last-position logits for one
+//! request. [GptSession] adapts a learned-position GPT, and [Decoder]
+//! implements the same contract for rotary models.
+//!
+//! ```
+//! use tnsr_inference::TokenSession;
+//! fn continue_prompt(session: &mut dyn TokenSession) -> anyhow::Result<Vec<f32>> {
+//!     let _ = session.prefill(&[1, 2])?;
+//!     session.append(&[3])
+//! }
+//! ```
 mod cache;
 mod linear;
+mod session;
 use anyhow::{Context, Result, ensure};
 use cache::KvCache;
 use linear::Linear;
+pub use session::{GptSession, TokenSession};
 use tnsr_core::parameters::NamedParameters;
 use tnsr_nn::{RotaryDecoder, RotaryDecoderConfig};
 
@@ -210,10 +224,10 @@ impl Decoder {
     /// Rewind to the exact same prefix when sampling multiple answers. Only
     /// prompt state survives. Neither response tokens nor RNG state are shared.
     pub fn prefill(&mut self, tokens: &[u32]) -> Result<Vec<f32>> {
+        session::validate_prompt(self, tokens)?;
         // Recompute if a response overwrote any part of a prompt ring.
         // This keeps local caches bounded even across many sampled branches.
-        if !tokens.is_empty()
-            && tokens == self.prompt
+        if tokens == self.prompt
             && (self.position == tokens.len()
                 || self.steps.iter().all(|(_, c)| self.position <= c.limit))
         {

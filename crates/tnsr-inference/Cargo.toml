@@ -10,7 +10,7 @@ tnsr-nn = { path = "../tnsr-nn", default-features = false }
 tnsr-cuda = { path = "../tnsr-cuda", optional = true, features = ["cuda"] }
 
 [features]
-cuda = ["dep:tnsr-cuda"]
+cuda = ["dep:tnsr-cuda", "tnsr-nn/cuda"]
 default = ["parallel"]
 parallel = ["tnsr-core/parallel", "tnsr-nn/parallel"]
 

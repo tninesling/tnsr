@@ -211,6 +211,31 @@ impl Decoder {
         self.model.forward_with_masks(tokens, precision, &masks)
     }
 
+    /// Weighted loss with exact rank-one target feeds in flattened token
+    /// order. Apply [tnsr_nn::checkpoint_linear_logits] after differentiation
+    /// to release the original logits before backward. This occupies the
+    /// graph's single checkpoint pass. Do not combine it with block or FFN
+    /// replay. The loss uses the same decoder weights and attention masks as
+    /// [Self::weighted_loss]. Check device parity and memory before deployment.
+    pub fn chunked_weighted_loss(
+        &self,
+        tokens: IndexTensor,
+        target_chunks: &[IndexTensor],
+        weights: Tensor,
+        precision: ValueDType,
+    ) -> Result<Tensor> {
+        let &[_, sequence] = tokens.shape().as_slice() else {
+            anyhow::bail!("expected [batch, sequence] tokens")
+        };
+        self.model.chunked_weighted_loss_with_masks(
+            tokens,
+            target_chunks,
+            weights,
+            precision,
+            &self.config.masks(sequence)?,
+        )
+    }
+
     pub fn weighted_loss(
         &self,
         tokens: IndexTensor,

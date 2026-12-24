@@ -235,3 +235,71 @@ fn block_boundaries_and_invalid_requests() -> Result<()> {
     assert!(other.checkpoint_blocks(baseline, 1).is_err());
     Ok(())
 }
+
+#[test]
+fn chunked_projection_preserves_tied_decoder_gradients() -> Result<()> {
+    let model = Decoder::new(
+        ModelConfig {
+            base: RotaryDecoderConfig {
+                layers: 1,
+                ..tiny()
+            },
+            attention: Attention {
+                window: Some(2),
+                global_every: None,
+                kv_heads: Some(2),
+            },
+        },
+        42,
+    )?;
+    let tokens = IndexTensor::constant(vec![1, 1, 2, 3, 1, 4], vec![2, 3])?;
+    let targets = IndexTensor::constant(vec![2, 16, 4, 5, 5, 1], vec![2, 3])?;
+    let weights = Tensor::constant(vec![0., 0.25, 0.125, 0., 0.5, 0.125], vec![2, 3]);
+    let chunks = [
+        IndexTensor::constant(vec![2, 16, 4, 5], vec![4])?,
+        IndexTensor::constant(vec![5, 1], vec![2])?,
+    ];
+    for precision in [ValueDType::F32, ValueDType::BF16] {
+        let run = |loss: Tensor, chunked: bool| -> Result<_> {
+            let mut graph = TensorGraph::new();
+            let out = graph.add_expr(&loss, false);
+            let mut graph = graph.with_gradients_with_options(
+                out,
+                GradientOptions {
+                    compact_softmax: true,
+                },
+            );
+            if chunked {
+                let (replayed, _) = model.checkpoint_blocks(graph.clone(), 1)?;
+                assert!(tnsr_nn::checkpoint_linear_logits(replayed).is_err());
+                graph = tnsr_nn::checkpoint_linear_logits(graph)?.0;
+                assert!(model.checkpoint_ffn(graph.clone()).is_err());
+            }
+            let mut exec = SimpleExecutor::new();
+            exec.execute(&graph, HashMap::new())?;
+            Ok((exec.get_value(out).unwrap(), exec.get_gradients(&graph)))
+        };
+        let (loss, grads) = run(
+            model.weighted_loss(tokens.clone(), targets.clone(), weights.clone(), precision)?,
+            false,
+        )?;
+        let (chunked_loss, chunked_grads) = run(
+            model.chunked_weighted_loss(tokens.clone(), &chunks, weights.clone(), precision)?,
+            true,
+        )?;
+        assert_eq!(loss, chunked_loss);
+        assert_eq!(grads.len(), chunked_grads.len());
+        for (name, param) in model.parameters().iter() {
+            let id = param.parameter.id();
+            let epsilon = if precision == ValueDType::BF16 {
+                0.01
+            } else {
+                1e-6
+            };
+            for (a, b) in grads[&id].iter().zip(&chunked_grads[&id]) {
+                assert!((a - b).abs() < epsilon, "{precision:?} {name}: {a} vs {b}");
+            }
+        }
+    }
+    Ok(())
+}

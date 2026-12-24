@@ -268,6 +268,33 @@ impl RotaryDecoder {
         precision: ValueDType,
         masks: &[Tensor],
     ) -> Result<Tensor> {
+        self.forward_impl(tokens, precision, masks, None)
+    }
+
+    /// As [Self::weighted_loss], using custom attention masks and projecting
+    /// disjoint chunks of flattened positions. See [super::chunked_linear_cross_entropy].
+    pub fn chunked_weighted_loss_with_masks(
+        &self,
+        tokens: IndexTensor,
+        target_chunks: &[IndexTensor],
+        weights: Tensor,
+        precision: ValueDType,
+        masks: &[Tensor],
+    ) -> Result<Tensor> {
+        ensure!(
+            tokens.shape() == weights.shape(),
+            "one weight required per token"
+        );
+        self.forward_impl(tokens, precision, masks, Some((target_chunks, weights)))
+    }
+
+    fn forward_impl(
+        &self,
+        tokens: IndexTensor,
+        precision: ValueDType,
+        masks: &[Tensor],
+        loss: Option<(&[IndexTensor], Tensor)>,
+    ) -> Result<Tensor> {
         let c = self.config;
         let &[b, s] = tokens.shape().as_slice() else {
             anyhow::bail!("expected [batch, sequence] tokens")
@@ -364,7 +391,17 @@ impl RotaryDecoder {
             let up = linear(f, "up", w, c.hidden)?;
             x = x + promote(linear(gate * up, "down", c.hidden, w)?);
         }
-        Ok(promote(project(norm(x, "final_norm.weight")?, embedding)))
+        let hidden = norm(x, "final_norm.weight")?;
+        match loss {
+            Some((chunks, weights)) => super::chunked_linear_cross_entropy(
+                hidden.reshape(vec![rows, w]),
+                embedding,
+                chunks,
+                weights.reshape(vec![rows]),
+                precision,
+            ),
+            None => Ok(promote(project(hidden, embedding))),
+        }
     }
 
     /// Sum indexed cross entropy times per-target weights, all shaped [batch, sequence].

@@ -78,6 +78,8 @@ retained FP32. Across quantized values the weight RMSE was 0.001045 and
 maximum absolute error was 0.03564. On identical quantized bytes the
 independent decoder's last-position logits differed by at most 0.00006869.
 The greedy continuation stayed unchanged on this prompt.
+The [FP32 and Q8_0 comparison](quantization-comparison.md) adds export
+costs, physical storage, process memory, latency and 12 labeled prompts.
 
 ## Loopback and performance
 
@@ -114,8 +116,10 @@ See the [prefill and projection measurements](../crates/tnsr-inference/benches/R
 for the 512, 8,192 and shared 12,000 + 1,000 token traces. The
 [page scheduler](../crates/tnsr-inference/src/scheduler.rs) is a CPU
 ownership and fairness reference. The server still uses a per-session
-KV cache and a bounded queue. Device sampling, paged CUDA execution and
-full comparisons with llama.cpp, SGLang, vLLM and the rollout worker remain open.
+KV cache and a bounded queue. See the [Qwen timing study](qwen-throughput.md)
+for repeated CUDA and llama.cpp single-request measurements. Device sampling,
+paged CUDA execution and comparisons with SGLang, vLLM and the rollout
+worker remain open.
 
 ## Packed Qwen on CUDA
 
@@ -147,7 +151,7 @@ cargo test --locked -p tnsr-cuda-kernels --lib decoder::packed
 cargo test --locked -p tnsr-cuda --features cuda --lib rotary::quantized
 ```
 
-The pinned model passed payload validation. All 22 kernel variants
+The pinned model passed payload validation. All 40 kernel variants
 assembled with ptxas 12.9. At 8,192 tokens the plan reports the following
 allocation sizes. The KV cache grows by 112 KiB per token.
 
@@ -175,20 +179,23 @@ rotary decoder tested by the full CUDA workspace suite also needs a
 CUDA 12.9 compatible cuBLAS library on the dynamic loader's search path.
 
 Once the GPU is idle, run these in order with the same exported model path.
-The first test uses a tiny deterministic fixture. The second compares all
-152,064 scores after a 41-token prefill, incremental decode, a rewind,
-a changed suffix and a reset. The CLI comparison requires identical
-greedy tokens and a maximum absolute logit error of 0.01. The final test
-checks a real SDK tool call followed by a streamed reply.
+The kernel tests compare packed dot products with CPU decoding and
+partitioned attention with an unsplit scan. Model tests compare all
+152,064 scores after prefill, incremental decode, a rewind, a changed
+suffix and a reset. They also compare one uninterrupted prefill of 520
+tokens with nine single-token steps after a 511-token prefix.
+The CLI comparison requires identical greedy tokens and a maximum absolute
+logit error of 0.01. The final test checks a real SDK tool call followed by
+a streamed reply.
 
 ```sh
-cargo test --locked -p tnsr-cuda --features cuda --lib packed_cuda_projections_match_gguf -- --ignored
-cargo test --release --locked -p tnsr-hf --features cuda --lib qwen_cuda_cache_matches_cpu -- --ignored
+cargo test --locked -p tnsr-cuda --features cuda --lib rotary::quantized -- --ignored --test-threads=1
+cargo test --release --locked -p tnsr-hf --features cuda --lib qwen_cuda -- --ignored --test-threads=1
 python integrations/inference/check_cuda.py target/release/tnsr-hf "$TNSR_QWEN_GGUF"
 python integrations/inference/check_tools.py target/release/tnsr-serve "$TNSR_QWEN_GGUF" --cuda
 ```
 
-All four checks passed on the 16 GiB RTX 4080 with the pinned GGUF. The
+The original qualification used the 16 GiB RTX 4080 with the pinned GGUF. The
 projection test matched the CPU GGUF decoder exactly. In the CLI check,
 all eight greedy tokens matched. Across 152,064 logits after the 37-token
 prompt, maximum absolute error was 0.0000345 and mean absolute error was

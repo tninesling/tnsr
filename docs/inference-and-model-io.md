@@ -222,6 +222,10 @@ default logs.
 
 ## Benchmark and handoff
 
+The [single-request CUDA measurements](qwen-throughput.md) cover the
+first row. The [SmolLM2 comparison](quantization-comparison.md) isolates
+the effects of Q8_0 weight storage on CPU.
+
 | Scenario | Comparison | Primary measures |
 | --- | --- | --- |
 | Single-user completion, 512 and 8,192 prompt tokens | llama.cpp, identical GGUF | Cold load, warm time to first token, prompt and decode tokens/s |

@@ -170,6 +170,10 @@ The CPU comparison below used a shorter prompt.
 
 ### Device checks
 
+The packed Qwen kernels use the CUDA driver directly. The separate dense
+rotary decoder tested by the full CUDA workspace suite also needs a
+CUDA 12.9 compatible cuBLAS library on the dynamic loader's search path.
+
 Once the GPU is idle, run these in order with the same exported model path.
 The first test uses a tiny deterministic fixture. The second compares all
 152,064 scores after a 41-token prefill, incremental decode, a rewind,

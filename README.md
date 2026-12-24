@@ -100,8 +100,24 @@ changing model weights; appending beyond capacity returns an error.
 the retained context when learned positions restart. See
 [KV cache measurements and API](docs/kv-cache.md).
 
-The [local inference and model I/O design](docs/inference-and-model-io.md)
-covers checkpoint migration, model exports and the planned serving API.
+### Local inference and serving
+
+Use `tnsr-hf` for local model inspection, generation and export. The
+[Chat Completions server](crates/tnsr-serve/README.md) supports streaming
+and Qwen tool calls on loopback. Both commands default to CPU. For a
+local Qwen2.5-Coder-7B-Instruct Q4_K_M GGUF on CUDA, run
+
+```sh
+cargo build --release --locked --features cuda -p tnsr-hf -p tnsr-serve
+target/release/tnsr-hf cuda-plan /path/to/qwen.gguf
+target/release/tnsr-hf generate /path/to/qwen.gguf 'What is 2+2?' --cuda
+target/release/tnsr-serve --model /path/to/qwen.gguf --id coder --cuda
+```
+
+See the [model qualification results](docs/local-model-qualification.md)
+for supported inputs and GPU memory requirements. The
+[Safetensors migration guide](docs/safetensors-migration.md) covers
+legacy checkpoint compatibility and restart verification.
 
 ### Training a coding agent
 

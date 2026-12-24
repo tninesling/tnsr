@@ -13,6 +13,10 @@ enum Optimizer {
 
 #[derive(Args)]
 pub struct OptimizerArgs {
+    /// Ascending execution lengths (multiples of 64) ending at the dataset width.
+    /// Each selected length keeps its own compiled executor and workspace.
+    #[arg(long, value_delimiter = ',')]
+    sequence_buckets: Vec<usize>,
     /// Independent sequences per graph execution. Tail lanes are zero-weighted.
     /// Keep --rows-per-update fixed to compare equal target counts.
     #[arg(long, default_value = "1")]
@@ -35,6 +39,7 @@ pub struct OptimizerArgs {
 }
 
 pub struct Settings {
+    sequence_buckets: Vec<usize>,
     pub microbatch_rows: NonZeroUsize,
     muon: Option<MuonConfig>,
     packed_moments: bool,
@@ -65,6 +70,7 @@ impl OptimizerArgs {
             }
         };
         Ok(Settings {
+            sequence_buckets: self.sequence_buckets.clone(),
             microbatch_rows: self.microbatch_rows,
             muon,
             activation,
@@ -74,6 +80,24 @@ impl OptimizerArgs {
 }
 
 impl Settings {
+    pub fn buckets(&self, sequence: usize) -> Result<tnsr_training::SequenceBuckets> {
+        let lengths = if self.sequence_buckets.is_empty() {
+            std::slice::from_ref(&sequence)
+        } else {
+            &self.sequence_buckets
+        };
+        ensure!(
+            lengths.last() == Some(&sequence) && lengths.iter().all(|n| n.is_multiple_of(64)),
+            "sequence buckets must be multiples of 64 ending at the dataset width"
+        );
+        let positions = self.microbatch_rows.get().checked_mul(sequence);
+        ensure!(
+            positions.is_some_and(|n| n <= u32::MAX as usize),
+            "microbatch position count exceeds the index range"
+        );
+        tnsr_training::SequenceBuckets::new(lengths)
+    }
+
     pub fn metadata(&self) -> Value {
         // Preserve the original AdamW checkpoint schema, including the f64 literals.
         let mut meta = json!({
@@ -81,6 +105,9 @@ impl Settings {
             "groups":{"matrix":0.1,"vector":0.0},
         });
         // A different grouping can change floating-point reduction order.
+        if !self.sequence_buckets.is_empty() {
+            meta["sequence_buckets"] = json!(self.sequence_buckets);
+        }
         if self.microbatch_rows.get() > 1 {
             meta["microbatch_rows"] = json!(self.microbatch_rows);
         }
@@ -194,6 +221,31 @@ mod tests {
                 .check_resume(&mut legacy.clone())
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn execution_buckets_require_a_full_width_and_resume_match() -> Result<()> {
+        let default = parse(&[])?;
+        assert_eq!(default.buckets(1024)?.lengths(), &[1024]);
+        for widths in [
+            "0,1024",
+            "256,256,1024",
+            "128,65,1024",
+            "512,256,1024",
+            "128,512",
+        ] {
+            assert!(
+                parse(&["--sequence-buckets", widths])?
+                    .buckets(1024)
+                    .is_err()
+            );
+        }
+        let configured = parse(&["--sequence-buckets", "256,512,768,1024"])?;
+        assert_eq!(configured.buckets(1024)?.select(513)?, 768);
+        let mut state = configured.metadata();
+        configured.check_resume(&mut state)?;
+        assert!(default.check_resume(&mut state).is_err());
         Ok(())
     }
 

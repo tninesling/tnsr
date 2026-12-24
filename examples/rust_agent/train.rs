@@ -1,23 +1,16 @@
 use super::{
     Preset, State,
-    batch::microbatches,
     checkpoint::{restore, save},
     dataset::{Dataset, Row, split_hash},
     load,
-    metrics::Metrics,
     optimizer::OptimizerArgs,
 };
 use anyhow::{Result, ensure};
 use clap::Args;
 use serde_json::{json, to_value};
-use std::{collections::HashMap, fs, io::Write, path::PathBuf, time::Instant};
-use tnsr::{
-    graph::{GradientOptions, TensorGraph},
-    nn::RotaryDecoderConfig,
-    ptx::{mixed::MixedOptions, resident::ResidentAdam},
-    tensor::{IndexTensor, TensorExpr, ValueDType},
-    tile::MatMulPrecision,
-};
+use std::{fs, io::Write, path::PathBuf, time::Instant};
+use tnsr::nn::RotaryDecoderConfig;
+mod execution;
 use tnsr_lm::Decoder as RotaryDecoder;
 
 #[derive(Args)]
@@ -149,6 +142,7 @@ pub fn run(args: Options) -> Result<()> {
     );
     let data = Dataset::open(&args.dataset)?;
     let s = data.sequence;
+    let buckets = optimizer.buckets(s)?;
     ensure!(
         s.is_multiple_of(64)
             && args.steps > 0
@@ -290,77 +284,13 @@ pub fn run(args: Options) -> Result<()> {
     );
     let mut report = args.metrics.map(fs::File::create_new).transpose()?;
     let width = optimizer.microbatch_rows;
-    let input = |name| IndexTensor::input(name, vec![width.get(), s]);
-    let loss = model.weighted_loss(
-        input("tokens"),
-        input("targets"),
-        TensorExpr::input("weights", vec![width.get(), s]),
-        ValueDType::BF16,
-    )?;
-    let mut graph = TensorGraph::new();
-    let output = graph.add_expr(&loss, false);
-    let graph = graph.with_gradients_with_options(
-        output,
-        GradientOptions {
-            compact_softmax: true,
-        },
-    );
-    let (graph, info) = args.activation.apply(&model, graph, true)?;
-    if info.recomputed_nodes > 0 {
-        let policy = if args.activation.checkpoint_ffn {
-            "checkpoint_ffn"
-        } else {
-            "checkpoint_blocks"
-        };
-        eprintln!(
-            "{policy} recomputed_nodes={} redirected_edges={}",
-            info.recomputed_nodes, info.redirected_edges
-        );
-    }
     let mut adam = optimizer.create(&model, schedule.peak)?;
     adam.set_update_batch_size(8)?;
     if let Some(path) = &args.resume {
         restore(path, state.step, &model, &mut adam)?;
     }
     adam.begin_step()?;
-    let mut exec = adam.mixed_executor_with_options(
-        &graph,
-        MatMulPrecision::Tf32x3,
-        MixedOptions {
-            streaming_attention_layers: config.effective_layers()?,
-            swiglu_pair_fusion: true,
-            incremental_allocation_reuse: true,
-            direct_master_bindings: true,
-            ..Default::default()
-        },
-    )?;
-    let accumulate = |adam: &mut ResidentAdam,
-                      exec: &mut tnsr::ptx::mixed::MixedExecutor,
-                      batch: &[Row],
-                      total: u64|
-     -> Result<Metrics> {
-        ensure!(total > 0, "no supervised targets");
-        adam.begin_step()?;
-        let mut metrics = Metrics::default();
-        for mb in microbatches(batch, width, total) {
-            let positions = mb.tokens.len();
-            adam.accumulate_mixed(
-                exec,
-                &graph,
-                HashMap::from([("weights".into(), mb.weights)]),
-                HashMap::from([("tokens".into(), mb.tokens), ("targets".into(), mb.targets)]),
-            )?;
-            metrics.add(
-                mb.infill,
-                positions,
-                mb.supervised,
-                exec.read(output)?[0],
-                total,
-            );
-        }
-        ensure!(metrics.loss().is_finite(), "nonfinite loss");
-        Ok(metrics)
-    };
+    let mut plans = execution::Plans::new(&adam, &model, args.activation, buckets, width)?;
     // At each update boundary, finish any checkpoint and validation work
     // before reading the next batch. Never advance the cursor for validation.
     let first = state.step;
@@ -388,7 +318,7 @@ pub fn run(args: Options) -> Result<()> {
             for (group, rows) in validation.chunks(group_size).enumerate() {
                 let started = Instant::now();
                 let count = rows.iter().map(Row::targets).sum();
-                let val = accumulate(&mut adam, &mut exec, rows, count)?;
+                let val = plans.accumulate(&mut adam, rows, count)?;
                 println!(
                     "validation_targets={count} loss={:.8} step={}",
                     val.loss(),
@@ -408,7 +338,7 @@ pub fn run(args: Options) -> Result<()> {
             break;
         }
         if timed && state.step == first {
-            exec.synchronize()?;
+            plans.synchronize()?;
         }
         let started = Instant::now();
         let batch: Vec<_> = rows
@@ -420,11 +350,11 @@ pub fn run(args: Options) -> Result<()> {
         let lr = schedule.rate(state.valid_tokens + n);
         adam.set_learning_rate(0, lr)?;
         adam.set_learning_rate(1, lr)?;
-        let metrics = accumulate(&mut adam, &mut exec, &batch, n)?;
+        let metrics = plans.accumulate(&mut adam, &batch, n)?;
         let loss = metrics.loss();
         let update = adam.step(1.)?;
         if timed || args.cooldown_percent > 0 {
-            exec.synchronize()?;
+            plans.synchronize()?;
         }
         let duration = started.elapsed();
         let elapsed = duration.as_secs_f64();

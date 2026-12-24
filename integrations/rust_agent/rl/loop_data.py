@@ -8,6 +8,7 @@ from ..evaluation.harness import render
 from ..expansion import bridge, reward
 from . import problems, rollouts
 from .curriculum import TRAIN_PAIRS
+from .sampling import sampling_plan as sampling_plan, temperature_for
 
 # The original training generator emits 12 tasks per pair. The first 80 pairs
 # belong to demonstrations. Never fall back to the generator's default offset.
@@ -106,13 +107,20 @@ def audit(folder, report, expected, options, samples, codec):
     persisted = json.loads((folder/"report.json").read_bytes())
     require(persisted == json.loads(json.dumps(report, allow_nan=False)), "changed report")
     require(all(report[k] == v for k, v in expected.items()), "rollout identity mismatch")
+    plan = options.get("sampling_plan")
+    require(report.get("sampling_plan") == plan, "changed sampling plan")
     usable = {}
-    for row, task in zip(report["groups"], selected(options), strict=True):
+    for n, (row, task) in enumerate(zip(report["groups"], selected(options), strict=True)):
         statuses = row["statuses"]
         require(row["id"] == task["id"] and len(statuses) == samples and
                 row["passes"] == statuses.count("pass"), "unexpected training prompt or scores")
+        temperature = temperature_for(plan, report["temperature"], task)
+        if plan is not None:
+            require(row["family"] == task["family"] and row["temperature"] == temperature
+                    and row["first_seed"] == report["seed"] + n*samples,
+                    "wrong group temperature or seed")
         if 0 < row["passes"] < samples and "timeout" not in statuses:
-            usable[row["id"]] = (task, statuses)
+            usable[row["id"]] = (task, statuses, temperature)
     require(report["stats"] == rollouts.summarize(report["groups"], samples)
             and report["eligible_updates"] == len(usable), "inconsistent reward counts")
     path = folder/"groups.jsonl"
@@ -125,8 +133,8 @@ def audit(folder, report, expected, options, samples, codec):
         for line in stream:
             group = json.loads(line)
             require(group["id"] in usable, "duplicate or ineligible group")
-            task, statuses = usable.pop(group["id"])
-            estimates.extend(verify_trace(group, statuses, report["temperature"], task, codec,
+            task, statuses, temperature = usable.pop(group["id"])
+            estimates.extend(verify_trace(group, statuses, temperature, task, codec,
                                           bash_task=options.get("bash_bank") is not None))
     require(not usable, "missing training groups")
     return sum(estimates) / len(estimates)

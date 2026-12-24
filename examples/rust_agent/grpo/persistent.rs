@@ -27,6 +27,18 @@ fn checksums(path: &Path) -> Result<Value> {
     Ok(Value::Object(files))
 }
 
+/// Return the verified file set. A worker also compares this against
+/// the exact set it published, even if the coordinator renamed the round.
+pub(super) fn verify(path: &Path) -> Result<Value> {
+    let saved: Value =
+        serde_json::from_slice(&fs::read(path.join("grpo.json")).context("read GRPO checksums")?)?;
+    ensure!(
+        saved == checksums(path)?,
+        "GRPO checkpoint checksum mismatch"
+    );
+    Ok(saved)
+}
+
 pub(super) fn settings(cuda: bool, persistent: bool) -> Value {
     let mut metadata =
         json!({"name":"Adam","gradient_clip":1.0,"cuda":cuda,"model_only":!persistent});
@@ -59,11 +71,7 @@ pub(super) fn resume<'a>(
         parent.optimizer == settings(cuda, true),
         "GRPO resume requires persistent Adam state from the same backend"
     );
-    let saved: Value = serde_json::from_slice(&fs::read(marker).context("read GRPO checksums")?)?;
-    ensure!(
-        saved == checksums(path)?,
-        "GRPO checkpoint checksum mismatch"
-    );
+    verify(path)?;
     for (name, expected) in [("lr", args.lr), ("clip", args.clip), ("beta", args.beta)] {
         // The session settings use f32 precision even when encoded as JSON doubles.
         ensure!(
@@ -117,7 +125,7 @@ pub(super) fn publish(
     model: &RotaryDecoder,
     state: &State,
     moments: Option<NamedParameters>,
-) -> Result<()> {
+) -> Result<Option<Value>> {
     let tmp = path.with_extension(format!(
         "tmp-{}-{}",
         std::process::id(),
@@ -129,16 +137,16 @@ pub(super) fn publish(
             .parameters()
             .save(tmp.join("model"), serde_json::to_value(model.config())?)?;
         fs::write(tmp.join("state.json"), serde_json::to_vec_pretty(state)?)?;
+        let mut published = None;
         if let Some(archive) = moments {
             archive.save(tmp.join("optimizer"), json!({"step": state.step}))?;
-            fs::write(
-                tmp.join("grpo.json"),
-                serde_json::to_vec_pretty(&checksums(&tmp)?)?,
-            )?;
+            let identity = checksums(&tmp)?;
+            fs::write(tmp.join("grpo.json"), serde_json::to_vec_pretty(&identity)?)?;
+            published = Some(identity);
         }
         ensure!(!path.try_exists()?, "output already exists");
         fs::rename(&tmp, path)?;
-        Ok(())
+        Ok(published)
     })();
     if result.is_err() {
         // This process created the unique staging directory above.

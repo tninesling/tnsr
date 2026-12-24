@@ -124,6 +124,17 @@ class LoopTests(unittest.TestCase):
         self.assertFalse(self.out.exists())
         self.sample.assert_not_called()
 
+    def test_worker_options_require_capable_trainer(self):
+        for flags in (["--resident"], ["--resident-reference"], ["--adaptive-temperature", "--temperature", "4"]):
+            with self.assertRaises(ValueError):
+                self.start(*flags)
+        with patch.object(loop.subprocess, "check_output", return_value="--persistent --cuda --worker --batch-size"), patch("builtins.print"):
+            self.start("--cuda", "--cuda-inference", "64", "--resident", "--resident-reference", "16")
+            with self.assertRaisesRegex(ValueError, "resident-reference"):
+                self.start("--cuda", "--cuda-inference", "64", "--resident", "--resident-reference", "129")
+        self.sample.assert_not_called()
+        self.update.assert_not_called()
+
     def test_chain_skip_and_resume(self):
         first = self.start("--run", "--rounds", "1", "--epochs", "2")
         self.assertEqual(first["optimizer_step"], 2)

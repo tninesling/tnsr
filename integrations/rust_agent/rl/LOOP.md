@@ -33,6 +33,21 @@ The decoder handles one batch of 1–128 requests per forward stream. Repeated p
 
 For offline JSONL clients, `generate --cuda` and `score-actions --cuda` read up to `--batch-size` requests or EOF before replying in input order. Set the batch size to one for interactive use. Use fixed action sequences to compare log probabilities across devices. Floating-point reduction order can change sampled continuations even with identical seeds.
 
+## Reuse CUDA workers across rounds
+
+For a new experiment, append these options to the preview command above. The loop still requires `--run` to apply updates.
+
+```bash
+--cuda --cuda-inference 64 --resident --resident-reference 16
+```
+
+- `--resident` launches a GRPO process at the first eligible update. It retains the policy, Adam moments and one training graph. A change in padded sequence width rebuilds the graph. Tied rounds skip the update. Every successful update still writes a complete checkpoint and verifies its parent. A worker failure aborts the provisional round.
+- `--resident-reference 16` adds a frozen CUDA scorer that processes up to 16 distinct trajectories at once. Its KV allocation is additional to the optimizer and generation process. Omit this flag to release the scorer after each round. Policy generation still reloads the most recent published weights each round.
+- Hold the device reservation from loop launch through worker exit. The idle guard recognizes only the subprocess IDs owned by this loop. To share the card, bound the turn with `--rounds` and resume at the next turn with the same configuration and a higher total. Rebuilding the trainer or changing worker settings changes the run identity.
+- Both workers are optional. To measure startup costs, warm updates, numerical differences or device kernels on saved batches, see [worker profiling](BENCH_WORKER.md).
+
+The separate [adaptive temperature experiment](SAMPLING.md) is off by default. Compare compiled-but-wrong candidates and pass counts as well as eligible groups before deciding whether to enable it.
+
 ## Adaptive difficulty
 
 Start with the middle pool. After a batch with a pass fraction below 25%, move down one pool. Above 75%, move up one. Otherwise stay on the same pool while useful variation exists. A mid-range batch with no eligible group steps down or, from the easiest pool, up. At an endpoint, outward moves stay at the endpoint.

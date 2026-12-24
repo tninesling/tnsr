@@ -194,6 +194,8 @@ fn check_checkpoint_update(
         clip: 0.2,
         #[cfg(feature = "cuda")]
         cuda: false,
+        #[cfg(feature = "cuda")]
+        worker: false,
     };
     let mut tied = group.clone();
     tied["id"] = json!("tied");
@@ -263,6 +265,7 @@ fn cuda_grpo_raises_rewarded_log_odds() -> Result<()> {
         beta: 0.1,
         epochs: 1,
         cuda: true,
+        worker: false,
     };
     assert!(group.prepare(64, 512, args.beta)?);
     let batch = Batch {
@@ -270,7 +273,12 @@ fn cuda_grpo_raises_rewarded_log_odds() -> Result<()> {
         tied: 0,
         width: 2,
     };
-    assert_eq!(gpu::update(&model, &batch, &args, Resume::default())?.0, 64);
+    assert_eq!(
+        gpu::Session::new(&model, &args, Resume::default())?
+            .update(&model, &batch, &args)?
+            .0,
+        64
+    );
     let after = logs(&model)?;
     assert!(after[98] - after[99] > before[98] - before[99]);
     Ok(())

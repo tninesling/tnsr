@@ -1,4 +1,4 @@
-//! Finite JSONL batches for rollouts. Interactive streaming remains the default.
+//! Finite JSONL batches for rollouts and explicit array frames for persistent scoring.
 use super::{Generation, dataset, load, score};
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
@@ -10,7 +10,7 @@ use tnsr_inference::CudaDecoder;
 
 #[derive(clap::Args)]
 pub struct Device {
-    /// Use the batched FP32 CUDA cache. Reads to batch size or EOF before replying.
+    /// Use the FP32 CUDA cache. Ordinary JSONL batches read to batch size or EOF.
     #[arg(long)]
     pub cuda: bool,
     /// Maximum concurrent requests in CUDA mode.
@@ -33,7 +33,13 @@ impl Task {
             let (prompt, g) = Generation::new(serde_json::from_str(line)?, vocab, sequence)?;
             return Ok((prompt, Self::Generate(Box::new(g))));
         }
-        let req: score::Actions = serde_json::from_str(line)?;
+        Self::from_actions(serde_json::from_str(line)?, vocab, sequence)
+    }
+    fn from_actions(
+        req: score::Actions,
+        vocab: usize,
+        sequence: usize,
+    ) -> Result<(Vec<u32>, Self)> {
         req.validate(vocab, sequence)?;
         Ok((
             req.prompt_ids,
@@ -73,7 +79,57 @@ impl Task {
     }
 }
 
-pub fn batched(checkpoint: &Path, tokenizer: &Path, batch: usize, actions: bool) -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BatchMode {
+    Generate,
+    Score,
+    ScoreWorker,
+}
+
+impl BatchMode {
+    fn read(
+        self,
+        lines: &mut impl Iterator<Item = io::Result<String>>,
+        batch: usize,
+        vocab: usize,
+        sequence: usize,
+    ) -> Result<Vec<(Vec<u32>, Task)>> {
+        if self == Self::ScoreWorker {
+            let Some(line) = lines.next() else {
+                return Ok(Vec::new());
+            };
+            let requests: Vec<score::Actions> = serde_json::from_str(&line?)?;
+            ensure!(
+                (1..=batch).contains(&requests.len()),
+                "worker expects 1..={batch} action requests"
+            );
+            requests
+                .into_iter()
+                .map(|req| Task::from_actions(req, vocab, sequence))
+                .collect()
+        } else {
+            lines
+                .take(batch)
+                .map(|line| Task::parse(&line?, self == Self::Score, vocab, sequence))
+                .collect()
+        }
+    }
+
+    fn write(self, output: &mut impl Write, tasks: Vec<Task>) -> Result<()> {
+        if self == Self::ScoreWorker {
+            let frame = Value::Array(tasks.into_iter().map(Task::reply).collect());
+            writeln!(output, "{frame}")?;
+        } else {
+            for task in tasks {
+                writeln!(output, "{}", task.reply())?;
+            }
+        }
+        output.flush()?;
+        Ok(())
+    }
+}
+
+pub fn batched(checkpoint: &Path, tokenizer: &Path, batch: usize, mode: BatchMode) -> Result<()> {
     ensure!(
         (1..=128).contains(&batch),
         "CUDA batch size must be 1..=128"
@@ -86,22 +142,25 @@ pub fn batched(checkpoint: &Path, tokenizer: &Path, batch: usize, actions: bool)
     let mut decoder = None;
     let mut source = Some(model);
     loop {
-        let rows = lines
-            .by_ref()
-            .take(batch)
-            .map(|line| Task::parse(&line?, actions, cfg.vocab, state.sequence))
-            .collect::<Result<Vec<_>>>()?;
+        let rows = mode.read(&mut lines, batch, cfg.vocab, state.sequence)?;
         if rows.is_empty() {
             break;
         }
         let (prompts, mut tasks): (Vec<_>, Vec<_>) = rows.into_iter().unzip();
         if let Some(model) = source.take() {
+            // Only the final ordinary batch can be short. Every worker frame
+            // can have a different length, including the first one.
+            let capacity = if mode == BatchMode::ScoreWorker {
+                batch
+            } else {
+                tasks.len()
+            };
             decoder = Some(CudaDecoder::new(
                 cfg.base,
                 model.parameters(),
                 cfg.kv_heads(),
                 &cfg.windows()?,
-                tasks.len(),
+                capacity,
                 state.sequence,
             )?);
         }
@@ -110,10 +169,7 @@ pub fn batched(checkpoint: &Path, tokenizer: &Path, batch: usize, actions: bool)
             .as_mut()
             .ok_or_else(|| anyhow::anyhow!("missing decoder"))?
             .decode(&prompts, |i, v| tasks[i].advance(v))?;
-        for task in tasks {
-            writeln!(output, "{}", task.reply())?;
-        }
-        output.flush()?;
+        mode.write(&mut output, tasks)?;
     }
     Ok(())
 }
@@ -121,6 +177,74 @@ pub fn batched(checkpoint: &Path, tokenizer: &Path, batch: usize, actions: bool)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_frames_keep_order_and_allow_small_first_batch() -> Result<()> {
+        let row = |id: &str| json!({"version":1,"id":id,"prompt_ids":[0],"response_ids":[2],"temperature":0.8});
+        let input = format!("{}\n{}\n", json!([row("a")]), json!([row("b"), row("c")]));
+        let mut lines = input.as_bytes().lines();
+        let mut output = Vec::new();
+        let mode = BatchMode::ScoreWorker;
+        for n in [1, 2] {
+            let rows = mode.read(&mut lines, 2, 3, 4)?;
+            assert_eq!(rows.len(), n);
+            let mut tasks = Vec::new();
+            for (_, mut task) in rows {
+                assert_eq!(task.advance(&[0.; 3])?, None);
+                tasks.push(task);
+            }
+            mode.write(&mut output, tasks)?;
+        }
+        assert!(mode.read(&mut lines, 2, 3, 4)?.is_empty());
+        let replies: Vec<Value> = std::str::from_utf8(&output)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0][0]["id"], "a");
+        assert_eq!(replies[1][0]["id"], "b");
+        assert_eq!(replies[1][1]["id"], "c");
+        assert_eq!(replies[1][1]["response_ids"], json!([2]));
+        assert_eq!(replies[1][1]["ref_logprobs"].as_array().unwrap().len(), 1);
+        for invalid in [
+            json!([]),
+            row("a"),
+            json!([row("a"), row("b"), row("c")]),
+            json!([row("a"), row("")]),
+        ] {
+            assert!(
+                mode.read(&mut invalid.to_string().as_bytes().lines(), 2, 3, 4)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_requires_cuda_scoring() -> Result<()> {
+        use clap::Parser;
+        let command = [
+            "rust_agent",
+            "score-actions",
+            "checkpoint",
+            "tokenizer",
+            "--worker",
+        ];
+        assert!(crate::Cli::try_parse_from(command).is_err());
+        crate::Cli::try_parse_from(command.into_iter().chain(["--cuda", "--batch-size", "8"]))?;
+        assert!(
+            crate::Cli::try_parse_from([
+                "rust_agent",
+                "generate",
+                "checkpoint",
+                "tokenizer",
+                "--cuda",
+                "--worker"
+            ])
+            .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn score_replays_stop_and_rejects_invalid_inputs() -> Result<()> {

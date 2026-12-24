@@ -5,7 +5,7 @@ mod score;
 use super::{dataset, load};
 use anyhow::{Context, Result, ensure};
 #[cfg(feature = "cuda")]
-pub use batch::{Device, batched};
+pub use batch::{BatchMode, Device, batched};
 use rand::{
     SeedableRng,
     distr::{Distribution, weighted::WeightedIndex},

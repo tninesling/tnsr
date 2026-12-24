@@ -13,6 +13,7 @@ from integrations.rust_agent.contracts import SPECIAL, Tokenizer, digest, requir
 from integrations.rust_agent.evaluation.harness import render
 from integrations.rust_agent.rl.problems import tasks
 from integrations.rust_agent.rl.score import score_batch
+from integrations.rust_agent.rl.sampling import temperature_for
 
 
 def sample(command, requests, workers):
@@ -62,7 +63,7 @@ def infer(decoder, mode, checkpoint, tokenizer, requests, workers, cuda_batch):
     return sample(command, requests, workers)
 
 
-def score_reference(decoder, checkpoint, tokenizer, groups, workers, cuda_batch=0):
+def score_reference(decoder, checkpoint, tokenizer, groups, workers, cuda_batch=0, reference_worker=None):
     """Teacher force the exact sampled actions. Score each distinct trajectory once."""
     requests, index = [], {}
     candidates = []
@@ -75,7 +76,10 @@ def score_reference(decoder, checkpoint, tokenizer, groups, workers, cuda_batch=
                 requests.append(dict(version=1, id=str(index[key]), prompt_ids=group["prompt_ids"],
                                      response_ids=actions, temperature=group["temperature"]))
             candidates.append((candidate, index[key]))
-    replies = infer(decoder, "score-actions", checkpoint, tokenizer, requests, workers, cuda_batch)
+    if reference_worker is None:
+        replies = infer(decoder, "score-actions", checkpoint, tokenizer, requests, workers, cuda_batch)
+    else:
+        replies = reference_worker.score(decoder, checkpoint, tokenizer, requests)
     for req, reply in zip(requests, replies, strict=True):
         values = reply.get("ref_logprobs")
         require(reply.get("version") == 1 and reply.get("id") == req["id"]
@@ -118,10 +122,16 @@ def summarize(groups, samples):
 
 def run(decoder, checkpoint, tokenizer, out, split="dev", limit=12, offset=0,
         samples=8, workers=2, temperature=.8, seed=4080, level=None, reward_bank=None, bridge=False,
-        reference=None, bash_bank=None, cuda_inference=0):
+        reference=None, bash_bank=None, cuda_inference=0, sampling_plan=None, reference_worker=None):
     require(split in ("train", "dev") and 2 <= samples <= 32 and 1 <= workers <= 8 and
             1 <= limit <= 512 and offset >= 0 and 0 < temperature <= 5 and
             0 <= seed < 2**64 - samples*limit, "invalid rollout configuration")
+    if sampling_plan is not None:
+        from .loop_data import RESERVED_START
+        stage = "bridge" if bridge else f"reward-{level}" if reward_bank is not None else "reserved"
+        require(split == "train" and bash_bank is None and sampling_plan["stage"] == stage
+                and (stage != "reserved" or offset >= RESERVED_START),
+                "adaptive sampling requires the matching Rust training pool")
     state = json.loads((checkpoint/"state.json").read_bytes())
     require(digest(tokenizer) == state["tokenizer_sha256"], "tokenizer mismatch")
     codec = Tokenizer.load(tokenizer)
@@ -160,6 +170,7 @@ def run(decoder, checkpoint, tokenizer, out, split="dev", limit=12, offset=0,
             "batch outside split")
     requests = []
     for task in selected:
+        group_temperature = temperature_for(sampling_plan, temperature, task)
         base = make_prompt(task, codec)
         require(len(base["prompt_ids"])+base["max_new_tokens"] <= state["sequence"],
                 "prompt exceeds checkpoint context")
@@ -168,7 +179,7 @@ def run(decoder, checkpoint, tokenizer, out, split="dev", limit=12, offset=0,
                     "prompt exceeds reference context")
         for j in range(samples):
             req = dict(base, id=f"{task['id']}-{j}",
-                       sampling=dict(seed=seed+len(requests), temperature=temperature))
+                       sampling=dict(seed=seed+len(requests), temperature=group_temperature))
             if split == "train":
                 req["return_logprobs"] = True
             requests.append(req)
@@ -189,13 +200,16 @@ def run(decoder, checkpoint, tokenizer, out, split="dev", limit=12, offset=0,
                               passes=passes, statuses=statuses,
                               distinct=len(set(edits[i:i+samples])),
                               shaped_mixed=len({s["shaped_reward"] for s in scores}) > 1))
+        if sampling_plan is not None:
+            summaries[-1].update(temperature=requests[i]["sampling"]["temperature"],
+                                 first_seed=requests[i]["sampling"]["seed"])
         # Only training rollouts may produce an optimizer input. Never learn from timeouts.
         if split == "train" and 0 < passes < samples and "timeout" not in statuses:
             candidates = [dict(response_ids=r["response_ids"], old_logprobs=r["old_logprobs"],
                                reward=float(s["hidden_pass"]))
                           for r, s in zip(replies[i:i+samples], scores, strict=True)]
             updates.append(dict(version=1, id=task["id"], prompt_ids=requests[i]["prompt_ids"],
-                                temperature=temperature, candidates=candidates))
+                                temperature=requests[i]["sampling"]["temperature"], candidates=candidates))
     report = dict(split=split, checkpoint=str(checkpoint), model_sha256=digest(checkpoint/"model/weights.f32"),
                   decoder_sha256=digest(decoder), tokenizer_sha256=digest(tokenizer),
                   seed=seed, temperature=temperature, offset=offset, level=level,
@@ -204,6 +218,10 @@ def run(decoder, checkpoint, tokenizer, out, split="dev", limit=12, offset=0,
                   by_level={k:summarize([g for g in summaries if g["level"] == k], samples)
                             for k in sorted({g["level"] for g in summaries})},
                   groups=summaries)
+    if reference_worker is not None:
+        report["resident_reference"] = reference_worker.batch
+    if sampling_plan is not None:
+        report["sampling_plan"] = sampling_plan
     if cuda_inference:
         report["cuda_inference"] = cuda_inference
     if bash_bank is not None:
@@ -218,7 +236,7 @@ def run(decoder, checkpoint, tokenizer, out, split="dev", limit=12, offset=0,
         if updates:
             start = monotonic()
             report["reference_trajectories"] = score_reference(
-                decoder, reference, tokenizer, updates, workers, cuda_inference)
+                decoder, reference, tokenizer, updates, workers, cuda_inference, reference_worker)
             report["reference_seconds"] = monotonic()-start
         require(digest(reference_weights) == reference_sha, "reference changed during rollout")
     if updates:

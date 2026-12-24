@@ -1,5 +1,6 @@
 """Run bounded, on-policy GRPO rounds. Preview by default, use --run to train."""
 import argparse
+from contextlib import nullcontext
 import fcntl
 import json
 import math
@@ -12,6 +13,7 @@ from ..contracts import Tokenizer, digest, require
 from ..expansion import reward
 from . import loop_data, rollouts
 from .overnight import gpu_guard, read
+from .worker import OptimizerWorker, ReferenceWorker
 
 
 def arguments(argv=None):
@@ -29,6 +31,12 @@ def arguments(argv=None):
     parser.add_argument("--cuda", action="store_true", help="CUDA optimizer")
     parser.add_argument("--cuda-inference", type=int, nargs="?", const=64, default=0,
                         metavar="BATCH", help="GPU decoding and reference scoring, batch 1-128 (default 64)")
+    parser.add_argument("--resident", action="store_true",
+                        help="keep the CUDA optimizer alive across eligible batches in this GPU turn")
+    parser.add_argument("--resident-reference", type=int, nargs="?", const=16, default=0,
+                        metavar="BATCH", help="keep a frozen reference scorer resident (default 16)")
+    parser.add_argument("--adaptive-temperature", action="store_true",
+                        help="adjust per-family Rust sampling from previous rounds of the same stage")
     parser.add_argument("--resume", action="store_true", help="continue to --rounds total batches")
     parser.add_argument("--run", action="store_true")
     args = parser.parse_args(argv)
@@ -59,10 +67,19 @@ def plan(args):
     trainer_help = subprocess.check_output([args.trainer, "grpo", "--help"], text=True)
     require("--persistent" in trainer_help, "rebuild the trainer with persistent GRPO support")
     require(not args.cuda or "--cuda" in trainer_help, "trainer lacks CUDA support")
+    require(not args.resident or (args.cuda and "--worker" in trainer_help),
+            "--resident requires --cuda and a worker-capable trainer")
+    require(not args.adaptive_temperature or (args.bash_bank is None and .5 <= args.temperature <= 1.5),
+            "adaptive sampling requires Rust tasks and base temperature in [0.5, 1.5]")
+    require(not args.resident_reference or (args.resident and args.cuda_inference
+            and 1 <= args.resident_reference <= 128),
+            "--resident-reference needs --resident, --cuda-inference and a batch of 1-128")
     require(0 <= args.cuda_inference <= 128, "invalid CUDA inference batch")
     if args.cuda_inference:
         for mode in ("generate", "score-actions"):
             help_text = subprocess.check_output([args.trainer, mode, "--help"], text=True)
+            if args.resident_reference and mode == "score-actions":
+                require("--worker" in help_text, "trainer lacks a resident reference scorer")
             require("--cuda" in help_text and "--batch-size" in help_text, "trainer lacks CUDA inference")
     state = read(args.checkpoint/"state.json")
     require(state["schedule"]["name"] != "grpo" and state["tokenizer_sha256"] == digest(args.tokenizer),
@@ -77,7 +94,8 @@ def plan(args):
                 and bank["generator_sha256"] == digest(reward.__file__), "invalid reward bank")
         inputs["bank"] = bank["sha256"]
     root = Path(__file__).resolve().parents[1]
-    modules = ["rl/loop", "rl/loop_data", "rl/rollouts", "rl/score", "rl/problems", "rl/contrast",
+    modules = ["rl/loop", "rl/worker", "rl/overnight", "rl/sampling", "rl/loop_data", "rl/rollouts",
+               "rl/score", "rl/problems", "rl/contrast",
                "rl/curriculum", "expansion/bridge", "expansion/reward", "evaluation/harness",
                "evaluation/runner", "contracts", "night/build", "night/score", "retention/long_score"]
     if args.bash_bank is not None:
@@ -97,17 +115,30 @@ def write(path, data):
     temp.replace(path)
 
 
-def update(args, parent, folder, report, step):
+def check_gpu(worker):
+    workers = (worker, worker.reference) if worker else ()
+    owners = {pid for proc in workers if proc and (pid := proc.pid) is not None}
+    if owners:
+        gpu_guard(owner_pids=owners)
+    else:
+        gpu_guard()
+
+
+def update(args, parent, folder, report, step, worker=None):
     groups = folder/"groups.jsonl"
     child = folder/"updated"
     cmd = [args.trainer, "grpo", parent, args.tokenizer, groups, child, "--persistent",
            "--lr", args.lr, "--clip", args.clip, "--beta", args.beta, "--epochs", args.epochs]
     if args.cuda:
-        gpu_guard()
+        check_gpu(worker)
         cmd.append("--cuda")
     with (folder/"update.log").open("x") as log:
         try:
-            subprocess.run(list(map(str, cmd)), stdout=log, stderr=subprocess.STDOUT, check=True)
+            command = list(map(str, cmd))
+            if worker is None:
+                subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
+            else:
+                worker.update(command, log, step + args.epochs)
         except subprocess.CalledProcessError as exc:
             # The provisional round is removed on failure. Surface the trainer's
             # diagnostics before the temporary directory disappears.
@@ -133,7 +164,7 @@ def current(args, history):
     return round_path(args.out, last["round"])/"updated" if last else args.checkpoint
 
 
-def sample_round(args, inputs, history, codec, folder):
+def sample_round(args, inputs, history, codec, folder, worker=None):
     started = monotonic()
     parent = current(args, history)
     before = history[-1]["archive"] if history else inputs["reference"]
@@ -144,20 +175,25 @@ def sample_round(args, inputs, history, codec, folder):
         stage = "bash"
         options = dict(limit=args.limit, offset=len(history)*args.limit, bridge=False,
                        level=None, reward_bank=None, bash_bank=args.bash_bank)
+    if args.adaptive_temperature:
+        options["sampling_plan"] = loop_data.sampling_plan(args.out, history, stage, args.temperature)
     seed = args.seed + len(history)*args.limit*args.samples
     print(f"Round {len(history)+1} {stage} offset {options['offset']} seed {seed}", flush=True)
     if args.cuda_inference:
-        gpu_guard()
+        check_gpu(worker)
     report = rollouts.run(args.trainer, parent, args.tokenizer, folder, split="train",
                           samples=args.samples, workers=args.workers, seed=seed,
                           temperature=args.temperature, reference=args.checkpoint,
-                          cuda_inference=args.cuda_inference, **options)
+                          cuda_inference=args.cuda_inference,
+                          reference_worker=worker.reference if worker else None, **options)
     expected = dict(seed=seed, temperature=args.temperature, split="train", checkpoint=str(parent),
                     offset=options["offset"], level=options["level"], decoder_sha256=inputs["trainer"],
                     model_sha256=before["model/weights.f32"], tokenizer_sha256=inputs["tokenizer"],
                     reference_sha256=inputs["reference"]["model/weights.f32"])
     if args.cuda_inference:
         expected["cuda_inference"] = args.cuda_inference
+    if args.resident_reference:
+        expected["resident_reference"] = args.resident_reference
     if options["bridge"]:
         expected["bridge_sha256"] = inputs["code"]["expansion/bridge"]
     if options["reward_bank"]:
@@ -173,7 +209,7 @@ def sample_round(args, inputs, history, codec, folder):
     stats = report["stats"]
     eligible = report["eligible_updates"]
     start_update = monotonic()
-    after = update(args, parent, folder, report, step) if eligible else before
+    after = update(args, parent, folder, report, step, worker) if eligible else before
     return dict(round=len(history)+1, stage=stage, offset=options["offset"], seed=seed,
                 parent=expected["model_sha256"], reference=expected["reference_sha256"],
                 eligible=eligible, stats=stats, workers=args.workers,
@@ -183,7 +219,8 @@ def sample_round(args, inputs, history, codec, folder):
                 update_seconds=monotonic()-start_update if eligible else 0.,
                 wall_seconds=monotonic()-started, report_sha256=digest(folder/"report.json"),
                 groups_sha256=report.get("groups_sha256"), archive=after,
-                optimizer_step=step+(args.epochs if eligible else 0))
+                optimizer_step=step+(args.epochs if eligible else 0),
+                **({"worker": worker.last} if eligible and worker is not None else {}))
 
 
 def restore(args, config):
@@ -242,7 +279,9 @@ def main(args):
     codec = Tokenizer.load(args.tokenizer)
     if not args.resume:
         args.out.mkdir(parents=True)
-    with (args.out/".lock").open("a") as lock:
+    reference = ReferenceWorker(args.resident_reference) if args.resident_reference else None
+    session = OptimizerWorker(reference) if args.resident else nullcontext()
+    with (args.out/".lock").open("a") as lock, reference or nullcontext(), session as worker:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not args.resume:
             write(args.out/"plan.json", config)
@@ -254,7 +293,7 @@ def main(args):
             previous = round_path(args.out, len(history))/"round.json" if history else args.out/"plan.json"
             with TemporaryDirectory(dir=args.out, prefix=".sampling-") as tmp:
                 folder = Path(tmp)/"batch"
-                record = sample_round(args, config["inputs"], history, codec, folder)
+                record = sample_round(args, config["inputs"], history, codec, folder, worker)
                 record["previous_sha256"] = digest(previous)
                 write(folder/"round.json", record)
                 folder.rename(round_path(args.out, record["round"]))

@@ -95,7 +95,7 @@ class LaunchTests(unittest.TestCase):
                 overnight.gpu_guard()
 
     def test_occupied_gpu(self):
-        with patch.object(overnight.subprocess, "check_output", side_effect=["800, 0", "forty_five, 100"]):
+        with patch.object(overnight.subprocess, "check_output", side_effect=["800, 0", "131, forty_five, 100"]):
             with self.assertRaisesRegex(ValueError, "active GPU"):
                 overnight.gpu_guard()
         with patch.object(overnight.subprocess, "check_output", return_value="3000, 0"):

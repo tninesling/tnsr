@@ -20,7 +20,7 @@ def read(path):
     return json.loads(path.read_bytes())
 
 
-def gpu_guard():
+def gpu_guard(owner_pids=()):
     # Utilization is averaged over a sampling interval. Just after a segment
     # exits it can still reflect that segment, even with all its VRAM freed.
     for attempt in range(4):
@@ -28,19 +28,26 @@ def gpu_guard():
             "nvidia-smi", "--query-gpu=memory.used,utilization.gpu", "--format=csv,noheader,nounits"
         ], text=True)
         memory, busy = map(int, result.strip().split(","))
-        require(memory < 2048, f"GPU busy ({memory} MiB, {busy}%)")
-        if busy < 20:
+        if not owner_pids:
+            require(memory < 2048, f"GPU busy ({memory} MiB, {busy}%)")
+        if busy < 20 or owner_pids:
             break
         require(attempt < 3, f"GPU busy ({memory} MiB, {busy}%)")
         sleep(1)
     processes = subprocess.check_output([
-        "nvidia-smi", "--query-compute-apps=process_name,used_gpu_memory",
+        "nvidia-smi", "--query-compute-apps=pid,process_name,used_gpu_memory",
         "--format=csv,noheader,nounits"
     ], text=True)
+    owned = 0
     for line in processes.splitlines():
-        name, size = line.rsplit(",", 1)
+        pid, rest = line.split(",", 1)
+        name, size = rest.rsplit(",", 1)
+        if int(pid) in owner_pids:
+            owned += int(size)
+            continue
         require(int(size) < 256 and not any(s in name.lower() for s in
                 ("forty", "train", "rust_agent", "python")), f"active GPU job {line}")
+    require(memory - owned < 2048, f"GPU busy ({memory} MiB, {busy}%)")
 
 
 def command(trainer, pack, dest, initial, start, end, warm=False):

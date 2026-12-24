@@ -42,6 +42,10 @@ enum Command {
         #[cfg(feature = "cuda")]
         #[command(flatten)]
         device: generate::Device,
+        /// Keep a frozen CUDA decoder resident. Each line is a JSON array of 1..=batch-size requests.
+        #[cfg(feature = "cuda")]
+        #[arg(long, requires = "cuda")]
+        worker: bool,
     },
     /// Verify every row and digest offline, without constructing a model.
     Inspect { dataset: PathBuf },
@@ -142,10 +146,17 @@ fn main() -> Result<()> {
             tokenizer,
             #[cfg(feature = "cuda")]
             device,
+            #[cfg(feature = "cuda")]
+            worker,
         } => {
             #[cfg(feature = "cuda")]
             if device.cuda {
-                return generate::batched(&checkpoint, &tokenizer, device.batch_size, true);
+                let mode = if worker {
+                    generate::BatchMode::ScoreWorker
+                } else {
+                    generate::BatchMode::Score
+                };
+                return generate::batched(&checkpoint, &tokenizer, device.batch_size, mode);
             }
             generate::score_actions(&checkpoint, &tokenizer)
         }
@@ -175,7 +186,12 @@ fn main() -> Result<()> {
         } => {
             #[cfg(feature = "cuda")]
             if device.cuda {
-                return generate::batched(&checkpoint, &tokenizer, device.batch_size, false);
+                return generate::batched(
+                    &checkpoint,
+                    &tokenizer,
+                    device.batch_size,
+                    generate::BatchMode::Generate,
+                );
             }
             generate::serve(&checkpoint, &tokenizer, cached)
         }

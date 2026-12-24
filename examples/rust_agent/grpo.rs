@@ -3,8 +3,11 @@ mod batch;
 #[cfg(feature = "cuda")]
 mod gpu;
 mod persistent;
+mod profile;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "cuda")]
+mod worker;
 
 use super::{State, dataset, load};
 use anyhow::{Context, Result, ensure};
@@ -51,6 +54,10 @@ pub struct Options {
     /// Use resident mixed precision CUDA training instead of reference FP32 CPU.
     #[arg(long)]
     cuda: bool,
+    #[cfg(feature = "cuda")]
+    /// Process JSONL batches from stdin while retaining model, Adam and active CUDA graph.
+    #[arg(long,requires_all = ["persistent","cuda"])]
+    worker: bool,
 }
 
 fn objective(logp: Tensor, clip: f32, beta: f32) -> Tensor {
@@ -105,10 +112,12 @@ fn cpu(
     resume: Resume<'_>,
 ) -> Result<Option<NamedParameters>> {
     let (graph, root) = graph(model, batch.width, ValueDType::F32, args)?;
+    profile::mark("graph");
     let mut adam = Adam::new(args.lr);
     if resume.step > 0 {
         adam.restore_moments(resume.step, resume.moments)?;
     }
+    profile::mark("optimizer_setup");
     for epoch in 1..=args.epochs {
         let mut sum = HashMap::<usize, Vec<f32>>::new();
         let mut loss = 0.;
@@ -123,6 +132,7 @@ fn cpu(
                 }
             }
         }
+        profile::mark("accumulate");
         ensure!(
             sum.len() == model.parameters().iter().count(),
             "missing decoder gradients"
@@ -143,6 +153,7 @@ fn cpu(
             }
         }
         adam.step(&graph, &sum);
+        profile::mark("step");
         println!(
             "{}",
             json!({"epoch":epoch,"loss":loss,"gradient_norm":norm})
@@ -155,11 +166,12 @@ fn cpu(
         adam.timestep() == resume.step + usize::from(args.epochs),
         "GRPO Adam timestep mismatch"
     );
-    persistent::snapshot(model, |id| {
+    let archive = persistent::snapshot(model, |id| {
         let (m, v) = adam.moments(id).context("missing CPU Adam state")?;
         Ok((m.to_vec(), v.to_vec()))
-    })
-    .map(Some)
+    })?;
+    profile::mark("snapshot");
+    Ok(Some(archive))
 }
 
 pub fn run(args: Options) -> Result<()> {
@@ -172,88 +184,178 @@ pub fn run(args: Options) -> Result<()> {
             && args.beta >= 0.,
         "invalid learning rate, clip or beta"
     );
-    ensure!(!args.output.try_exists()?, "output already exists");
-    let (parent, model) = load(&args.checkpoint)?;
-    dataset::check_tokenizer(
-        &args.tokenizer,
-        &parent.tokenizer_sha256,
-        model.config().vocab,
-    )?;
-    let hash = dataset::sha256(&args.groups)?;
-    let batch = Batch::read(
-        &args.groups,
-        parent.sequence,
-        model.config().vocab,
-        args.beta,
-    )?;
-    ensure!(
-        dataset::sha256(&args.groups)? == hash,
-        "groups changed while reading"
-    );
-    let responses: usize = batch.groups.iter().map(|g| g.candidates.len()).sum();
-    let tokens: usize = batch
-        .groups
-        .iter()
-        .flat_map(|g| &g.candidates)
-        .map(|c| c.response_ids.len())
-        .sum();
-    println!(
-        "{}",
-        json!({"active_groups":batch.groups.len(),"tied_groups":batch.tied,"responses":responses,"response_tokens":tokens})
-    );
     #[cfg(feature = "cuda")]
-    let cuda = args.cuda;
-    #[cfg(not(feature = "cuda"))]
-    let cuda = false;
-    let resume = persistent::resume(&model, &parent, &args, cuda)?;
-    if responses == 0 {
-        return Ok(());
+    if args.worker {
+        ensure!(
+            args.cuda && args.persistent,
+            "worker requires CUDA and persistent Adam"
+        );
+        return worker::serve(args, std::io::stdin().lock(), std::io::stdout());
     }
-    let epochs = usize::from(args.epochs);
-    let step = resume
-        .step
-        .checked_add(epochs)
-        .context("GRPO timestep overflow")?;
-    ensure!(
-        i32::try_from(step).is_ok(),
-        "GRPO timestep exceeds Adam limit"
-    );
-    let continuing = resume.step > 0;
-    let (width, moments) = if cuda {
+    let timing = profile::start();
+    let mut session = Session::load(&args)?;
+    if session.update(&args, false)?.is_some() {
+        timing.finish(session.parent.step);
+    }
+    Ok(())
+}
+
+struct Session {
+    // Device optimizer and graph may refer to shared model parameters.
+    #[cfg(feature = "cuda")]
+    gpu: Option<gpu::Session>,
+    model: RotaryDecoder,
+    parent: State,
+    identity: Option<serde_json::Value>,
+}
+
+impl Session {
+    fn load(args: &Options) -> Result<Self> {
+        ensure!(!args.output.try_exists()?, "output already exists");
+        let (parent, model) = load(&args.checkpoint)?;
+        Ok(Self {
+            #[cfg(feature = "cuda")]
+            gpu: None,
+            model,
+            parent,
+            identity: None,
+        })
+    }
+
+    // The caller discards this session on any failure, including after a
+    // device update whose checkpoint could not be atomically published.
+    fn update(&mut self, args: &Options, require_active: bool) -> Result<Option<(usize, bool)>> {
+        ensure!(!args.output.try_exists()?, "output already exists");
+        let parent = &self.parent;
+        let model = &self.model;
+        let existing = self.identity.as_ref();
+        let parent_hash = if let Some(identity) = existing {
+            ensure!(
+                &persistent::verify(&args.checkpoint)? == identity,
+                "worker checkpoint is not the previously published policy"
+            );
+            identity["model/weights.f32"]
+                .as_str()
+                .context("missing parent model identity")?
+                .to_owned()
+        } else {
+            dataset::sha256(&args.checkpoint.join("model/weights.f32"))?
+        };
+        dataset::check_tokenizer(
+            &args.tokenizer,
+            &parent.tokenizer_sha256,
+            model.config().vocab,
+        )?;
+        profile::mark("load");
+        let hash = dataset::sha256(&args.groups)?;
+        let batch = Batch::read(
+            &args.groups,
+            parent.sequence,
+            model.config().vocab,
+            args.beta,
+        )?;
+        ensure!(
+            dataset::sha256(&args.groups)? == hash,
+            "groups changed while reading"
+        );
+        let responses: usize = batch.groups.iter().map(|g| g.candidates.len()).sum();
+        let tokens: usize = batch
+            .groups
+            .iter()
+            .flat_map(|g| &g.candidates)
+            .map(|c| c.response_ids.len())
+            .sum();
+        println!(
+            "{}",
+            json!({"active_groups":batch.groups.len(),"tied_groups":batch.tied,"responses":responses,"response_tokens":tokens})
+        );
         #[cfg(feature = "cuda")]
-        {
-            gpu::update(&model, &batch, &args, resume)?
-        }
+        let cuda = args.cuda;
         #[cfg(not(feature = "cuda"))]
-        unreachable!()
-    } else {
-        (batch.width, cpu(&model, &batch, &args, resume)?)
-    };
-    // A rollout can have a different number of active groups every time.
-    // Keep lifetime counts explicitly, never infer the cursor from batch size.
-    let previous = |value| if continuing { value } else { 0 };
-    let add = |base: u64, count: usize| -> Result<u64> {
-        previous(base)
-            .checked_add(u64::try_from(
-                count.checked_mul(epochs).context("GRPO count overflow")?,
-            )?)
-            .context("GRPO cumulative count overflow")
-    };
-    let state = State {
-        step,
-        next_row: usize::try_from(add(u64::try_from(parent.next_row)?, responses)?)?,
-        valid_tokens: add(parent.valid_tokens, tokens)?,
-        padded_positions: add(parent.padded_positions, batch.padding(width))?,
-        rows_per_update: responses,
-        schedule: json!({
-            "name":"grpo","clip":args.clip,"beta":args.beta,"lr":args.lr,
-            "parent_step":parent.step,
-            "parent_weights_sha256":dataset::sha256(&args.checkpoint.join("model/weights.f32"))?
-        }),
-        optimizer: persistent::settings(cuda, args.persistent),
-        dataset_sha256: hash,
-        training_seconds: None,
-        ..parent
-    };
-    persistent::publish(&args.output, &model, &state, moments)
+        let cuda = false;
+        profile::mark("batch");
+        let resume = if existing.is_some() {
+            // The optimizer already owns this exact checkpoint's moments.
+            None
+        } else {
+            Some(persistent::resume(model, parent, args, cuda)?)
+        };
+        profile::mark("resume");
+        if responses == 0 {
+            ensure!(
+                !require_active,
+                "worker requires a batch with at least one eligible group"
+            );
+            return Ok(None);
+        }
+        let epochs = usize::from(args.epochs);
+        let previous_step = resume.as_ref().map_or(parent.step, |state| state.step);
+        let step = previous_step
+            .checked_add(epochs)
+            .context("GRPO timestep overflow")?;
+        ensure!(
+            i32::try_from(step).is_ok(),
+            "GRPO timestep exceeds Adam limit"
+        );
+        let continuing = previous_step > 0;
+        let (width, moments, reused) = if cuda {
+            #[cfg(feature = "cuda")]
+            {
+                if let Some(resume) = resume {
+                    self.gpu = Some(gpu::Session::new(model, args, resume)?);
+                }
+                self.gpu
+                    .as_mut()
+                    .context("missing CUDA GRPO optimizer")?
+                    .update(model, &batch, args)?
+            }
+            #[cfg(not(feature = "cuda"))]
+            unreachable!()
+        } else {
+            (
+                batch.width,
+                cpu(
+                    model,
+                    &batch,
+                    args,
+                    resume.context("missing CPU optimizer state")?,
+                )?,
+                false,
+            )
+        };
+        // A rollout can have a different number of active groups every time.
+        // Keep lifetime counts explicitly, never infer the cursor from batch size.
+        let previous = |value| if continuing { value } else { 0 };
+        let add = |base: u64, count: usize| -> Result<u64> {
+            previous(base)
+                .checked_add(u64::try_from(
+                    count.checked_mul(epochs).context("GRPO count overflow")?,
+                )?)
+                .context("GRPO cumulative count overflow")
+        };
+        let state = State {
+            step,
+            next_row: usize::try_from(add(u64::try_from(parent.next_row)?, responses)?)?,
+            valid_tokens: add(parent.valid_tokens, tokens)?,
+            padded_positions: add(parent.padded_positions, batch.padding(width))?,
+            rows_per_update: responses,
+            schedule: json!({
+                "name":"grpo","clip":args.clip,"beta":args.beta,"lr":args.lr,
+                "parent_step":parent.step,
+                "parent_weights_sha256":parent_hash
+            }),
+            optimizer: persistent::settings(cuda, args.persistent),
+            dataset_sha256: hash,
+            training_seconds: None,
+            version: parent.version,
+            tokenizer_sha256: parent.tokenizer_sha256.clone(),
+            split_sha256: parent.split_sha256.clone(),
+            sequence: parent.sequence,
+            seed: parent.seed,
+        };
+        self.identity = persistent::publish(&args.output, model, &state, moments)?;
+        self.parent = state;
+        profile::mark("publish");
+        Ok(Some((width, reused)))
+    }
 }

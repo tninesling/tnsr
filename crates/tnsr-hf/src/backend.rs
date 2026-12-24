@@ -250,6 +250,39 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     #[ignore = "requires an idle CUDA device and TNSR_QWEN_GGUF"]
+    fn qwen_cuda_split_matches_prefill() -> Result<()> {
+        let path = std::env::var_os("TNSR_QWEN_GGUF").context("expected TNSR_QWEN_GGUF")?;
+        let model = Model::load(Path::new(&path))?;
+        let mut gpu = model.cuda_session(520, 1 << 30)?;
+        let ids: Vec<u32> = (0..520).map(|i| (i * 317) % 150000).collect();
+        // The final eight-token prefill chunk uses the full attention scan.
+        // Appending from position 511 crosses the split threshold one token at a time.
+        let expected = gpu.prefill(&ids)?;
+        gpu.reset();
+        gpu.prefill(&ids[..511])?;
+        let mut actual = Vec::new();
+        for id in &ids[511..] {
+            actual = gpu.append(std::slice::from_ref(id))?;
+        }
+        assert_eq!(expected.len(), 152064);
+        assert_eq!(expected.len(), actual.len());
+        for (i, (&a, &b)) in expected.iter().zip(&actual).enumerate() {
+            assert!((a - b).abs() <= 0.01, "logit {i}: full {a}, split {b}");
+        }
+        let best = |scores: &[f32]| {
+            scores
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(id, _)| id)
+        };
+        assert_eq!(best(&expected), best(&actual));
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    #[test]
+    #[ignore = "requires an idle CUDA device and TNSR_QWEN_GGUF"]
     fn qwen_cuda_cache_matches_cpu() -> Result<()> {
         fn compare(reference: &[f32], actual: &[f32]) {
             assert_eq!(reference.len(), 152064);

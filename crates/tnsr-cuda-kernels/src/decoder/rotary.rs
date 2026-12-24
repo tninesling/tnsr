@@ -218,27 +218,51 @@ impl RotaryStep {
     }
 
     pub fn attention(&self, window: usize) -> Result<TileIR> {
-        self.scan(Some(window))
+        self.scan(Some(window), 1)
     }
 
     /// Use after rotate_chunk has written the entire chunk on the same
     /// stream. Each query sees only keys through its own absolute position.
     pub fn attention_chunk(&self) -> Result<TileIR> {
-        self.scan(None)
+        self.scan(None, 1)
     }
 
-    fn scan(&self, window: Option<usize>) -> Result<TileIR> {
+    /// One query at meta[0], launching heads * parts blocks. Each block
+    /// emits an independently normalized slice plus its log normalizer.
+    /// Provide at least one key per part (meta[0] + 1 >= parts).
+    /// Merge with MergeScan in [head, part, column] order.
+    pub fn attention_partials(&self, parts: usize) -> Result<TileIR> {
+        ensure!(
+            self.batch == 1 && (2..=32).contains(&parts),
+            "invalid rotary partitions"
+        );
+        self.scan(None, parts)
+    }
+
+    fn scan(&self, window: Option<usize>, parts: usize) -> Result<TileIR> {
         self.validate()?;
         let (body, shared_mem_bytes) = lower_scan(
-            &Scan(self, window),
-            self.batch * self.width,
+            &Scan {
+                step: self,
+                window,
+                parts,
+            },
+            crate::extent(&[self.batch, self.width, parts])?,
             self.width / self.heads,
-            ScanOutput::Normalized,
+            if parts > 1 {
+                ScanOutput::Partial
+            } else {
+                ScanOutput::Normalized
+            },
         )?;
         let mut ir = kernel(
             "rotary_read",
             &["meta", "query", "keys", "values"],
-            &["output_0"],
+            if parts > 1 {
+                &["output_0", "log_normalizer"]
+            } else {
+                &["output_0"]
+            },
             ScalarBuilder::default(),
         );
         ir.body = body;
@@ -265,14 +289,38 @@ pub fn swiglu(hidden: usize) -> Result<TileIR> {
     Ok(kernel("rotary_swiglu", &["pair"], &["output"], b))
 }
 
-struct Scan<'a>(&'a RotaryStep, Option<usize>);
+struct Scan<'a> {
+    step: &'a RotaryStep,
+    window: Option<usize>,
+    parts: usize,
+}
 
 impl Scan<'_> {
+    // Adjacent boundaries floor(length * part / parts) cover each
+    // absolute position exactly once, including non-divisible lengths.
+    fn boundary(&self, part: Expr) -> Expr {
+        let length = Expr::Var("pos".into()) + index(1);
+        div(Expr::Mul(Box::new(length), Box::new(part)), self.parts)
+    }
+
+    fn query(&self, fiber: Expr) -> Expr {
+        if self.parts == 1 {
+            fiber
+        } else {
+            div(fiber, self.parts)
+        }
+    }
+
     fn address(&self, fiber: Expr, key: Expr) -> Expr {
-        let s = self.0;
+        let s = self.step;
         let d = s.width / s.heads;
-        let head = div(rem(fiber, s.heads), s.heads / s.kv_heads);
-        if self.1.is_none() {
+        let key = if self.parts == 1 {
+            key
+        } else {
+            self.boundary(rem(fiber.clone(), self.parts)) + key
+        };
+        let head = div(rem(self.query(fiber), s.heads), s.heads / s.kv_heads);
+        if self.window.is_none() {
             return key * (s.kv_heads * d) + head * d;
         }
         // For 0 <= position < capacity, floor((position + capacity -
@@ -288,34 +336,55 @@ impl Scan<'_> {
 
 impl NormalizedScan for Scan<'_> {
     fn keys(&self, b: &mut ScalarBuilder, fiber: &Expr) -> Result<Expr> {
-        let Some(window) = self.1 else {
+        let Some(window) = self.window else {
             let base = idx(b, "pos", "meta", index(0));
-            return Ok(base + div(fiber.clone(), self.0.heads) + index(1));
+            if self.parts > 1 {
+                let p = rem(fiber.clone(), self.parts);
+                return Ok(Expr::Sub(
+                    Box::new(self.boundary(p.clone() + index(1))),
+                    Box::new(self.boundary(p)),
+                ));
+            }
+            return Ok(base + div(fiber.clone(), self.step.heads) + index(1));
         };
-        let row = index(1 + 2 * self.0.batch) + div(fiber.clone(), self.0.heads) * 3usize;
+        let row = index(1 + 2 * self.step.batch) + div(fiber.clone(), self.step.heads) * 3usize;
         idx(b, "base", "meta", row.clone());
         idx(b, "stride", "meta", row.clone() + index(1));
         idx(b, "bias", "meta", row + index(2));
-        let offset = 1 + 5 * self.0.batch + 2 * window;
+        let offset = 1 + 5 * self.step.batch + 2 * window;
         idx(b, "start", "meta", index(offset));
         Ok(idx(b, "count", "meta", index(offset + 1)))
     }
     fn score(&self, b: &mut ScalarBuilder, fiber: Expr, key: Expr) -> Result<TileVar> {
-        let d = self.0.width / self.0.heads;
+        let d = self.step.width / self.step.heads;
         let base = self.address(fiber.clone(), key);
         let sum = b.var();
         let name = b.loop_name("dot");
+        // Expose independent loads without changing the FP32 sum order.
+        let unroll = if self.window.is_none() && d == 128 {
+            8
+        } else {
+            1
+        };
+        let query = self.query(fiber) * d;
         b.fold(
             name,
-            index(d),
+            index(d / unroll),
             vec![LoopCarry {
                 var: sum,
                 initial: S::Constant(0.),
             }],
             |b, i| {
-                let q = b.load(global("query"), fiber * d + i.clone());
-                let k = b.load(global("keys"), base + i);
-                b.set(sum, math(Add, sum, math(Mul, q, k)));
+                for j in 0..unroll {
+                    let col = if unroll == 1 {
+                        i.clone()
+                    } else {
+                        i.clone() * unroll + index(j)
+                    };
+                    let q = b.load(global("query"), query.clone() + col.clone());
+                    let k = b.load(global("keys"), base.clone() + col);
+                    b.set(sum, math(Add, sum, math(Mul, q, k)));
+                }
                 Ok(())
             },
         )?;
@@ -329,7 +398,7 @@ impl NormalizedScan for Scan<'_> {
         p: TileVar,
         sum: TileVar,
     ) -> Result<()> {
-        let d = self.0.width / self.0.heads;
+        let d = self.step.width / self.step.heads;
         let base = self.address(div(output.clone(), d), key);
         let value = b.load(global("values"), base + rem(output, d));
         b.set(sum, math(Add, sum, math(Mul, p, value)));
@@ -340,6 +409,29 @@ impl NormalizedScan for Scan<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partitioned_attention_requires_one_query_and_bounded_parts() -> Result<()> {
+        let mut spec = RotaryStep {
+            width: 3584,
+            heads: 28,
+            kv_heads: 4,
+            batch: 1,
+            capacity: 8192,
+        };
+        for parts in [0, 1, 33, usize::MAX] {
+            assert!(spec.attention_partials(parts).is_err());
+        }
+        for parts in [2, 16, 32] {
+            let mut ir = spec.attention_partials(parts)?;
+            ir.validate_layouts()?;
+            ir.optimize_indices()?;
+            ir.validate_layouts()?;
+        }
+        spec.batch = 2;
+        assert!(spec.attention_partials(16).is_err());
+        Ok(())
+    }
 
     #[test]
     fn decoder_layouts_survive_index_optimization() -> Result<()> {

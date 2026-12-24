@@ -17,6 +17,20 @@ use tnsr_cuda_kernels::decoder::{
 };
 
 const CHUNK: usize = 32;
+const PARTS: usize = 16;
+const SPLIT_AT: usize = 512;
+const _: () = assert!(PARTS <= CHUNK && CHUNK <= SPLIT_AT);
+
+fn merge(shape: &RotaryStep) -> Result<crate::tile::TileIR> {
+    tnsr_cuda_kernels::decoder::MergeScan {
+        rows: shape.heads,
+        columns: shape.width / shape.heads,
+        partitions: PARTS,
+        dtype: crate::tile::DType::F32,
+        raw_partials: false,
+    }
+    .ir()
+}
 
 struct Layer {
     norm: Buffer,
@@ -34,6 +48,8 @@ struct Kernels {
     norm: CudaFunction,
     rotate: CudaFunction,
     scan: CudaFunction,
+    partials: CudaFunction,
+    merge: CudaFunction,
     gate: CudaFunction,
 }
 
@@ -85,6 +101,8 @@ impl Device {
             norm: compile(&stream, shape.norm(weights.epsilon)?)?,
             rotate: compile(&stream, shape.rotate_chunk()?)?,
             scan: compile(&stream, shape.attention_chunk()?)?,
+            partials: compile(&stream, shape.attention_partials(PARTS)?)?,
+            merge: compile(&stream, merge(&shape)?)?,
             gate: compile(&stream, swiglu(h)?)?,
         };
         let angles = angles()?;
@@ -245,15 +263,39 @@ impl Device {
                 &mut l.keys,
                 &mut l.values
             );
-            launch!(
-                k.scan,
-                grid(heads, 1, d.max(32).next_power_of_two())?,
-                &self.meta,
-                &self.query,
-                &l.keys,
-                &l.values,
-                &mut self.attention
-            );
+            let threads = d.max(32).next_power_of_two();
+            if n == 1 && start + 1 >= SPLIT_AT {
+                // Rotation has consumed QKV and norm. Reuse these buffers
+                // for PARTS * width partials and PARTS * heads statistics.
+                // At this length they both hold at least CHUNK * width.
+                launch!(
+                    k.partials,
+                    grid(heads * PARTS, 1, threads)?,
+                    &self.meta,
+                    &self.query,
+                    &l.keys,
+                    &l.values,
+                    &mut self.norm,
+                    &mut self.qkv
+                );
+                launch!(
+                    k.merge,
+                    grid(heads, 1, threads)?,
+                    &self.norm,
+                    &self.qkv,
+                    &mut self.attention
+                );
+            } else {
+                launch!(
+                    k.scan,
+                    grid(heads, 1, threads)?,
+                    &self.meta,
+                    &self.query,
+                    &l.keys,
+                    &l.values,
+                    &mut self.attention
+                );
+            }
             l.out.apply(
                 stream,
                 n,

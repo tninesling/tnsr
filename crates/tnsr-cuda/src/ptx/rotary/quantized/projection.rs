@@ -12,10 +12,12 @@ struct Key {
 }
 
 #[derive(Default)]
-pub(super) struct Programs(BTreeMap<Key, CudaFunction>);
+pub(super) struct Programs(BTreeMap<Key, [CudaFunction; 2]>);
+
+pub(super) const TILE: usize = 8;
 
 pub(super) struct Projection {
-    kernel: CudaFunction,
+    kernels: [CudaFunction; 2],
     bytes: CudaSlice<u8>,
     bias: Option<Buffer>,
     key: Key,
@@ -46,13 +48,18 @@ impl Programs {
             residual,
         };
         if let std::collections::btree_map::Entry::Vacant(e) = self.0.entry(key) {
-            e.insert(compile(
-                stream,
-                packed::projection(m.format, m.cols, stride, offset, key.bias, residual)?,
-            )?);
+            let build = |tile| {
+                compile(
+                    stream,
+                    packed::projection_tile(
+                        m.format, m.cols, stride, offset, key.bias, residual, tile,
+                    )?,
+                )
+            };
+            e.insert([build(1)?, build(TILE)?]);
         }
         Ok(Projection {
-            kernel: self.0[&key].clone(),
+            kernels: self.0[&key].clone(),
             bytes: stream.memcpy_stod(m.data)?,
             bias: bias.map(|b| stream.memcpy_stod(b)).transpose()?,
             key,
@@ -80,14 +87,24 @@ impl Projection {
     ) -> Result<()> {
         let k = self.key;
         ensure!(
-            tokens <= CHUNK
+            (1..=CHUNK).contains(&tokens)
                 && input.len() >= tokens * k.cols
                 && output.len() >= tokens * k.stride
                 && k.residual == residual.is_some()
                 && residual.is_none_or(|x| x.len() >= tokens * k.stride),
             "invalid packed projection buffers"
         );
-        let mut launch = stream.launch_builder(&self.kernel);
+        // Only projection scratch rows can be padded. They are zero-initialized
+        // on allocation and every dot reads a single token. The following
+        // attention and cache writes launch only for live positions.
+        let groups = tokens.div_ceil(TILE);
+        let padded = groups * TILE;
+        let tiled = tokens >= TILE / 2
+            && input.len() >= padded * k.cols
+            && output.len() >= padded * k.stride
+            && residual.is_none_or(|x| x.len() >= padded * k.stride);
+        let rows = if tiled { groups } else { tokens };
+        let mut launch = stream.launch_builder(&self.kernels[usize::from(tiled)]);
         launch.arg(&self.bytes).arg(&self.bytes).arg(input);
         if let Some(b) = &self.bias {
             launch.arg(b);
@@ -100,7 +117,7 @@ impl Projection {
         // Both read-only pointers address the same checked allocation. Byte
         // instructions need no alignment, and all FP16 offsets are even.
         unsafe {
-            launch.launch(grid(self.rows, tokens, 32)?)?;
+            launch.launch(grid(self.rows, rows, 32)?)?;
         }
         Ok(())
     }

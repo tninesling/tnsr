@@ -1,6 +1,7 @@
 //! GGML K-block projections and embeddings. A warp decodes eight groups of
-//! 32 values per block. Bind the same read-only storage twice, as packed U32
-//! bytes and as F16 scales. Scale offsets are in halves, even for Q6_K's
+//! 32 values per block. Prefill reuses them across independent token rows.
+//! Bind the same read-only storage twice, as packed U32 bytes and as
+//! F16 scales. Scale offsets are in halves, even for Q6_K's
 //! 210-byte blocks, whose starts need not be aligned to a U32 boundary.
 use super::{index, math};
 use crate::tensor::{
@@ -162,53 +163,95 @@ pub fn projection(
     bias: bool,
     residual: bool,
 ) -> Result<TileIR> {
+    projection_tile(format, input, stride, offset, bias, residual, 1)
+}
+
+/// One warp per (matrix row, group of consecutive tokens). The launch
+/// must supply complete groups. Each weight is decoded once and used by
+/// all independent sums without changing any individual dot product's
+/// reduction order. No intermediate matrix or shared-memory tile is needed.
+pub fn projection_tile(
+    format: Format,
+    input: usize,
+    stride: usize,
+    offset: usize,
+    bias: bool,
+    residual: bool,
+    tokens: usize,
+) -> Result<TileIR> {
     let count = blocks(input)?;
-    crate::extent(&[stride])?;
+    ensure!(
+        matches!(tokens, 1 | 2 | 4 | 8 | 16),
+        "unsupported packed token tile"
+    );
+    crate::extent(&[stride, tokens])?;
+    crate::extent(&[input, tokens])?;
     ensure!(
         offset < stride,
         "packed projection offset exceeds output stride"
     );
     let x = Expr::BlockIdx(Dim::X);
+    // Keep the original single-token address expressions. Even multiply
+    // by one and add zero can change the PTX index optimization schedule.
     let y = Expr::BlockIdx(Dim::Y);
+    let first = if tokens == 1 { y } else { y * tokens };
+    let at = |base: &Expr, i: usize, pitch: usize| {
+        if tokens == 1 {
+            base.clone()
+        } else {
+            base.clone() + index(i * pitch)
+        }
+    };
     let mut b = ScalarBuilder::default();
-    let sum = b.var();
-    b.fold(
-        "chunk".into(),
-        index(count),
-        vec![LoopCarry {
-            var: sum,
+    let sums: Vec<_> = (0..tokens).map(|_| b.var()).collect();
+    let carries = sums
+        .iter()
+        .map(|&var| LoopCarry {
+            var,
             initial: S::Constant(0.),
-        }],
-        |b, chunk| {
-            let row = y.clone() * input + chunk.clone() * 256usize;
-            unpack(b, format, x.clone() * count + chunk, |b, col, weight| {
-                let value = b.load(global("input"), row.clone() + col);
+        })
+        .collect();
+    b.fold("chunk".into(), index(count), carries, |b, chunk| {
+        let row = first.clone() * input + chunk.clone() * 256usize;
+        unpack(b, format, x.clone() * count + chunk, |b, col, weight| {
+            let base = row.clone() + col;
+            for (i, &sum) in sums.iter().enumerate() {
+                let value = b.load(global("input"), at(&base, i, input));
                 b.set(sum, math(Add, sum, math(Mul, weight, value)));
-            });
-            Ok(())
-        },
-    )?;
-    let dot = b.warp_reduce(sum, ReduceOp::Sum);
+            }
+        });
+        Ok(())
+    })?;
+    let dots: Vec<_> = sums
+        .into_iter()
+        .map(|sum| b.warp_reduce(sum, ReduceOp::Sum))
+        .collect();
     let mut inputs = vec!["input"];
+    if bias {
+        inputs.push("bias");
+    }
+    if residual {
+        inputs.push("residual");
+    }
     b.when(
         ScalarPredicate::IndexLt {
             lhs: lane(),
             rhs: index(1),
         },
         |b| {
-            let dest = y * stride + index(offset) + x.clone();
-            let mut result = dot;
-            if bias {
-                inputs.push("bias");
-                let value = b.load(global("bias"), x);
-                result = b.value(math(Add, result, value));
+            let base = first * stride + index(offset) + x.clone();
+            let bias = bias.then(|| b.load(global("bias"), x));
+            for (i, mut result) in dots.into_iter().enumerate() {
+                let dest = at(&base, i, stride);
+                if let Some(value) = bias {
+                    result = b.value(math(Add, result, value));
+                }
+                if residual {
+                    let value = b.load(global("residual"), dest.clone());
+                    result = b.value(math(Add, result, value));
+                }
+                b.store(global("output"), dest, result);
             }
-            if residual {
-                inputs.push("residual");
-                let value = b.load(global("residual"), dest.clone());
-                result = b.value(math(Add, result, value));
-            }
-            b.store(global("output"), dest, result);
             Ok(())
         },
     )?;
@@ -249,9 +292,14 @@ mod tests {
                 assert!(projection(format, width, 768, 0, false, false).is_err());
             }
             assert!(projection(format, 256, 10, 10, false, false).is_err());
+            for tile in [0, 3, usize::MAX] {
+                assert!(projection_tile(format, 256, 256, 0, false, false, tile).is_err());
+            }
             for mut ir in [
                 embedding(format, 3584)?,
                 projection(format, 3584, 4608, 4096, true, false)?,
+                projection_tile(format, 3584, 4608, 4096, true, false, 8)?,
+                projection_tile(format, 18944, 3584, 0, false, true, 8)?,
                 projection(format, 18944, 3584, 0, false, true)?,
                 projection(format, 3584, 152064, 0, false, false)?,
             ] {

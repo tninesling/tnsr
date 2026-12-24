@@ -2,9 +2,11 @@
 //! This crate handles host state. Device storage belongs to the backend.
 pub mod memory;
 pub mod mixed;
+pub mod muon;
 pub mod optimizer;
 pub mod resident;
 
 pub use mixed::{MixedInfo, MixedOptions, MixedTransfers, TrainingPatterns};
+pub use muon::MuonConfig;
 pub use optimizer::{Adam, SGD};
 pub use resident::{AdamGroup, AdamMoments, ResidentStep};

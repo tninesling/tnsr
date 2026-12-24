@@ -189,6 +189,18 @@ impl Decoder {
         self.model.parameters()
     }
 
+    /// Hidden projection matrices for Muon, once per physical parameter.
+    ///
+    /// Packed QKV stays together, even under grouped-query attention. The tied
+    /// vocabulary and all normalization vectors stay on the fallback optimizer.
+    pub fn muon_parameter_ids(&self) -> Vec<usize> {
+        self.parameters()
+            .iter()
+            .filter(|(name, p)| name.starts_with("layer.") && p.parameter.shape().len() == 2)
+            .map(|(_, p)| p.parameter.id())
+            .collect()
+    }
+
     pub fn forward(&self, tokens: IndexTensor, precision: ValueDType) -> Result<Tensor> {
         let &[_, sequence] = tokens.shape().as_slice() else {
             anyhow::bail!("expected [batch, sequence] tokens")

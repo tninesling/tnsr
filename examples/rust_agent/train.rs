@@ -4,6 +4,7 @@ use super::{
     dataset::{Dataset, Row, split_hash},
     load,
     metrics::Metrics,
+    optimizer::OptimizerArgs,
 };
 use anyhow::{Result, ensure};
 use clap::Args;
@@ -12,10 +13,7 @@ use std::{collections::HashMap, fs, io::Write, path::PathBuf, time::Instant};
 use tnsr::{
     graph::{GradientOptions, TensorGraph},
     nn::RotaryDecoderConfig,
-    ptx::{
-        mixed::MixedOptions,
-        resident::{AdamGroup, ResidentAdam},
-    },
+    ptx::{mixed::MixedOptions, resident::ResidentAdam},
     tensor::{IndexTensor, TensorExpr, ValueDType},
     tile::MatMulPrecision,
 };
@@ -32,7 +30,9 @@ pub struct Options {
     rows_per_update: usize,
     #[arg(long, default_value_t = 42)]
     seed: u64,
-    /// Peak learning rate for both AdamW parameter groups.
+    #[command(flatten)]
+    optimizer: OptimizerArgs,
+    /// Peak learning rate shared by matrix and vector groups.
     #[arg(long, default_value_t = DEFAULT_PEAK)]
     peak_lr: f32,
     /// Warmup and cosine horizon in supervised targets, defaults to the training split.
@@ -134,6 +134,7 @@ impl Schedule {
 }
 
 pub fn run(args: Options) -> Result<()> {
+    let optimizer = args.optimizer.settings(args.checkpoint_ffn)?;
     let stop_at_deadline = !args.checkpoint_seconds.is_empty();
     let milestones = if stop_at_deadline {
         &args.checkpoint_seconds
@@ -180,29 +181,22 @@ pub fn run(args: Options) -> Result<()> {
         }
     };
     let schedule = Schedule::new(args.peak_lr, args.schedule_targets, data.train_targets())?;
-    let mut optimizer = json!({
-        "name":"AdamW", "beta1":0.9, "beta2":0.95, "epsilon":1e-8, "clip":1.0,
-        "groups":{"matrix":0.1,"vector":0.0},
-    });
     let config = tnsr_lm::ModelConfig {
         base: config,
         attention: args.attention,
     };
     config.parameter_count()?;
-    if args.checkpoint_ffn {
-        optimizer["checkpoint_ffn"] = json!(true);
-    }
     let mut rows = data.iter("train");
     let (mut state, model) = if let Some(path) = &args.resume {
         let (mut st, model) = load(path)?;
         Schedule::normalize_saved_peak(&mut st.schedule);
+        optimizer.check_resume(&mut st.optimizer)?;
         ensure!(
             st.dataset_sha256 == data.digest
                 && st.tokenizer_sha256 == data.tokenizer_sha256
                 && st.sequence == s
                 && st.seed == args.seed
                 && st.rows_per_update == args.rows_per_update
-                && st.optimizer == optimizer
                 && st.schedule == schedule.metadata()
                 && to_value(model.config())? == to_value(config)?
                 && st.step.checked_mul(st.rows_per_update) == Some(st.next_row)
@@ -249,7 +243,7 @@ pub fn run(args: Options) -> Result<()> {
                 next_row: 0,
                 rows_per_update: args.rows_per_update,
                 schedule: schedule.metadata(),
-                optimizer,
+                optimizer: optimizer.metadata(),
             },
             model,
         )
@@ -320,25 +314,7 @@ pub fn run(args: Options) -> Result<()> {
     } else {
         graph
     };
-    let mut adam = ResidentAdam::new_adamw_with_graph_replay(
-        model
-            .parameters()
-            .iter()
-            .map(|(_, p)| {
-                (
-                    p.parameter.clone(),
-                    usize::from(p.parameter.shape().len() == 1),
-                )
-            })
-            .collect(),
-        [0.1, 0.]
-            .map(|weight_decay| AdamGroup {
-                weight_decay,
-                beta2: 0.95,
-                ..AdamGroup::new(schedule.peak)
-            })
-            .to_vec(),
-    )?;
+    let mut adam = optimizer.create(&model, schedule.peak)?;
     adam.set_update_batch_size(8)?;
     if let Some(path) = &args.resume {
         restore(path, state.step, &model, &mut adam)?;

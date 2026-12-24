@@ -1,0 +1,217 @@
+//! Training policy for the decoder. The same settings govern construction and resume.
+use anyhow::{Result, ensure};
+use clap::{Args, ValueEnum};
+use serde_json::{Value, json};
+use tnsr::training::MuonConfig;
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Optimizer {
+    Adamw,
+    Muon,
+}
+
+#[derive(Args)]
+pub struct OptimizerArgs {
+    /// Muon updates hidden block matrices. The tied vocabulary and norms keep AdamW.
+    #[arg(long, value_enum, default_value = "adamw")]
+    optimizer: Optimizer,
+    /// Scale the shape-adjusted Muon update only (default 1.0).
+    #[arg(long)]
+    muon_lr_scale: Option<f32>,
+    /// Nesterov momentum coefficient for Muon (default 0.95).
+    #[arg(long)]
+    muon_momentum: Option<f32>,
+    /// Quintic Newton-Schulz iterations per Muon update (default 5).
+    #[arg(long)]
+    muon_steps: Option<usize>,
+}
+
+pub struct Settings {
+    muon: Option<MuonConfig>,
+    checkpoint_ffn: bool,
+}
+
+impl OptimizerArgs {
+    pub fn settings(&self, checkpoint_ffn: bool) -> Result<Settings> {
+        let muon = match self.optimizer {
+            Optimizer::Adamw => {
+                ensure!(
+                    self.muon_steps.is_none()
+                        && self.muon_momentum.is_none()
+                        && self.muon_lr_scale.is_none(),
+                    "Muon options require --optimizer muon"
+                );
+                None
+            }
+            Optimizer::Muon => {
+                let defaults = MuonConfig::default();
+                let config = MuonConfig {
+                    momentum: self.muon_momentum.unwrap_or(defaults.momentum),
+                    steps: self.muon_steps.unwrap_or(defaults.steps),
+                    lr_scale: self.muon_lr_scale.unwrap_or(defaults.lr_scale),
+                };
+                config.validate()?;
+                Some(config)
+            }
+        };
+        Ok(Settings {
+            muon,
+            checkpoint_ffn,
+        })
+    }
+}
+
+impl Settings {
+    pub fn metadata(&self) -> Value {
+        // Preserve the original AdamW checkpoint schema, including the f64 literals.
+        let mut meta = json!({
+            "name":"AdamW", "beta1":0.9, "beta2":0.95, "epsilon":1e-8, "clip":1.0,
+            "groups":{"matrix":0.1,"vector":0.0},
+        });
+        if let Some(config) = self.muon {
+            meta["name"] = json!("Muon");
+            meta["muon"] = json!(config);
+            meta["muon"]["variant"] = json!("nesterov_quintic_v1");
+            meta["muon"]["routing"] = json!("decoder_matrices_v1");
+        }
+        if self.checkpoint_ffn {
+            meta["checkpoint_ffn"] = json!(true);
+        }
+        meta
+    }
+
+    pub fn check_resume(&self, saved: &mut Value) -> Result<()> {
+        // As with the schedule peak, parse back at optimizer precision before
+        // comparing. This still rejects a change of one f32 ULP.
+        if let Some(muon) = saved.get_mut("muon") {
+            for key in ["momentum", "lr_scale"] {
+                if let Some(field) = muon.get_mut(key)
+                    && let Some(value) = field.as_f64()
+                {
+                    *field = json!(value as f32);
+                }
+            }
+        }
+        ensure!(*saved == self.metadata(), "resume optimizer mismatch");
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    pub fn create(
+        &self,
+        model: &tnsr_lm::Decoder,
+        peak: f32,
+    ) -> Result<tnsr::training::ResidentAdam> {
+        use tnsr::training::{AdamGroup, ResidentAdam};
+
+        let params = model
+            .parameters()
+            .iter()
+            .map(|(_, p)| {
+                (
+                    p.parameter.clone(),
+                    usize::from(p.parameter.shape().len() == 1),
+                )
+            })
+            .collect();
+        let groups = [0.1, 0.]
+            .map(|weight_decay| AdamGroup {
+                weight_decay,
+                beta2: 0.95,
+                ..AdamGroup::new(peak)
+            })
+            .to_vec();
+        match self.muon {
+            Some(config) => ResidentAdam::new_muon_with_graph_replay(
+                params,
+                groups,
+                model.muon_parameter_ids(),
+                config,
+            ),
+            None => ResidentAdam::new_adamw_with_graph_replay(params, groups),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct Command {
+        #[command(flatten)]
+        args: OptimizerArgs,
+    }
+
+    fn parse(args: &[&str]) -> Result<Settings> {
+        Command::try_parse_from(["train"].into_iter().chain(args.iter().copied()))?
+            .args
+            .settings(false)
+    }
+
+    #[test]
+    fn default_is_legacy_adamw() -> Result<()> {
+        let legacy = json!({
+            "name":"AdamW", "beta1":0.9, "beta2":0.95, "epsilon":1e-8, "clip":1.0,
+            "groups":{"matrix":0.1,"vector":0.0},
+        });
+        assert_eq!(parse(&[])?.metadata(), legacy);
+        parse(&["--optimizer", "adamw"])?.check_resume(&mut legacy.clone())?;
+        assert!(
+            parse(&["--optimizer", "muon"])?
+                .check_resume(&mut legacy.clone())
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn muon_settings_are_validated() -> Result<()> {
+        let settings = parse(&["--optimizer", "muon"])?;
+        assert_eq!(settings.muon, Some(MuonConfig::default()));
+        for (key, value) in [
+            ("--muon-momentum", "1"),
+            ("--muon-steps", "0"),
+            ("--muon-steps", "17"),
+            ("--muon-lr-scale", "0"),
+            ("--muon-lr-scale", "NaN"),
+        ] {
+            assert!(parse(&["--optimizer", "muon", key, value]).is_err());
+            assert!(parse(&[key, "1"]).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resume_locks_muon_and_adamw_settings() -> Result<()> {
+        let settings = parse(&[
+            "--optimizer",
+            "muon",
+            "--muon-lr-scale",
+            "1.1",
+            "--muon-momentum",
+            "0.83",
+            "--muon-steps",
+            "4",
+        ])?;
+        let mut saved: Value =
+            serde_json::from_slice(&serde_json::to_vec_pretty(&settings.metadata())?)?;
+        settings.check_resume(&mut saved)?;
+        assert!(parse(&[])?.check_resume(&mut saved).is_err());
+        for (key, value) in [
+            ("lr_scale", json!(1.1_f32.next_up())),
+            ("momentum", json!(0.83_f32.next_up())),
+            ("steps", json!(5)),
+            ("routing", json!("all_matrices")),
+            ("variant", json!("other")),
+        ] {
+            let mut changed = saved.clone();
+            changed["muon"][key] = value;
+            assert!(settings.check_resume(&mut changed).is_err());
+        }
+        saved["beta2"] = json!(0.99);
+        assert!(settings.check_resume(&mut saved).is_err());
+        Ok(())
+    }
+}

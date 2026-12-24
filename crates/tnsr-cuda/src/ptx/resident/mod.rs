@@ -1,4 +1,4 @@
-//! CUDA-resident f32 parameters, accumulated gradients and grouped Adam state.
+//! CUDA-resident f32 parameters, accumulated gradients and grouped Adam and Muon state.
 mod batch;
 mod small_accumulation_norm;
 pub use small_accumulation_norm::SmallAccumulationNormBatchStatus;
@@ -12,6 +12,9 @@ mod direct;
 mod kernels;
 mod launch;
 mod mixed;
+mod muon;
+#[cfg(test)]
+mod muon_tests;
 mod norm_partials;
 mod reduction;
 mod staging;
@@ -30,6 +33,7 @@ use reduction::Reduction;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
+use tnsr_training::MuonConfig;
 pub use tnsr_training::resident::{AdamGroup, AdamMoments, ResidentStep};
 pub use vector_adam::{VectorBf16FirstAdamResources, VectorBf16FirstAdamStatus};
 
@@ -53,6 +57,7 @@ type AccumulationKey = (bool, bool, Vec<(VirtualTensor, Shape)>);
 struct ResidentParameter {
     id: usize,
     storage: Arc<ParameterStorage<f32>>,
+    muon_shape: Option<(usize, usize)>,
     revision: u64,
     weight: Arc<CudaSlice<f32>>,
     staged_weight: Option<CudaSlice<f32>>,
@@ -82,6 +87,7 @@ pub struct ResidentAdam {
     gradients: Arc<CudaSlice<f32>>,
     moment: CudaSlice<f32>,
     variance: CudaSlice<f32>,
+    muon: Option<(MuonConfig, muon::MuonWorkspace)>,
     staging: staging::Staging,
     padded_len: usize,
     norm: Reduction,
@@ -157,7 +163,28 @@ impl ResidentAdam {
         parameters: Vec<(Parameter<f32>, usize)>,
         groups: Vec<AdamGroup>,
     ) -> Result<Self> {
-        Self::initialize_with_decay(parameters, groups, true, true)
+        Self::initialize_with_decay(parameters, groups, true, true, None)
+    }
+
+    /// Use Muon on selected matrices and AdamW elsewhere. IDs identify whole
+    /// parameters, including any tied aliases. Both policies share the gradient
+    /// norm, clipping factor, and atomic publication after the health check.
+    pub fn new_muon_with_graph_replay(
+        parameters: Vec<(Parameter<f32>, usize)>,
+        groups: Vec<AdamGroup>,
+        muon_ids: Vec<usize>,
+        config: MuonConfig,
+    ) -> Result<Self> {
+        config.validate()?;
+        ensure!(!muon_ids.is_empty(), "Muon requires at least one matrix");
+        Self::initialize_with_decay(parameters, groups, true, true, Some((config, &muon_ids)))
+    }
+
+    /// Whether this parameter has a single velocity instead of Adam moments.
+    pub fn is_muon(&self, id: usize) -> bool {
+        self.parameters
+            .iter()
+            .any(|p| p.id == id && p.muon_shape.is_some())
     }
 
     fn initialize(
@@ -165,7 +192,7 @@ impl ResidentAdam {
         groups: Vec<AdamGroup>,
         replay: bool,
     ) -> Result<Self> {
-        Self::initialize_with_decay(parameters, groups, replay, false)
+        Self::initialize_with_decay(parameters, groups, replay, false, None)
     }
 
     fn initialize_with_decay(
@@ -173,12 +200,14 @@ impl ResidentAdam {
         groups: Vec<AdamGroup>,
         replay: bool,
         decoupled_decay: bool,
+        policy: Option<(MuonConfig, &[usize])>,
     ) -> Result<Self> {
-        let layout = tnsr_training::resident::ResidentLayout::new(
+        let (layout, variance_len) = tnsr_training::resident::ResidentLayout::with_muon(
             parameters,
             &groups,
             kernels::HEALTH_GROUP_SIZE,
             1024,
+            policy.map_or(&[][..], |(_, ids)| ids),
         )?;
         let padded_len = layout.padded_len;
         let health_len = layout.health_len;
@@ -226,7 +255,16 @@ impl ResidentAdam {
                 "nonfinite initial parameter"
             );
             let weight = Arc::new(stream.memcpy_stod(host.as_slice())?);
+            let muon_shape = if slot.range.start >= variance_len {
+                let [rows, cols] = slot.parameter.shape().as_slice() else {
+                    anyhow::bail!("Muon matrix shape changed");
+                };
+                Some((*rows, *cols))
+            } else {
+                None
+            };
             resident.push(ResidentParameter {
+                muon_shape,
                 id,
                 storage: storage.clone(),
                 revision: host.revision(),
@@ -244,11 +282,24 @@ impl ResidentAdam {
         }
         let gradients = Arc::new(stream.alloc_zeros(padded_len)?);
         let moment = stream.alloc_zeros(padded_len)?;
-        let variance = stream.alloc_zeros(padded_len)?;
+        let muon = if let Some((config, _)) = policy {
+            let shapes: Vec<_> = resident.iter().filter_map(|p| p.muon_shape).collect();
+            Some((config, muon::MuonWorkspace::new(stream.clone(), &shapes)?))
+        } else {
+            None
+        };
+        // CUDA allocations must be nonempty, even for an all-Muon selection.
+        let variance = stream.alloc_zeros(variance_len.max(1))?;
         let norm = Reduction::new(stream.clone(), stream_gate.clone(), padded_len, true)?;
         let health = Reduction::new(stream.clone(), stream_gate.clone(), health_len, false)?;
         let update_kernels = kernels::Kernels::compile(&device, ir)?;
-        let staging = staging::Staging::new(&stream, padded_len, health_len, groups.len())?;
+        let staging = staging::Staging::new(
+            &stream,
+            padded_len,
+            variance.len(),
+            health_len,
+            groups.len(),
+        )?;
         Ok(Self {
             borrowed_bf16: borrowed_bf16::BorrowState::default(),
             vector_bf16_first_adam: vector_adam::State::default(),
@@ -265,6 +316,7 @@ impl ResidentAdam {
             gradients,
             moment,
             variance,
+            muon,
             staging,
             padded_len,
             norm,
@@ -623,7 +675,7 @@ impl ResidentAdam {
         Ok(())
     }
 
-    /// Clip the global gradient norm and apply one grouped Adam update. A scalar
+    /// Clip the global gradient norm and apply one grouped optimizer update. A scalar
     /// finite check validates staged weights/moments before publishing any update.
     pub fn step(&mut self, max_grad_norm: f32) -> Result<ResidentStep> {
         self.borrowed_bf16.invalidate();
@@ -734,18 +786,39 @@ impl ResidentAdam {
                 }
                 continue;
             }
-            self.kernel_launches += 1;
             let len = parameter.range.len();
             let g = self.gradients.slice(parameter.range.clone());
             let m = self.moment.slice(parameter.range.clone());
-            let v = self.variance.slice(parameter.range.clone());
             let mut nm = next_m.slice_mut(parameter.range.clone());
-            let mut nv = next_v.slice_mut(parameter.range.clone());
             let mut status = health.slice_mut(parameter.health_range.clone());
             let weight = parameter
                 .staged_weight
                 .as_mut()
                 .context("resident weight staging absent")?;
+            if let Some((rows, cols)) = parameter.muon_shape {
+                let (policy, workspace) = self.muon.as_mut().context("missing Muon workspace")?;
+                let group = &self.groups[parameter.group];
+                self.kernel_launches += workspace.update(
+                    rows,
+                    cols,
+                    &g,
+                    &m,
+                    parameter.weight.as_ref(),
+                    &mut nm,
+                    weight,
+                    &mut status,
+                    scale,
+                    policy.momentum,
+                    policy.steps,
+                    group.learning_rate,
+                    group.weight_decay,
+                    policy.update_scale(rows, cols),
+                )?;
+                continue;
+            }
+            self.kernel_launches += 1;
+            let v = self.variance.slice(parameter.range.clone());
+            let mut nv = next_v.slice_mut(parameter.range.clone());
             let config = launch::standalone_adam(len, self.adam_256_threads)?;
             let source = borrowed_sources
                 .and_then(|v| v.get(index))
@@ -1009,12 +1082,19 @@ impl ResidentAdam {
             !self.active && self.timestep == 0,
             "restore requires a fresh Adam owner"
         );
-        let AdamMoments { first, second } = AdamMoments::pack(
+        let variance_len = if self.parameters.iter().all(|p| p.muon_shape.is_some()) {
+            0
+        } else {
+            self.variance.len()
+        };
+        let AdamMoments { first, mut second } = AdamMoments::pack_with_variance(
             timestep,
             moments,
             self.parameters.iter().map(|p| (p.id, p.range.clone())),
             self.padded_len,
+            variance_len,
         )?;
+        second.resize(self.variance.len(), 0.);
         // Publish only after both transfers succeed.
         let first = self.stream.memcpy_stod(&first)?;
         let second = self.stream.memcpy_stod(&second)?;
@@ -1027,7 +1107,7 @@ impl ResidentAdam {
     /// Explicit diagnostic moment readback, keyed by shared parameter identity.
     pub fn moments(&self) -> Result<HashMap<usize, AdamMoments>> {
         let mut m = vec![0.0; self.padded_len];
-        let mut v = vec![0.0; self.padded_len];
+        let mut v = vec![0.0; self.variance.len()];
         let stream = self.stream.clone();
         stream.memcpy_dtoh(&self.moment, &mut m)?;
         stream.memcpy_dtoh(&self.variance, &mut v)?;
@@ -1039,7 +1119,11 @@ impl ResidentAdam {
                     p.id,
                     AdamMoments {
                         first: m[p.range.clone()].to_vec(),
-                        second: v[p.range.clone()].to_vec(),
+                        second: if p.muon_shape.is_some() {
+                            Vec::new()
+                        } else {
+                            v[p.range.clone()].to_vec()
+                        },
                     },
                 )
             })

@@ -37,7 +37,9 @@ impl Updates {
                 .parameters
                 .iter()
                 .enumerate()
-                .filter(|(_, p)| p.group == group && p.range.len() <= 4096)
+                .filter(|(_, p)| {
+                    p.muon_shape.is_none() && p.group == group && p.range.len() <= 4096
+                })
                 .map(|(i, _)| i)
                 .collect();
             indices.sort_by_key(|&i| owner.parameters[i].range.len());
@@ -63,7 +65,7 @@ impl Updates {
                     .context("empty resident update batch")?;
                 ir.push(kernels::adam_batch_with_decay(
                     &descriptors,
-                    owner.padded_len,
+                    owner.variance.len(),
                     owner.staging.health.len(),
                     owner.decoupled_decay,
                 )?);

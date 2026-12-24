@@ -8,6 +8,8 @@ All SHA-256 values are lowercase hex over exact file bytes. Fail on
 incompatible versions, changed digests, invalid IDs and inconsistent shapes.
 The synthetic [fixtures](fixtures/) exercise interchange without any private data.
 
+See the [126M Muon pilot](muon/README.md) for the optimizer comparison and GPU checks.
+
 ## Splits and provenance
 
 [router-split.json](router-split.json) pins first-parent Git history.

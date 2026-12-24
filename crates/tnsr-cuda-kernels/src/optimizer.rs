@@ -1,4 +1,5 @@
 //! Tile IR for gradient accumulation, Adam and AdamW.
+pub mod muon;
 use crate::tile::ir::MatrixLayout;
 use crate::tile::{
     Block, DType, Dim, Expr, RegionInput, RegionValue, ScalarExpr, ScalarMemory, ScalarPredicate,

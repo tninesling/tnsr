@@ -54,7 +54,8 @@ pub struct ResidentStep {
     pub kernel_launches: usize,
 }
 
-/// Explicitly downloaded first and second Adam moments.
+/// Explicitly downloaded Adam moments. For a Muon matrix `first` is its
+/// velocity and `second` is empty.
 #[derive(Debug, PartialEq)]
 pub struct AdamMoments {
     pub first: Vec<f32>,

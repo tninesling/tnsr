@@ -93,6 +93,34 @@ fn logical_depth_and_invalid_settings() -> Result<()> {
 }
 
 #[test]
+fn muon_routes_each_physical_projection_once() -> Result<()> {
+    let cfg = ModelConfig {
+        base: RotaryDecoderConfig {
+            layer_loop: Some(LayerLoop {
+                start: 1,
+                end: 2,
+                repeats: 3,
+            }),
+            ..tiny()
+        },
+        attention: Attention {
+            kv_heads: Some(2),
+            ..Attention::default()
+        },
+    };
+    let model = Decoder::new(cfg, 42)?;
+    let ids = model.muon_parameter_ids();
+    assert_eq!(ids.len(), cfg.layers * 5);
+    for (name, p) in model.parameters().iter() {
+        let projection = ["qkv", "out", "up", "gate", "down"]
+            .iter()
+            .any(|part| name.ends_with(&format!(".{part}.weight")));
+        assert_eq!(ids.contains(&p.parameter.id()), projection, "{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn band_includes_current_and_excludes_future() -> Result<()> {
     let cfg = ModelConfig {
         base: tiny(),

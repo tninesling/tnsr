@@ -1,11 +1,13 @@
 //! Offline interchange check, bounded CUDA training and reference generation.
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", test))]
 mod checkpoint;
 mod dataset;
 mod generate;
 mod grpo;
 #[cfg(feature = "cuda")]
 mod metrics;
+#[cfg(any(feature = "cuda", test))]
+mod optimizer;
 use tnsr_lm::{Decoder as RotaryDecoder, Preset};
 #[cfg(feature = "cuda")]
 mod train;

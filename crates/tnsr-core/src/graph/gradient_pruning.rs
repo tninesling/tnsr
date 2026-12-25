@@ -1,6 +1,6 @@
 //! Retain the original forward graph and only the generated derivatives needed
 //! by parameter-gradient roots. Frozen input/constant gradients are not outputs.
-use super::{NodeIndex, TensorGraphNode};
+use super::{MatMulVjp, NodeIndex, TensorGraphNode};
 use petgraph::{Direction, Graph};
 use std::collections::{HashMap, HashSet};
 
@@ -9,6 +9,7 @@ pub(super) fn retain_parameter_gradients<D>(
     forward_nodes: usize,
     parameter_gradients: &mut HashMap<usize, NodeIndex>,
     gradient_nodes: &mut HashSet<NodeIndex>,
+    matmul_vjps: &mut Vec<MatMulVjp>,
 ) -> Graph<TensorGraphNode<D>, usize> {
     let mut needed = HashSet::new();
     let mut stack: Vec<_> = parameter_gradients.values().copied().collect();
@@ -40,6 +41,14 @@ pub(super) fn retain_parameter_gradients<D>(
         .filter(|node| keep[node.index()])
         .map(|node| remap[node.index()])
         .collect();
+    // The primal operands are all in the preserved forward prefix.
+    let retained = |n: NodeIndex| keep[n.index()].then_some(remap[n.index()]);
+    matmul_vjps.retain_mut(|vjp| {
+        vjp.lhs_gradient = vjp.lhs_gradient.and_then(retained);
+        vjp.rhs_gradient = vjp.rhs_gradient.and_then(retained);
+        vjp.output_gradient = remap[vjp.output_gradient.index()];
+        vjp.lhs_gradient.is_some() || vjp.rhs_gradient.is_some()
+    });
     graph.filter_map_owned(
         |node, value| keep[node.index()].then_some(value),
         |_, edge| Some(edge),

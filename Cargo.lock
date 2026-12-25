@@ -2376,6 +2376,7 @@ dependencies = [
  "anyhow",
  "num-traits",
  "serde",
+ "serde_json",
  "tnsr-core",
  "tnsr-tile",
 ]

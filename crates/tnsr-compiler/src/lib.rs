@@ -8,6 +8,7 @@ use tnsr_tile::tile;
 
 mod plan;
 pub use plan::*;
+pub mod fp8;
 pub mod fusion_cost;
 mod lowering;
 mod pointwise;

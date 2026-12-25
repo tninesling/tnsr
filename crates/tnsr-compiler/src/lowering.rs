@@ -1,11 +1,12 @@
 //! Lower the selected physical steps to Tile IR before backend code generation.
 use crate::{
     ExecutionPlan, PlanAction,
-    graph::{NodeIndex, TensorGraph},
-    tile::{DType, TileDType, TileGraph},
+    graph::{NodeIndex, TensorGraph, TensorGraphNode},
+    tile::{DType, TileDType, TileGraph, TileIR},
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use std::collections::HashMap;
+use tnsr_core::quantization::WeightFormat;
 
 impl ExecutionPlan {
     /// Lower the original graph using this plan's schedules and homogeneous storage.
@@ -24,8 +25,40 @@ impl ExecutionPlan {
         supports_tf32: bool,
         storage: &HashMap<NodeIndex, DType>,
     ) -> Result<TileGraph> {
-        let mut tile_graph =
-            TileGraph::from_with_matmul_schedules(graph, supports_tf32, self.matmul_schedules());
+        self.lower_with_quantizer(graph, supports_tf32, storage, |_, _| {
+            anyhow::bail!("backend has no weight fake quantization kernel")
+        })
+    }
+
+    /// A fake quantizer consumes a complete matrix of contiguous FP32 master
+    /// weights. Preserve the rounding boundary during backend-specific lowering.
+    pub fn lower_with_quantizer<D: TileDType, G>(
+        &self,
+        graph: &TensorGraph<D, G>,
+        supports_tf32: bool,
+        storage: &HashMap<NodeIndex, DType>,
+        quantize: impl Fn(&[usize], WeightFormat) -> Result<TileIR>,
+    ) -> Result<TileGraph> {
+        let mut kernels = HashMap::new();
+        for node in graph.graph.node_indices() {
+            if let TensorGraphNode::FakeQuantize { shape, format } = &graph[node] {
+                let inputs = graph.inputs(node);
+                ensure!(
+                    D::TILE_DTYPE == DType::F32
+                        && inputs.len() == 1
+                        && graph[inputs[0]].shape() == shape
+                        && !matches!(graph[inputs[0]], TensorGraphNode::IndexSource { .. }),
+                    "fake quantization needs one FP32 matrix of matching shape"
+                );
+                kernels.insert(node, quantize(shape, *format)?);
+            }
+        }
+        let mut tile_graph = TileGraph::from_with_scheduled_kernels(
+            graph,
+            supports_tf32,
+            self.matmul_schedules(),
+            kernels,
+        );
         tile_graph.add_fusion_regions(self.regions())?;
         tile_graph.add_reduction_regions(self.reduction_regions())?;
         tile_graph.add_matmul_regions(self.matmul_regions())?;
@@ -75,6 +108,15 @@ impl ExecutionPlan {
                         }
                     }
                     continue;
+                }
+                if matches!(graph[step.node], TensorGraphNode::FakeQuantize { .. }) {
+                    ensure!(
+                        step.inputs
+                            .iter()
+                            .chain(&step.outputs)
+                            .all(|node| dtypes.get(node).is_none_or(|dtype| *dtype == DType::F32)),
+                        "fake quantization requires FP32 storage"
+                    );
                 }
                 let ir = match step.action {
                     PlanAction::Kernel => tile_graph.graph.node_weight_mut(step.node),

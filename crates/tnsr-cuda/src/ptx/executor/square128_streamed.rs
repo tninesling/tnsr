@@ -12,7 +12,7 @@ impl<D: CudaDType> PtxExecutor<D> {
             self.experimental_kernel_options.column_reduction_policy,
             self.target.matmul_resources.shared_bytes_per_block,
         );
-        let mut tile_graph = execution_plan.as_plan().lower_with_storage(
+        let mut tile_graph = execution_plan.as_plan().lower_with_quantizer(
             graph,
             self.target.supports_tf32()
                 && matches!(
@@ -20,6 +20,7 @@ impl<D: CudaDType> PtxExecutor<D> {
                     crate::tile::MatMulPrecision::AllowTf32 | crate::tile::MatMulPrecision::Tf32x3
                 ),
             storage,
+            tnsr_cuda_kernels::quantization::fake_quantize,
         )?;
         if self.reduction_mode != PtxReductionMode::Strict {
             tile_graph.schedule_conv_weight_reductions();

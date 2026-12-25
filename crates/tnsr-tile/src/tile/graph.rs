@@ -118,6 +118,17 @@ impl TileGraph {
         supports_tf32: bool,
         schedules: &HashMap<NodeIndex, MatMulSchedule>,
     ) -> Self {
+        Self::from_with_scheduled_kernels(tensor_graph, supports_tf32, schedules, HashMap::new())
+    }
+
+    /// Backend-provided kernels replace individual operations before physical
+    /// parameter storage is assigned. Graph indices and edge slots stay intact.
+    pub fn from_with_scheduled_kernels<D: TileDType, G>(
+        tensor_graph: &TensorGraph<D, G>,
+        supports_tf32: bool,
+        schedules: &HashMap<NodeIndex, MatMulSchedule>,
+        mut kernels: HashMap<NodeIndex, TileIR>,
+    ) -> Self {
         // Pre-compute input shapes for MatMul, BroadcastAxis, ReduceAxis, and Transpose nodes
         let mut op_input_shapes: HashMap<NodeIndex, Vec<Vec<usize>>> = HashMap::new();
         for idx in tensor_graph.graph.node_indices() {
@@ -152,6 +163,11 @@ impl TileGraph {
         Self {
             graph: tensor_graph.graph.map(
                 |idx, node| {
+                    if !kernels.is_empty()
+                        && let Some(ir) = kernels.remove(&idx)
+                    {
+                        return ir;
+                    }
                     let shape = node.shape().clone();
                     // Get input shapes for operations that need them
                     let input_shapes = op_input_shapes
@@ -322,7 +338,7 @@ impl TileGraph {
     ) -> TileIR {
         match node {
             TensorGraphNode::FakeQuantize { .. } => {
-                unreachable!("weight fake quantization requires CPU execution")
+                unreachable!("fake quantization needs a scheduled backend kernel")
             }
             TensorGraphNode::Linear { .. } | TensorGraphNode::Cast { .. } => {
                 panic!("mixed casts require MixedExecutor")

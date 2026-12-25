@@ -295,13 +295,6 @@ impl MixedExecutor {
     ) -> Result<Self> {
         ensure!(!graph.is_empty(), "mixed graph is empty");
         ensure!(
-            !graph
-                .graph
-                .node_weights()
-                .any(|n| matches!(n, TensorGraphNode::FakeQuantize { .. })),
-            "weight fake quantization requires CPU execution"
-        );
-        ensure!(
             !(options.online_attention_pair_numerical_screen
                 && options.attention_training_forward_fusion),
             "online numerical screen and checkpoint-preserving attention forward fusion are mutually exclusive"
@@ -1914,6 +1907,10 @@ fn is_view(n: &TensorGraphNode<f32>) -> bool {
 
 fn typed_node<D>(n: &TensorGraphNode<f32>) -> Result<TensorGraphNode<D>> {
     Ok(match n {
+        TensorGraphNode::FakeQuantize { format, shape } => TensorGraphNode::FakeQuantize {
+            format: *format,
+            shape: shape.clone(),
+        },
         TensorGraphNode::Embedding { shape } => TensorGraphNode::Embedding {
             shape: shape.clone(),
         },

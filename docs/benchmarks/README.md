@@ -5,7 +5,8 @@ JSON, and small audit/provenance manifests. The current training comparison is
 summarized in [transformer-training-scorecard.json](transformer-training-scorecard.json)
 and explained in [the parity report](../transformer-training-parity.md).
 
-For inference, see the [Qwen CUDA and llama.cpp trials](../qwen-throughput.md)
+For inference, see the [Qwen CUDA and llama.cpp trials](../qwen-throughput.md),
+[native Rust LM quantization](../native-quantization.md)
 and the [SmolLM2 FP32 and Q8_0 comparison](../quantization-comparison.md).
 
 Large captures are intentionally excluded from Git: full raw performance/parity

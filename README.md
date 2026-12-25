@@ -114,6 +114,9 @@ target/release/tnsr-hf generate /path/to/qwen.gguf 'What is 2+2?' --cuda
 target/release/tnsr-serve --model /path/to/qwen.gguf --id coder --cuda
 ```
 
+For native Rust LM and GRPO checkpoints, [post-training quantization](docs/native-quantization.md)
+exports a standalone Q8_0 or Q4_0 CPU model while preserving the training bundle.
+
 See the [model qualification results](docs/local-model-qualification.md)
 for supported inputs and GPU memory requirements. The
 [Safetensors migration guide](docs/safetensors-migration.md) covers

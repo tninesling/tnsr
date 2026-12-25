@@ -1,0 +1,352 @@
+{
+  "source": {
+    "descriptor_sha256": "e5e827bd4c728f8cd8729ed613afae08eed5066b7a4b8f154370050295f2af44",
+    "model_sha256": "67472240f33d6a44dd584e70289db9e06b4e4568fdb50e4f22fdb51559ab0672"
+  },
+  "step": 149,
+  "tokenizer_sha256": "323bb04afec6ca7e50df9045926a39aabd6fcca546d01a714b2e05a81434eee1",
+  "gguf_version": "0.19.0",
+  "results": [
+    {
+      "model": "f32.gguf",
+      "bytes": 503599008,
+      "trials": [
+        {
+          "prompt": "fn main() {\n    ",
+          "generated": [
+            283,
+            283,
+            283,
+            283
+          ],
+          "top1_match": true,
+          "greedy_match": true,
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "kl_nats": 0.0
+        },
+        {
+          "prompt": "pub fn add(a: usize, b: usize) -> usize {\n    ",
+          "generated": [
+            283,
+            283,
+            283,
+            283
+          ],
+          "top1_match": true,
+          "greedy_match": true,
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "kl_nats": 0.0
+        },
+        {
+          "prompt": "impl Default for Config {\n    fn default() -> Self {\n        ",
+          "generated": [
+            283,
+            283,
+            283,
+            283
+          ],
+          "top1_match": true,
+          "greedy_match": true,
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "kl_nats": 0.0
+        },
+        {
+          "prompt": "#[test]\nfn test_empty() {\n    assert_eq!(",
+          "generated": [
+            283,
+            283,
+            283,
+            283
+          ],
+          "top1_match": true,
+          "greedy_match": true,
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "kl_nats": 0.0
+        },
+        {
+          "prompt": "use std::collections::",
+          "generated": [
+            283,
+            283,
+            283,
+            283
+          ],
+          "top1_match": true,
+          "greedy_match": true,
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "kl_nats": 0.0
+        },
+        {
+          "prompt": "fn first(xs: &[i32]) -> Option<i32> {\n    xs.",
+          "generated": [
+            283,
+            283,
+            283,
+            283
+          ],
+          "top1_match": true,
+          "greedy_match": true,
+          "max_abs": 0.0,
+          "rmse": 0.0,
+          "kl_nats": 0.0
+        }
+      ],
+      "sha256": "0a9dd093a166b2bce0201fe66a589e67e7da5227812aff80118354c7037d1afa",
+      "top1_matches": 6,
+      "greedy_matches": 6,
+      "max_abs": 0.0,
+      "rmse": 0.0,
+      "mean_kl_nats": 0.0,
+      "verification": {
+        "elements": 125854464,
+        "encodings": {
+          "F32": 114
+        },
+        "exact_reference_bytes": true,
+        "format": "f32",
+        "gguf_bytes": 503599008,
+        "gguf_payload_bytes": 503417856,
+        "quantization_max_abs": 0.0,
+        "quantization_rmse": 0.0,
+        "quantized_elements": 0,
+        "source_bytes": 503428432,
+        "source_payload_bytes": 503417856,
+        "tensors": 114
+      },
+      "worst_matrix_rmse": 0
+    },
+    {
+      "model": "q8_0.gguf",
+      "bytes": 133976032,
+      "trials": [
+        {
+          "prompt": "fn main() {\n    ",
+          "generated": [
+            283,
+            283,
+            283,
+            283
+          ],
+          "top1_match": true,
+          "greedy_match": true,
+          "max_abs": 0.008477599999999974,
+          "rmse": 0.0018157466093787827,
+          "kl_nats": 1.365594114750811e-06
+        },
+        {
+          "prompt": "pub fn add(a: usize, b: usize) -> usize {\n    ",
+          "generated": [
+            283,
+            283,
+            283,
+            283
+          ],
+          "top1_match": true,
+          "greedy_match": true,
+          "max_abs": 0.010985799999999823,
+          "rmse": 0.0024490659831898054,
+          "kl_nats": 2.1859673181193018e-06
+        },
+        {
+          "prompt": "impl Default for Config {\n    fn default() -> Self {\n        ",
+          "generated": [
+            283,
+            283,
+            283,
+            283
+          ],
+          "top1_match": true,
+          "greedy_match": true,
+          "max_abs": 0.00746430000000009,
+          "rmse": 0.0017238939270875313,
+          "kl_nats": 1.1910895027927656e-06
+        },
+        {
+          "prompt": "#[test]\nfn test_empty() {\n    assert_eq!(",
+          "generated": [
+            283,
+            283,
+            283,
+            283
+          ],
+          "top1_match": true,
+          "greedy_match": true,
+          "max_abs": 0.008262900000000073,
+          "rmse": 0.0017875346931217173,
+          "kl_nats": 1.350831159386557e-06
+        },
+        {
+          "prompt": "use std::collections::",
+          "generated": [
+            283,
+            283,
+            283,
+            283
+          ],
+          "top1_match": true,
+          "greedy_match": true,
+          "max_abs": 0.008538900000000016,
+          "rmse": 0.002048946529701229,
+          "kl_nats": 1.4790501591810358e-06
+        },
+        {
+          "prompt": "fn first(xs: &[i32]) -> Option<i32> {\n    xs.",
+          "generated": [
+            283,
+            283,
+            283,
+            283
+          ],
+          "top1_match": true,
+          "greedy_match": true,
+          "max_abs": 0.0077382000000003615,
+          "rmse": 0.001773615672865357,
+          "kl_nats": 1.1996370338602142e-06
+        }
+      ],
+      "sha256": "2c72922043a6197d1a1980658e115708f54b55bd5b77ae6731e084accbd527ce",
+      "top1_matches": 6,
+      "greedy_matches": 6,
+      "max_abs": 0.010985799999999823,
+      "rmse": 0.00194960871830988,
+      "mean_kl_nats": 1.4620282146817808e-06,
+      "verification": {
+        "elements": 125854464,
+        "encodings": {
+          "F32": 33,
+          "Q8_0": 81
+        },
+        "exact_reference_bytes": true,
+        "format": "q8_0",
+        "gguf_bytes": 133976032,
+        "gguf_payload_bytes": 133794816,
+        "quantization_max_abs": 0.0003025569021701813,
+        "quantization_rmse": 0.00010182724710086975,
+        "quantized_elements": 125829120,
+        "source_bytes": 503428432,
+        "source_payload_bytes": 503417856,
+        "tensors": 114
+      },
+      "worst_matrix_rmse": 0.0001384420954408255
+    },
+    {
+      "model": "q4_0.gguf",
+      "bytes": 71061472,
+      "trials": [
+        {
+          "prompt": "fn main() {\n    ",
+          "generated": [
+            283,
+            283,
+            283,
+            283
+          ],
+          "top1_match": true,
+          "greedy_match": true,
+          "max_abs": 0.1345326,
+          "rmse": 0.030714522929223574,
+          "kl_nats": 0.00038425226826423794
+        },
+        {
+          "prompt": "pub fn add(a: usize, b: usize) -> usize {\n    ",
+          "generated": [
+            283,
+            283,
+            283,
+            283
+          ],
+          "top1_match": true,
+          "greedy_match": true,
+          "max_abs": 0.1969531,
+          "rmse": 0.049108693845980475,
+          "kl_nats": 0.0009532039528519428
+        },
+        {
+          "prompt": "impl Default for Config {\n    fn default() -> Self {\n        ",
+          "generated": [
+            283,
+            283,
+            283,
+            283
+          ],
+          "top1_match": true,
+          "greedy_match": true,
+          "max_abs": 0.13190049999999998,
+          "rmse": 0.02938304144031842,
+          "kl_nats": 0.0003413467568137595
+        },
+        {
+          "prompt": "#[test]\nfn test_empty() {\n    assert_eq!(",
+          "generated": [
+            283,
+            283,
+            283,
+            283
+          ],
+          "top1_match": true,
+          "greedy_match": true,
+          "max_abs": 0.12374850000000004,
+          "rmse": 0.02939905204714759,
+          "kl_nats": 0.0003699742918741175
+        },
+        {
+          "prompt": "use std::collections::",
+          "generated": [
+            283,
+            283,
+            283,
+            283
+          ],
+          "top1_match": true,
+          "greedy_match": true,
+          "max_abs": 0.13896089999999983,
+          "rmse": 0.03137374040995582,
+          "kl_nats": 0.00039885418806151225
+        },
+        {
+          "prompt": "fn first(xs: &[i32]) -> Option<i32> {\n    xs.",
+          "generated": [
+            283,
+            283,
+            283,
+            283
+          ],
+          "top1_match": true,
+          "greedy_match": true,
+          "max_abs": 0.14568020000000015,
+          "rmse": 0.03142504703255551,
+          "kl_nats": 0.00035301642600738453
+        }
+      ],
+      "sha256": "f6d2c9081e1b2dffea310774e2209bcde951993fdd100678c3352866d924ae78",
+      "top1_matches": 6,
+      "greedy_matches": 6,
+      "max_abs": 0.1969531,
+      "rmse": 0.034289352778698,
+      "mean_kl_nats": 0.0004667746473121591,
+      "verification": {
+        "elements": 125854464,
+        "encodings": {
+          "F32": 33,
+          "Q4_0": 81
+        },
+        "exact_reference_bytes": true,
+        "format": "q4_0",
+        "gguf_bytes": 71061472,
+        "gguf_payload_bytes": 70880256,
+        "quantization_max_abs": 0.008426450192928314,
+        "quantization_rmse": 0.0017066727327084774,
+        "quantized_elements": 125829120,
+        "source_bytes": 503428432,
+        "source_payload_bytes": 503417856,
+        "tensors": 114
+      },
+      "worst_matrix_rmse": 0.002333803762754848
+    }
+  ]
+}

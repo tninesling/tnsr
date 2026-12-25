@@ -11,7 +11,20 @@ pub fn estimate_fp8_training<G>(
     graph: &TensorGraph<f32, G>,
     forward_only_validation: bool,
 ) -> Result<(Fp8Info, usize)> {
+    estimate_fp8_training_with_cache(graph, forward_only_validation, false)
+}
+
+/// Include pinned FP8 parameter words and scale reduction buffers. Assumes
+/// all graph parameters belong to the resident owner, as in the decoder.
+pub fn estimate_fp8_training_with_cache<G>(
+    graph: &TensorGraph<f32, G>,
+    forward_only_validation: bool,
+    cache_weights: bool,
+) -> Result<(Fp8Info, usize)> {
     let mut schedule = Schedule::new(graph, true, forward_only_validation)?;
+    if cache_weights {
+        schedule.cache_weights(graph, |_| true)?;
+    }
     let mut info = Fp8Info::default();
     let mut saved = HashMap::<Key, Binding>::new();
     let mut peak = 0;
@@ -50,17 +63,21 @@ pub fn estimate_fp8_training<G>(
             operand(inputs[0], projection.lhs, false)?,
             operand(inputs[1], projection.rhs, true)?,
         ];
+        // Pinned outputs are charged once across the entire plan, even
+        // if the same scale/pack also has multiple users in this replay.
         let mut words = saved
-            .values()
+            .iter()
+            .filter_map(|(key, b)| (!schedule.weights.contains(key)).then_some(b))
             .try_fold(0usize, |n, b| n.checked_add(b.len))
             .context("FP8 live storage overflow")?;
         let mut builder = Builder {
             saved: &mut saved,
             remaining: &mut schedule.remaining,
             info: &mut info,
-            emit: |step: Step| {
+            weights: &schedule.weights,
+            emit: |step: Step, cache: bool| {
                 step.check()?;
-                if step.ir.kernel_name != "fp8_linear" {
+                if !cache && step.ir.kernel_name != "fp8_linear" {
                     words = words
                         .checked_add(step.len)
                         .context("FP8 scratch overflow")?;
@@ -76,9 +93,9 @@ pub fn estimate_fp8_training<G>(
         peak = peak.max(words);
     }
     schedule.finish(&saved)?;
-    Ok((
-        info,
-        peak.checked_mul(size_of::<u32>())
-            .context("FP8 byte count overflow")?,
-    ))
+    let bytes = peak
+        .checked_mul(size_of::<u32>())
+        .and_then(|n| n.checked_add(info.weight_cache_bytes))
+        .context("FP8 byte count overflow")?;
+    Ok((info, bytes))
 }

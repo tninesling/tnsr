@@ -36,9 +36,18 @@ struct Args {
     /// Store both current and staged optimizer moments in 8-bit blocks.
     #[arg(long)]
     packed_moments: bool,
+    /// Fuse decoding, RN AdamW, packing and health. Implies --packed-moments.
+    #[arg(long)]
+    fused_packed_adamw: bool,
     /// Opt into dynamic FP8 matrix products in the forward and backward passes.
     #[arg(long)]
     native_fp8: bool,
+    /// Pin FP8 parameter packs and reuse them over identical master versions.
+    #[arg(long, requires = "native_fp8")]
+    fp8_weight_cache: bool,
+    /// Accumulate this many microbatches per optimizer step.
+    #[arg(long, default_value = "1")]
+    accumulations: std::num::NonZeroUsize,
     /// Check graph patterns on CPU. Never acquire a CUDA context.
     #[arg(long)]
     plan_only: bool,
@@ -108,7 +117,23 @@ fn main() -> Result<()> {
         if args.muon { "muon" } else { "adamw" },
         args.activation.checkpoint_blocks.map_or(0, |n| n.get())
     );
-    println!("moment_bits={}", if args.packed_moments { 8 } else { 32 });
+    use tnsr::training::MomentStorage;
+    let storage = if args.fused_packed_adamw {
+        MomentStorage::FusedPacked
+    } else if args.packed_moments {
+        MomentStorage::Packed
+    } else {
+        MomentStorage::Dense
+    };
+    println!(
+        "moment_bits={}",
+        if storage != MomentStorage::Dense {
+            8
+        } else {
+            32
+        }
+    );
+    println!("fused_packed_adamw={}", args.fused_packed_adamw);
     let (graph, info) = args.activation.apply(&model, graph, streaming)?;
     if info.recomputed_nodes > 0 {
         let policy = if args.activation.checkpoint_ffn {
@@ -123,6 +148,7 @@ fn main() -> Result<()> {
     }
     let options = MixedOptions {
         native_fp8: args.native_fp8,
+        fp8_weight_cache: args.fp8_weight_cache,
         swiglu_pair_fusion: fused,
         streaming_attention_layers: if streaming { depth } else { 0 },
         incremental_allocation_reuse: true,
@@ -185,9 +211,13 @@ fn main() -> Result<()> {
             Vec::new()
         };
         let mut estimate =
-            TrainingFootprint::estimate(&graph, parameters, &groups, &ids, args.packed_moments)?;
+            TrainingFootprint::estimate_with_storage(&graph, parameters, &groups, &ids, storage)?;
         if args.native_fp8 {
-            let (info, bytes) = tnsr::ptx::mixed::estimate_fp8_training(&graph, false)?;
+            let (info, bytes) = tnsr::ptx::mixed::estimate_fp8_training_with_cache(
+                &graph,
+                false,
+                args.fp8_weight_cache,
+            )?;
             estimate.scratch_bytes = estimate
                 .scratch_bytes
                 .checked_add(bytes)
@@ -212,12 +242,16 @@ fn main() -> Result<()> {
     }
     let memory = memory::Memory::new()?;
     memory.reset_highs()?;
-    let mut adam = if args.packed_moments {
+    let mut adam = if storage != MomentStorage::Dense {
         let ids = model.muon_parameter_ids();
         let muon = args
             .muon
             .then_some((tnsr::training::MuonConfig::default(), ids.as_slice()));
-        ResidentAdam::new_packed_with_graph_replay(parameters, groups, muon)?
+        if args.fused_packed_adamw {
+            ResidentAdam::new_fused_packed_with_graph_replay(parameters, groups, muon)?
+        } else {
+            ResidentAdam::new_packed_with_graph_replay(parameters, groups, muon)?
+        }
     } else if args.muon {
         ResidentAdam::new_muon_with_graph_replay(
             parameters,
@@ -264,11 +298,13 @@ fn main() -> Result<()> {
     for step in 1..=args.steps {
         let time = Instant::now();
         adam.begin_step()?;
-        let indices = HashMap::from([
-            ("tokens".into(), ids[..s].to_vec()),
-            ("targets".into(), ids[1..].to_vec()),
-        ]);
-        adam.accumulate_mixed(&mut executor, &graph, HashMap::new(), indices)?;
+        for _ in 0..args.accumulations.get() {
+            let indices = HashMap::from([
+                ("tokens".into(), ids[..s].to_vec()),
+                ("targets".into(), ids[1..].to_vec()),
+            ]);
+            adam.accumulate_mixed(&mut executor, &graph, HashMap::new(), indices)?;
+        }
         let loss = executor.read(output)?;
         ensure!(loss.len() == 1 && loss[0].is_finite(), "invalid loss");
         let update = adam.step(1.)?;
@@ -282,13 +318,21 @@ fn main() -> Result<()> {
         );
         let pool = memory.snapshot()?.current_pool;
         println!(
-            "step={step} loss={:.5} grad_norm={:.4} seconds={elapsed:.8} tokens_per_s={:.0} pool_used_high_mib={} pool_reserved_high_mib={}",
+            "step={step} loss={:.5} grad_norm={:.4} seconds={elapsed:.8} tokens_per_s={:.0} pool_used_high_mib={} pool_reserved_high_mib={} kernel_launches={}",
             loss[0],
             update.gradient_norm,
-            s as f64 / elapsed,
+            s as f64 * args.accumulations.get() as f64 / elapsed,
             pool.used_high >> 20,
-            pool.reserved_high >> 20
+            pool.reserved_high >> 20,
+            update.kernel_launches
         );
+        if args.fp8_weight_cache {
+            let info = &executor.info().fp8;
+            println!(
+                "fp8_weight_cache_hits={} fp8_weight_cache_misses={}",
+                info.weight_cache_hits, info.weight_cache_misses
+            );
+        }
     }
     Ok(())
 }

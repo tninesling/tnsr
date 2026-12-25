@@ -10,7 +10,7 @@ pub(super) type MasterLeases = HashMap<NodeIndex, Arc<CudaSlice<f32>>>;
 const CAPTURE_VARIANTS: usize = 2;
 struct Variant {
     key: Vec<u64>,
-    captured: Captured,
+    captured: Replay,
 }
 pub(super) struct DirectBindings {
     // Inactive graphs own no masters. Destroy them before dropping active leases.
@@ -27,7 +27,7 @@ pub(super) struct DirectBindings {
 pub(super) struct DirectFrame<'a> {
     pub kernels: &'a mut Vec<Kernel>,
     pub values: &'a mut HashMap<NodeIndex, Value>,
-    pub captured: &'a mut Option<Captured>,
+    pub captured: &'a mut Option<Replay>,
     pub readbacks: &'a mut HashMap<NodeIndex, Readback>,
 }
 fn bindings(
@@ -105,8 +105,11 @@ impl DirectBindings {
         parameters: &MasterLeases,
         frame: DirectFrame<'_>,
         shadows: &HashMap<NodeIndex, ShadowBinding>,
+        cache: &fp8::WeightCache,
     ) -> Result<RetiredShadowBindings> {
-        self.refresh_using_with_shadows(stream, parameters, frame, shadows, capture)
+        self.refresh_using_with_shadows(stream, parameters, frame, shadows, |stream, kernels| {
+            Replay::capture(stream, kernels, cache)
+        })
     }
 
     #[cfg(test)]
@@ -115,7 +118,7 @@ impl DirectBindings {
         stream: &Arc<CudaStream>,
         parameters: &MasterLeases,
         frame: DirectFrame<'_>,
-        make_capture: impl FnOnce(&Arc<CudaStream>, &[Kernel]) -> Result<Captured>,
+        make_capture: impl FnOnce(&Arc<CudaStream>, &[Kernel]) -> Result<Replay>,
     ) -> Result<MasterLeases> {
         Ok(self
             .refresh_using_with_shadows(stream, parameters, frame, &HashMap::new(), make_capture)?
@@ -128,7 +131,7 @@ impl DirectBindings {
         parameters: &MasterLeases,
         frame: DirectFrame<'_>,
         shadows: &HashMap<NodeIndex, ShadowBinding>,
-        make_capture: impl FnOnce(&Arc<CudaStream>, &[Kernel]) -> Result<Captured>,
+        make_capture: impl FnOnce(&Arc<CudaStream>, &[Kernel]) -> Result<Replay>,
     ) -> Result<RetiredShadowBindings> {
         ensure!(
             shadows.len() == self.active_shadows.len(),
@@ -304,16 +307,56 @@ fn typed_bindings(
     }
     Ok(sources)
 }
-fn capture(stream: &Arc<CudaStream>, kernels: &[Kernel]) -> Result<Captured> {
+/// Both schedules bind exactly the same allocations. Rotating direct master
+/// addresses switches the pair together, independently of content validity.
+pub(super) struct Replay {
+    full: Captured,
+    cached: Option<Captured>,
+}
+
+impl Replay {
+    pub fn capture(
+        stream: &Arc<CudaStream>,
+        kernels: &[Kernel],
+        cache: &fp8::WeightCache,
+    ) -> Result<Self> {
+        let full = capture(stream, kernels.iter())?;
+        let cached = if cache.enabled() {
+            Some(capture(stream, kernels.iter().filter(|k| !cache.skips(k)))?)
+        } else {
+            None
+        };
+        Ok(Self { full, cached })
+    }
+
+    pub fn launch(&self, valid: bool) -> Result<()> {
+        let chosen = if valid {
+            self.cached.as_ref().context("missing FP8 cache replay")?
+        } else {
+            &self.full
+        };
+        chosen
+            .graph
+            .as_ref()
+            .context("mixed capture missing")?
+            .launch()?;
+        Ok(())
+    }
+}
+
+fn capture<'a>(
+    stream: &Arc<CudaStream>,
+    mut kernels: impl Iterator<Item = &'a Kernel>,
+) -> Result<Captured> {
     stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-    let launched = kernels.iter().try_for_each(|kernel| kernel.run(stream));
+    let launched = kernels.try_for_each(|kernel| kernel.run(stream));
     // Always end capture, including failed launches, so the stream can recover.
     let ended = stream.end_capture(
         sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
     );
     launched?;
     Ok(Captured {
-        graph: Some(ended?.context("empty direct binding capture")?),
+        graph: Some(ended?.context("empty mixed capture")?),
         stream: stream.clone(),
     })
 }

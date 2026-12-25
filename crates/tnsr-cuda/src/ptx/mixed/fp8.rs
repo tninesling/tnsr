@@ -10,8 +10,11 @@ use tnsr_core::fp8::Fp8Format;
 use tnsr_cuda_kernels::{fp8::Linear, fp8_conversion::CalibrationPass, fp8_training};
 use tnsr_training::mixed::Fp8Info;
 
+mod cache;
+pub(super) use cache::WeightCache;
 mod estimate;
-pub use estimate::estimate_fp8_training;
+pub use estimate::{estimate_fp8_training, estimate_fp8_training_with_cache};
+use std::collections::HashSet;
 #[cfg(test)]
 mod tests;
 
@@ -52,6 +55,7 @@ pub(super) struct Schedule {
     pub products: HashMap<NodeIndex, Projection>,
     remaining: HashMap<Key, usize>,
     compiled: HashMap<String, CudaFunction>,
+    weights: HashSet<Key>,
 }
 
 /// One checked launch. All builder ABIs have exactly one final output.
@@ -176,6 +180,7 @@ impl Schedule {
             products,
             remaining,
             compiled: HashMap::new(),
+            weights: HashSet::new(),
         })
     }
 
@@ -215,7 +220,14 @@ impl Schedule {
             saved: &mut saved,
             remaining: &mut self.remaining,
             info: &mut info,
-            emit: |s: Step| s.install(exec, &mut self.compiled, node, p.role, target),
+            weights: &self.weights,
+            emit: |s: Step, cache| {
+                let output = s.install(exec, &mut self.compiled, node, p.role, target)?;
+                if cache {
+                    exec.fp8_weights.pin(output)?;
+                }
+                Ok(output)
+            },
         };
         let binding = builder.product(p, pair, dtype)?;
         exec.fp8_saved = saved;
@@ -234,10 +246,27 @@ struct Builder<'a, F> {
     saved: &'a mut HashMap<Key, Binding>,
     remaining: &'a mut HashMap<Key, usize>,
     info: &'a mut Fp8Info,
+    weights: &'a HashSet<Key>,
     emit: F,
 }
 
-impl<F: FnMut(Step) -> Result<Binding>> Builder<'_, F> {
+impl<F: FnMut(Step, bool) -> Result<Binding>> Builder<'_, F> {
+    fn launch(&mut self, step: Step, cache: bool) -> Result<Binding> {
+        if cache {
+            self.info.weight_cache_kernels += 1;
+            self.info.weight_cache_bytes = self
+                .info
+                .weight_cache_bytes
+                .checked_add(
+                    step.len
+                        .checked_mul(size_of::<u32>())
+                        .context("FP8 cached extent overflow")?,
+                )
+                .context("FP8 weight cache size overflow")?;
+        }
+        (self.emit)(step, cache)
+    }
+
     fn retain(&mut self, key: Key, binding: Binding) -> Result<()> {
         if let Some(count) = self.remaining.get_mut(&key) {
             *count = count.checked_sub(1).context("FP8 use count mismatch")?;
@@ -250,8 +279,14 @@ impl<F: FnMut(Step) -> Result<Binding>> Builder<'_, F> {
         Ok(())
     }
 
-    fn calibrate(&mut self, mut source: Binding, format: Fp8Format) -> Result<Binding> {
+    fn calibrate(
+        &mut self,
+        mut source: Binding,
+        format: Fp8Format,
+        cache: bool,
+    ) -> Result<Binding> {
         self.info.calibrations += 1;
+        self.info.cached_weight_calibrations += usize::from(cache);
         loop {
             let pass = CalibrationPass {
                 input_len: source.len,
@@ -263,13 +298,16 @@ impl<F: FnMut(Step) -> Result<Binding>> Builder<'_, F> {
                 block_dim: CalibrationPass::BLOCK,
                 shared_mem_bytes: 0,
             };
-            source = (self.emit)(Step {
-                ir: pass.ir_with_input(source.dtype)?,
-                config,
-                inputs: vec![source],
-                len,
-                dtype: DType::F32,
-            })?;
+            source = self.launch(
+                Step {
+                    ir: pass.ir_with_input(source.dtype)?,
+                    config,
+                    inputs: vec![source],
+                    len,
+                    dtype: DType::F32,
+                },
+                cache,
+            )?;
             if len == 1 {
                 return Ok(source);
             }
@@ -315,15 +353,17 @@ impl<F: FnMut(Step) -> Result<Binding>> Builder<'_, F> {
             )?;
             let scale = match scale {
                 Some(binding) => binding,
-                None => self.calibrate(source.binding, format)?,
+                None => {
+                    self.calibrate(source.binding, format, self.weights.contains(&scale_key))?
+                }
             };
             self.info.packs += 1;
-            let words = (self.emit)(Step::pointwise(
-                ir,
-                vec![source.binding, scale],
-                len.div_ceil(4),
-                DType::U32,
-            )?)?;
+            let cache = self.weights.contains(&words_key);
+            self.info.cached_weight_packs += usize::from(cache);
+            let words = self.launch(
+                Step::pointwise(ir, vec![source.binding, scale], len.div_ceil(4), DType::U32)?,
+                cache,
+            )?;
             (words, scale)
         };
         self.retain(scale_key, scale)?;
@@ -356,13 +396,16 @@ impl<F: FnMut(Step) -> Result<Binding>> Builder<'_, F> {
             a.len == p.m * p.k / 4 && b.len == p.k * p.n / 4 && sa.len == 1 && sb.len == 1,
             "FP8 MMA input extent mismatch"
         );
-        let out = (self.emit)(Step {
-            ir: spec.ir_with_output(dtype)?,
-            config,
-            inputs: vec![a, b, sa, sb],
-            len,
-            dtype,
-        })?;
+        let out = self.launch(
+            Step {
+                ir: spec.ir_with_output(dtype)?,
+                config,
+                inputs: vec![a, b, sa, sb],
+                len,
+                dtype,
+            },
+            false,
+        )?;
         match p.role {
             Role::Forward => self.info.forward += 1,
             Role::InputGradient => self.info.input_gradient += 1,

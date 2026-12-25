@@ -60,7 +60,8 @@ impl MixedExecutor {
                     id: binding.pointer,
                     elements: binding.len,
                     dtype: binding.dtype,
-                    pinned: pinned.contains(&binding.pointer),
+                    pinned: pinned.contains(&binding.pointer)
+                        || self.fp8_weights.pinned(binding.pointer),
                     future_live: live.contains(&binding.pointer),
                 }
             })

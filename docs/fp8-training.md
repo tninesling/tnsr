@@ -38,19 +38,64 @@ reshape, transpose, permutation or broadcast indexing directly into
 FP32/BF16 loads. Reordering and repeating values preserve the maximum.
 The executor reuses a scale across compatible views and reuses packed
 bytes for the same value, orientation and format within a replay.
-It recalculates them on every execution, including after optimizer
-publication. Forward-only validation uses self-contained launches so it
-can skip gradient kernels. Inspect `executor.info().fp8` for actual
-projection, calibration, packing and reuse counts.
+The default recalculates them on every execution. Forward-only validation
+uses self-contained launches so it can skip gradient kernels. Inspect
+`executor.info().fp8` for the full projection, calibration and pack counts.
 
 The [scaled FP8 guide](fp8.md) describes the conversion rules.
-`tnsr::training::fp8::ScaleHistory` supports CPU experiments with delayed
-scales, saturation counts and exact peak-history serialization. CUDA
-training uses current scales only. It needs no history in a checkpoint.
+The [CPU scaling guide](fp8-scaling.md) shows how to use
+`tnsr::compiler::fp8::ScaleState` with a complete graph for delayed scaling,
+saturation and underflow counts, and exact peak-history serialization.
+For a single tensor use `tnsr::training::fp8::ScaleHistory`. CUDA training
+uses current scales only. It needs no history in a checkpoint.
 The Rust trainer records `dynamic_e4m3_e5m2_v1` in optimizer metadata
 only for enabled runs. Resume requires the same option. To switch
 precision intentionally use a new output directory and `--init-from`,
 which starts a fresh optimizer and schedule.
+
+## Reuse weight packs across microbatches
+
+With `--native-fp8`, add `--fp8-weight-cache` to the probe or
+`rust_agent train` when multiple microbatches share one optimizer step.
+The corresponding API is `MixedOptions::fp8_weight_cache`. It requires a
+resident optimizer, eligible parameter operands and no BF16 shadow bindings.
+
+Each executor pins packed weight orientations, scales and calibration
+partials. The first complete pass fills them. Later microbatches with
+the same resident master versions skip these conversions, including
+under CUDA graph replay. Forward-only validation can read a warm cache.
+A partial pass cannot populate it. The executor recalibrates activations
+and gradients on each execution and preserves BF16 cast boundaries.
+Optimizer publication and explicit host edits replace master versions.
+On refresh that change invalidates the cache even if CUDA reuses a prior
+address. Refresh also checks versions when reactivating a sequence bucket.
+The cache adds no checkpoint state and may be switched on or off on resume.
+
+The plan includes `weight_cache_bytes` in the FP8 workspace. Reserve this
+storage separately per sequence bucket. Captured graphs also take memory.
+For one microbatch per update the cache usually adds memory without
+avoiding conversions.
+
+At 128 positions the 32M CPU plan below pins 62.5 MiB and estimates a
+54.6 MiB increase in peak logical workspace after accounting for temporary
+buffers it replaces. Each hit skips 82 packs and 41 calibration reductions
+for a total of 205 scheduled kernel launches. Use `--plan-only` to inspect
+these estimates. Compare the following runs when the GPU is free.
+
+```sh
+for cache in "" "--fp8-weight-cache"; do
+  cargo run --release --example rotary_decoder_probe --features cuda,fusion -- \
+    128 --model 32m --streaming-swiglu --native-fp8 --fused-packed-adamw \
+    --accumulations 4 --steps 10 $cache
+done
+```
+
+The probe sums gradients for repeated synthetic inputs before clipping.
+Keep `--accumulations` equal across runs. Expect one miss followed by three
+hits per successful update on this workload. Compare cumulative
+`fp8_weight_cache_hits`, `fp8_weight_cache_misses`, kernel launches,
+throughput, gradient norms, loss and peak memory. The gated CUDA tests
+also vary inputs and exercise a cold restart with fused packed AdamW.
 
 ## Combine FP8 compute with 8-bit optimizer state
 
@@ -60,11 +105,23 @@ state uses blockwise integers independently of the FP8 projection formats.
 The [resident training guide](resident-training.md#8-bit-optimizer-state)
 covers the encoding and memory tradeoff.
 
-At 128 positions, the 32M plan below estimates 496 MiB of FP32 moments
-or 126 MiB of packed moments, counting both current and staged buffers.
-The packed optimizer also requires 128 MiB of extra shared workspace.
-The total logical estimate drops from 1,136 MiB to 894 MiB. Run the plan
-twice, adding `--packed-moments` on the second pass, to compare settings.
+For the fused path use `--fused-packed-adamw` instead of
+`--packed-moments`. The [fused optimizer](resident-training.md#fused-packed-adamw-on-cuda)
+keeps the FP32 moments in registers for the duration of the update.
+
+The CPU planner produced the following estimates in MiB for one row
+of 128 positions, streaming SwiGLU, native FP8 and no weight cache.
+Totals include current and staged weights and moments.
+
+| Decoder | Dense AdamW | Packed AdamW | Fused packed AdamW | Scratch saved by fusion |
+| --- | ---: | ---: | ---: | ---: |
+| 32M | 1,136.0 | 893.8 | 765.8 | 128 |
+| 126M | 4,095.5 | 2,854.7 | 2,662.7 | 192 |
+
+The 32M plan charges 496 MiB for dense moments and 126 MiB for either
+packed mode. Persistent weight caching raises the fused plan to 820.4 MiB.
+These are logical estimates. Use the device benchmarks to measure actual
+pool use and throughput.
 
 ## CPU and offline verification
 
@@ -96,23 +153,39 @@ The first checkpointed feed-forward pass reproduced the loss and every
 gradient exactly. With packed Adam, learning rate 0.001 and global norm
 limit 1, FP8 loss went from 4.9041 to 2.3635 after three updates on the
 same fixture. These runs check training mechanics on one repeated batch.
-Held-out quality and CUDA speed remain unmeasured.
+The [CPU comparison](optimizer-quality.md) reports held-out results from
+twelve short synthetic runs with dynamic and delayed scaling. No device
+throughput or production-corpus quality claim follows from those runs.
 
 ## Hardware verification
+
+The [benchmark driver](../integrations/transformer_bench/compare_rotary.py)
+previews its commands by default. With `--plan-only` it runs the CPU
+planner for BF16 and FP8 with dense, packed and fused packed AdamW.
+
+```sh
+cargo build --release --example rotary_decoder_probe --features cuda,fusion
+python3 integrations/transformer_bench/compare_rotary.py --plan-only --model 32m
+```
 
 Run the ignored tests when the GPU is free. They check native conversion,
 calibration, projection numerics, training gradients, CUDA graph replay,
 forward-only validation and cold restart with dense and packed Adam moments.
 
 ```sh
-cargo test -p tnsr-cuda --features cuda,fusion --lib fp8 -- --ignored --test-threads=1
-cargo run --release --example rotary_decoder_probe --features cuda,fusion -- \
-  128 --model 32m --streaming-swiglu --steps 10
-cargo run --release --example rotary_decoder_probe --features cuda,fusion -- \
-  128 --model 32m --streaming-swiglu --steps 10 --native-fp8
-cargo run --release --example rotary_decoder_probe --features cuda,fusion -- \
-  128 --model 32m --streaming-swiglu --steps 10 --native-fp8 --packed-moments
+cargo test -p tnsr-cuda --features cuda,fusion --lib -- \
+  fp8 packed_adamw quantized_codec_device_parity --ignored --test-threads=1
+tool=integrations/transformer_bench/compare_rotary.py
+python3 "$tool" --gpu --model 32m > target/adamw-32m.json
+python3 "$tool" --gpu --model 32m --accumulations 4 --fp8-weight-cache > target/cache-32m.json
+python3 "$tool" --gpu --model 126m > target/adamw-126m.json
 ```
+
+The driver discards two warmup steps from timing medians by default.
+It keeps the full loss and norm traces and checks the cache counters.
+Compare cached and uncached runs at the same accumulation count. Confirm
+the cache preserves the trajectory. Check fused vs staged update drift
+separately because division rounding differs.
 
 Compare steady-state tokens per second, pool high-water marks, loss and
 gradient norms with the same shape, seed and optimizer settings. For a

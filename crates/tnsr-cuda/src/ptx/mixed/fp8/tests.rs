@@ -6,8 +6,9 @@ use std::{
     io::Write,
     process::{Command, Stdio},
 };
+use tnsr_training::MomentStorage;
 
-fn matrices() -> (Parameter<f32>, Parameter<f32>) {
+pub(super) fn matrices() -> (Parameter<f32>, Parameter<f32>) {
     let values = |rows, step| {
         Parameter::new(
             (0..rows * 64)
@@ -104,7 +105,8 @@ fn mixed_training_schedule_assembles_without_a_gpu() -> Result<()> {
                     saved: &mut saved,
                     remaining: &mut schedule.remaining,
                     info: &mut info,
-                    emit: |s: Step| {
+                    weights: &schedule.weights,
+                    emit: |s: Step, _cache| {
                         s.check()?;
                         let op = s.ir.kernel_name.clone();
                         let src = decoder_ptx(s.ir, target)?.to_ptx();
@@ -185,7 +187,8 @@ fn repeated_operand_reuses_packed_words_only_in_same_orientation() -> Result<()>
         saved: &mut saved,
         remaining: &mut schedule.remaining,
         info: &mut info,
-        emit: |s: Step| {
+        weights: &schedule.weights,
+        emit: |s: Step, _cache| {
             s.check()?;
             pointer += 1;
             Ok(Binding {
@@ -253,21 +256,30 @@ fn native_fp8_graph_forward_gradients_and_replay_match_cpu() -> Result<()> {
 #[test]
 #[ignore = "requires SM89+ GPU"]
 fn native_fp8_resident_updates_validation_and_cold_restart() -> Result<()> {
-    check_resident_restart(false)
+    check_resident_restart(MomentStorage::Dense)
 }
 
 #[test]
 #[ignore = "requires SM89+ GPU"]
 fn native_fp8_packed_adam_cold_restart() -> Result<()> {
-    check_resident_restart(true)
+    check_resident_restart(MomentStorage::Packed)
 }
 
-fn check_resident_restart(packed: bool) -> Result<()> {
+#[test]
+#[ignore = "requires SM89+ GPU"]
+fn native_fp8_cached_fused_adam_cold_restart() -> Result<()> {
+    check_resident_restart(MomentStorage::FusedPacked)
+}
+
+fn check_resident_restart(storage: MomentStorage) -> Result<()> {
+    let cached = storage == MomentStorage::FusedPacked;
+    let packed = storage != MomentStorage::Dense;
     use crate::ptx::resident::AdamMoments;
     let (x, w) = matrices();
     let (graph, loss) = train(&x, &w, true);
     let options = MixedOptions {
         native_fp8: true,
+        fp8_weight_cache: cached,
         direct_master_bindings: true,
         incremental_allocation_reuse: true,
         ..Default::default()
@@ -275,10 +287,14 @@ fn check_resident_restart(packed: bool) -> Result<()> {
     let make = |x: &Parameter<f32>, w: &Parameter<f32>| {
         let params = vec![(x.clone(), 0), (w.clone(), 0)];
         let groups = vec![AdamGroup::new(0.001)];
-        if packed {
-            ResidentAdam::new_packed_with_graph_replay(params, groups, None)
-        } else {
-            ResidentAdam::new_with_graph_replay(params, groups)
+        match storage {
+            MomentStorage::Dense => ResidentAdam::new_with_graph_replay(params, groups),
+            MomentStorage::Packed => {
+                ResidentAdam::new_packed_with_graph_replay(params, groups, None)
+            }
+            MomentStorage::FusedPacked => {
+                ResidentAdam::new_fused_packed_with_graph_replay(params, groups, None)
+            }
         }
     };
     let mut owner = make(&x, &w)?;
@@ -328,12 +344,20 @@ fn check_resident_restart(packed: bool) -> Result<()> {
     restarted.begin_step()?;
     let mut replay =
         restarted.mixed_executor_with_options(&graph2, MatMulPrecision::Tf32x3, options)?;
-    for _ in 0..3 {
+    for step in 1..=3 {
         owner.begin_step()?;
         restarted.begin_step()?;
-        owner.accumulate_mixed(&mut full, &graph, HashMap::new(), HashMap::new())?;
-        restarted.accumulate_mixed(&mut replay, &graph2, HashMap::new(), HashMap::new())?;
-        assert_eq!(full.read(loss)?, replay.read(loss2)?);
+        for _ in 0..if cached { 2 } else { 1 } {
+            owner.accumulate_mixed(&mut full, &graph, HashMap::new(), HashMap::new())?;
+            restarted.accumulate_mixed(&mut replay, &graph2, HashMap::new(), HashMap::new())?;
+            assert_eq!(full.read(loss)?, replay.read(loss2)?);
+        }
+        if cached {
+            assert_eq!(replay.info().fp8.weight_cache_hits, step);
+            assert_eq!(replay.info().fp8.weight_cache_misses, step);
+            assert_eq!(full.info().fp8.weight_cache_hits, step);
+            assert_eq!(full.info().fp8.weight_cache_misses, step + 1);
+        }
         assert_eq!(
             owner.step(1.)?.gradient_norm.to_bits(),
             restarted.step(1.)?.gradient_norm.to_bits()

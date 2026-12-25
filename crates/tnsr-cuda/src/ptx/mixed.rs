@@ -20,7 +20,7 @@ mod attention_training_online;
 mod borrowed_gradient;
 mod direct;
 mod fp8;
-pub use fp8::estimate_fp8_training;
+pub use fp8::{estimate_fp8_training, estimate_fp8_training_with_cache};
 mod metrics;
 mod validation;
 pub use metrics::ScalarHistory;
@@ -146,7 +146,8 @@ pub struct MixedExecutor {
     attention_training_preparation: Option<attention_training_forward::rewrite::Preparation>,
     online_attention_pair_preparation:
         Option<attention_training_online::runtime_screen::Preparation>,
-    captured: Option<Captured>,
+    captured: Option<direct::Replay>,
+    fp8_weights: fp8::WeightCache,
     stream: Arc<CudaStream>,
     buffers: Vec<Buffer>,
     programs: Vec<Box<dyn Any>>,
@@ -313,6 +314,11 @@ impl MixedExecutor {
         let forced = resident.as_ref().map(|b| b.forced).unwrap_or_default();
         let reuse_intermediates = resident.is_some();
         ensure!(
+            !options.fp8_weight_cache
+                || (options.native_fp8 && reuse_intermediates && shadow_bindings.is_empty()),
+            "FP8 weight cache requires native FP8 with a resident owner and no BF16 shadow bindings"
+        );
+        ensure!(
             !options.direct_master_bindings || reuse_intermediates,
             "direct master bindings require a resident owner"
         );
@@ -370,6 +376,9 @@ impl MixedExecutor {
                 )
             });
         let mut fp8 = fp8::Schedule::new(graph, options.native_fp8, validation.is_some())?;
+        if options.fp8_weight_cache {
+            fp8.cache_weights(graph, |n| bound_parameters.contains_key(&n))?;
+        }
         if options.native_fp8 {
             ensure!(
                 PtxTarget::from_context(stream.context())?.supports_fp8(),
@@ -391,6 +400,7 @@ impl MixedExecutor {
             attention_training_preparation,
             online_attention_pair_preparation,
             captured: None,
+            fp8_weights: Default::default(),
             stream,
             buffers: Vec::new(),
             programs: Vec::new(),
@@ -1227,6 +1237,9 @@ impl MixedExecutor {
         nt128_bias::ldmatrix::apply(&mut result);
         nn128x64_ldmatrix::apply(&mut result);
         result.info.kernels = result.kernels.len();
+        result
+            .fp8_weights
+            .validate(&result.kernels, &result.info.fp8)?;
         if let Some(plan) = &result.validation {
             ensure!(
                 plan.total() == result.kernels.len(),
@@ -1262,21 +1275,11 @@ impl MixedExecutor {
         }
         result.synchronize()?;
         if replay && !result.kernels.is_empty() {
-            result
-                .stream
-                .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            let launched = result
-                .kernels
-                .iter()
-                .try_for_each(|k| k.run(&result.stream));
-            let ended = result.stream.end_capture(
-                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
-            );
-            launched?;
-            result.captured = Some(Captured {
-                graph: Some(ended?.context("empty mixed capture")?),
-                stream: result.stream.clone(),
-            });
+            result.captured = Some(direct::Replay::capture(
+                &result.stream,
+                &result.kernels,
+                &result.fp8_weights,
+            )?);
         } else {
             result.info.replay = false;
         }
@@ -1657,6 +1660,7 @@ impl MixedExecutor {
                     .map_err(|_| anyhow::anyhow!("mixed stream lock poisoned"))?,
             )
         };
+        self.fp8_weights.refresh(&self.bound_parameters, parameters);
         if let Some(direct) = &mut self.direct {
             let retired = direct.refresh_with_shadows(
                 &self.stream,
@@ -1668,6 +1672,7 @@ impl MixedExecutor {
                     readbacks: self.readbacks.get_mut(),
                 },
                 shadows,
+                &self.fp8_weights,
             )?;
             for (&node, source) in parameters {
                 self.bound_parameters.insert(node, Arc::downgrade(source));
@@ -1820,17 +1825,23 @@ impl MixedExecutor {
             .lock()
             .map_err(|_| anyhow::anyhow!("mixed stream lock poisoned"))?;
         ensure!(self.uploaded, "mixed inputs have not been uploaded");
+        let hit = self.fp8_weights.valid();
         if let Some(captured) = &self.captured {
-            captured
-                .graph
-                .as_ref()
-                .context("mixed capture missing")?
-                .launch()?;
+            captured.launch(hit)?;
         } else {
             for k in &self.kernels {
-                k.run(&self.stream)?;
+                if !hit || !self.fp8_weights.skips(k) {
+                    k.run(&self.stream)?;
+                }
             }
         }
+        self.info.kernels = self.kernels.len()
+            - if hit {
+                self.info.fp8.weight_cache_kernels
+            } else {
+                0
+            };
+        self.fp8_weights.complete(&mut self.info.fp8);
         self.has_run = true;
         self.freshness.ran();
         Ok(())
@@ -1899,6 +1910,7 @@ impl MixedExecutor {
     pub fn kernel_labels(&self) -> Vec<&str> {
         self.kernels
             .iter()
+            .filter(|k| self.info.kernels == self.kernels.len() || !self.fp8_weights.skips(k))
             .map(|kernel| kernel.label.as_str())
             .collect()
     }

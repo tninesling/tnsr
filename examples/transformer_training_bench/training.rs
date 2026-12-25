@@ -432,6 +432,7 @@ pub fn run() -> Result<()> {
     owner.set_experimental_vector_bf16_first_adam(args.vector_bf16_first_adam)?;
     let mixed_options = tnsr::ptx::mixed::MixedOptions {
         native_fp8: false,
+        fp8_weight_cache: false,
         physical_order_casts: args.physical_order_casts,
         shared_memory_reuse: args.shared_memory_reuse,
         incremental_allocation_reuse: args.incremental_allocation_reuse,

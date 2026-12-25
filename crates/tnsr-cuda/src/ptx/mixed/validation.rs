@@ -23,6 +23,7 @@ impl Plan {
         // are known during lowering. No subsequent multi-kernel replacement.
         let supported = MixedOptions {
             native_fp8: options.native_fp8,
+            fp8_weight_cache: options.fp8_weight_cache,
             streaming_attention_layers: options.streaming_attention_layers,
             swiglu_pair_fusion: options.swiglu_pair_fusion,
             direct_master_bindings: options.direct_master_bindings,
@@ -106,9 +107,16 @@ impl MixedExecutor {
 
     /// Number of device kernels selected by the validation-only pass, excluding readback.
     pub fn validation_kernel_count(&self) -> Option<usize> {
-        self.validation
-            .as_ref()
-            .map(|p| p.ranges.iter().map(Range::len).sum())
+        self.validation.as_ref().map(|p| {
+            if !self.fp8_weights.valid() {
+                return p.ranges.iter().map(Range::len).sum();
+            }
+            p.ranges
+                .iter()
+                .flat_map(|r| &self.kernels[r.clone()])
+                .filter(|k| !self.fp8_weights.skips(k))
+                .count()
+        })
     }
 
     pub(crate) fn run_validation(
@@ -135,6 +143,11 @@ impl MixedExecutor {
         let mut launches = 0;
         for range in &plan.ranges {
             for kernel in &self.kernels[range.clone()] {
+                // A cold partial pass cannot populate the training cache since
+                // derivative-only operands may not have run.
+                if self.fp8_weights.valid() && self.fp8_weights.skips(kernel) {
+                    continue;
+                }
                 kernel.run(&self.stream)?;
                 launches += 1;
             }

@@ -8,10 +8,9 @@
 use super::*;
 use crate::tensor::{BinaryOp, UnaryOp};
 use crate::tile::PointwiseVjp;
-use crate::tile::{
-    Block, Dim, Expr, KernelParam, MemorySpace, RegionInput, ScalarBinaryOp, ScalarBuilder,
-    ScalarExpr, ScalarMemory, SharedLayout, Stmt, TileIR, TileLayout, TileVar,
-};
+#[cfg(test)]
+use crate::tile::Stmt;
+use crate::tile::{RegionInput, TileIR};
 use petgraph::Direction;
 use std::collections::{HashMap, HashSet};
 
@@ -599,23 +598,6 @@ pub(super) fn recognize<G>(g: &TensorGraph<f32, G>) -> Result<Vec<SwiGluPair>> {
     }
     Ok(found)
 }
-fn scratch(b: &mut ScalarBuilder, dtype: DType, threads: usize) -> TileVar {
-    let var = b.var();
-    b.stmts.push(Stmt::AllocTile {
-        var,
-        space: MemorySpace::Shared,
-        layout: TileLayout::Shared(SharedLayout::row_major(threads)),
-        dtype,
-        rows: 1,
-        cols: threads,
-    });
-    var
-}
-fn checkpoint(b: &mut ScalarBuilder, slot: TileVar, value: TileVar) -> TileVar {
-    let lane = Expr::ThreadIdx(Dim::X);
-    b.store(ScalarMemory::Shared(slot), lane.clone(), value);
-    b.load(ScalarMemory::Shared(slot), lane)
-}
 impl ScalarProgram {
     fn lower(
         &self,
@@ -625,116 +607,81 @@ impl ScalarProgram {
         checkpoints: &HashSet<NodeIndex>,
         threads: usize,
     ) -> Result<TileIR> {
-        ensure!(
-            threads > 0 && threads <= 1024,
-            "mixed SwiGLU block size invalid"
-        );
+        use crate::tile::{
+            RegionOpKind as Op, RegionValue,
+            pointwise::{self, Step, Storage, Value},
+        };
         let extent = shape
             .iter()
-            .try_fold(1_usize, |a, &n| a.checked_mul(n))
+            .try_fold(1usize, |n, &d| n.checked_mul(d))
             .context("mixed SwiGLU extent overflow")?;
-        let mut b = ScalarBuilder::default();
-        b.stmts.push(Stmt::BoundsCheck { extent });
-        let bf16 = scratch(&mut b, DType::BF16, threads);
-        let f32_slot = scratch(&mut b, DType::F32, threads);
-        let index = Expr::BlockIdx(Dim::X) * threads + Expr::ThreadIdx(Dim::X);
-        let mut values: Vec<TileVar> = Vec::new();
+        for input in sources {
+            ensure!(
+                input.tensor.dtype == DType::BF16
+                    && input.tensor
+                        == VirtualTensor::identity(
+                            input.tensor.source,
+                            input.source_shape.clone(),
+                            DType::BF16
+                        )
+                    && input
+                        .source_shape
+                        .iter()
+                        .try_fold(1usize, |n, &d| n.checked_mul(d))
+                        == Some(extent),
+                "mixed SwiGLU requires a proven contiguous BF16 physical input"
+            );
+        }
         let output_set: HashSet<_> = self.outputs.iter().copied().collect();
         let consumed: HashSet<_> = self
             .ops
             .iter()
             .flat_map(|op| op.inputs.iter().copied())
             .collect();
+        let mut steps = Vec::with_capacity(self.ops.len());
         for (id, op) in self.ops.iter().enumerate() {
-            let arg = |i| values[op.inputs[i]];
-            let mut value = match op.kind {
-                Kind::Input(i) => {
-                    let input = sources.get(i).context("mixed SwiGLU source missing")?;
-                    ensure!(
-                        input.tensor.dtype == DType::BF16,
-                        "mixed SwiGLU input must be BF16 storage"
-                    );
-                    ensure!(
-                        input.tensor
-                            == VirtualTensor::identity(
-                                input.tensor.source,
-                                input.source_shape.clone(),
-                                DType::BF16
-                            )
-                            && input
-                                .source_shape
-                                .iter()
-                                .try_fold(1_usize, |n, &d| n.checked_mul(d))
-                                == Some(extent),
-                        "mixed SwiGLU requires a proven contiguous physical input"
-                    );
-                    b.load(ScalarMemory::Global(format!("input_{i}")), index.clone())
-                }
-                Kind::Constant(bits) => b.value(ScalarExpr::Constant(f32::from_bits(bits))),
-                Kind::Unary(op) => b.value(ScalarExpr::unary(op, arg(0))),
-                Kind::Binary(op) => b.value(ScalarExpr::binary(
-                    ScalarBinaryOp::Arithmetic(op),
-                    arg(0),
-                    arg(1),
-                )),
-                Kind::Gt => {
-                    let dest = b.value(ScalarExpr::Constant(0.));
-                    b.stmts.push(Stmt::Gt {
-                        dest,
-                        a: arg(0),
-                        b: arg(1),
-                    });
-                    dest
-                }
-                Kind::Mask => {
-                    let dest = b.value(ScalarExpr::Constant(0.));
-                    b.stmts.push(Stmt::Mask {
-                        dest,
-                        values: arg(0),
-                        condition: arg(1),
-                    });
-                    dest
-                }
-                Kind::RoundBF16 => arg(0),
+            let arg = |i: usize| {
+                op.inputs
+                    .get(i)
+                    .copied()
+                    .map(RegionValue)
+                    .context("missing scalar operand")
             };
-            if checkpoints.contains(&op.node) {
-                value = checkpoint(&mut b, f32_slot, value);
-            }
-            if op.dtype == ValueDType::BF16
-                && !matches!(op.kind, Kind::Input(_))
-                && (!output_set.contains(&id) || consumed.contains(&id))
-            {
-                value = checkpoint(&mut b, bf16, value);
-            }
-            values.push(value);
+            let value = match op.kind {
+                Kind::Input(i) => Value::Input(i),
+                Kind::Constant(bits) => Value::Constant(f32::from_bits(bits)),
+                Kind::Unary(op) => Value::Apply(Op::Unary { op, input: arg(0)? }),
+                Kind::Binary(op) => Value::Apply(Op::Binary {
+                    op,
+                    lhs: arg(0)?,
+                    rhs: arg(1)?,
+                }),
+                Kind::Gt => Value::Apply(Op::Gt {
+                    lhs: arg(0)?,
+                    rhs: arg(1)?,
+                }),
+                Kind::Mask => Value::Apply(Op::Mask {
+                    values: arg(0)?,
+                    condition: arg(1)?,
+                }),
+                Kind::RoundBF16 => Value::Alias(arg(0)?.0),
+            };
+            steps.push(Step {
+                value,
+                checkpoint_f32: checkpoints.contains(&op.node),
+                round_bf16: op.dtype == ValueDType::BF16
+                    && !matches!(op.kind, Kind::Input(_))
+                    && (!output_set.contains(&id) || consumed.contains(&id)),
+            });
         }
-        for (i, &output) in self.outputs.iter().enumerate() {
-            b.store(
-                ScalarMemory::Global(format!("output_{i}")),
-                index.clone(),
-                values[output],
-            );
-        }
-        let params = sources
-            .iter()
-            .enumerate()
-            .map(|(i, s)| KernelParam {
-                name: format!("input_{i}"),
-                dtype: s.tensor.dtype,
-                is_input: true,
-            })
-            .chain((0..self.outputs.len()).map(|i| KernelParam {
-                name: format!("output_{i}"),
-                dtype: DType::BF16,
-                is_input: false,
-            }))
-            .collect();
-        Ok(TileIR {
-            kernel_name: name.into(),
-            params,
-            body: Block { stmts: b.stmts },
-            shared_mem_bytes: threads * 6,
-        })
+        pointwise::lower(
+            name,
+            shape,
+            sources.len(),
+            &steps,
+            &self.outputs,
+            Storage::Bf16 { threads },
+        )
     }
 }
 impl SwiGluPair {

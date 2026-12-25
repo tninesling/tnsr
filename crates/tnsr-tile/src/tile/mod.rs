@@ -41,7 +41,7 @@ pub mod online_region;
 pub mod reduction_region;
 pub mod row_tree;
 pub use online_region::{OnlineConsumer, OnlineExpr, OnlineRegion};
-mod pointwise;
+pub mod pointwise;
 pub mod region;
 pub use pointwise::F32Pointwise;
 pub mod scalar;

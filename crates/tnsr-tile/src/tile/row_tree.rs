@@ -74,7 +74,8 @@ impl RowTree {
                 peer,
             ));
             b.set(partial, sum);
-        })
+        })?;
+        Ok(b.load(ScalarMemory::Shared(scratch), Expr::Const(0)))
     }
 
     /// Reduce one caller-initialized partial per lane, updating its register
@@ -86,16 +87,30 @@ impl RowTree {
         partial: TileVar,
         op: ReduceOp,
     ) -> Result<TileVar> {
+        self.reduce_to_shared(b, scratch, partial, op)?;
+        let result = b.load(ScalarMemory::Shared(scratch), Expr::Const(0));
+        b.barrier();
+        Ok(result)
+    }
+
+    /// Leave the reduced value in shared slot zero after the final barrier.
+    /// Callers can restrict the final load to the leader. All readers must
+    /// finish before any lane reuses the scratch space.
+    pub fn reduce_to_shared(
+        &self,
+        b: &mut ScalarBuilder,
+        scratch: TileVar,
+        partial: TileVar,
+        op: ReduceOp,
+    ) -> Result<()> {
         let combine = match op {
             ReduceOp::Sum => ScalarBinaryOp::Arithmetic(BinaryOp::Add),
             ReduceOp::Max => ScalarBinaryOp::Max,
             ReduceOp::Mean => anyhow::bail!("row partials require sum or max"),
         };
-        let result = self.tree(b, scratch, partial, |b, peer| {
+        self.tree(b, scratch, partial, |b, peer| {
             b.set(partial, ScalarExpr::binary(combine, partial, peer));
-        })?;
-        b.barrier();
-        Ok(result)
+        })
     }
 
     fn tree(
@@ -104,7 +119,7 @@ impl RowTree {
         scratch: TileVar,
         partial: TileVar,
         update: impl Fn(&mut ScalarBuilder, TileVar),
-    ) -> Result<TileVar> {
+    ) -> Result<()> {
         let lane = Expr::ThreadIdx(Dim::X);
         let memory = ScalarMemory::Shared(scratch);
         b.store(memory.clone(), lane.clone(), partial);
@@ -124,7 +139,7 @@ impl RowTree {
             b.barrier();
             stride /= 2;
         }
-        Ok(b.load(memory, Expr::Const(0)))
+        Ok(())
     }
 }
 

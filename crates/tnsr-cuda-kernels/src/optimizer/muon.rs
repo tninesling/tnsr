@@ -2,8 +2,9 @@
 //!
 //! The reduction ABI matches resident Adam. Each 256-thread CTA writes one
 //! scalar to `health`. For norm passes these temporary outputs are sums instead.
-use super::{HEALTH_GROUP_SIZE, HealthScratch, linear, load, reg, store};
-use crate::tile::{DType, Expr, ScalarPredicate, TileIR, TileIRBuilder, TileVar};
+use super::reduce;
+use crate::linear::{linear, load, reg, store};
+use crate::tile::{DType, Expr, TileIR, TileIRBuilder, TileVar};
 use anyhow::Result;
 
 /// clip, momentum, epsilon, weight shrinkage, step size, a, b, c
@@ -23,32 +24,6 @@ fn kernel(name: &str, inputs: &[&str], outputs: &[&str]) -> TileIRBuilder {
         b.add_param(output, DType::F32, false);
     }
     b
-}
-
-/// All lanes, including inactive tail lanes, participate in the reduction.
-fn reduce(
-    mut b: TileIRBuilder,
-    len: usize,
-    body: impl FnOnce(&mut TileIRBuilder, TileVar),
-) -> Result<TileIR> {
-    crate::extent(&[len])?;
-    b.add_param("health", DType::F32, false);
-    let scratch = HealthScratch::new(&mut b);
-    let value = reg(&mut b);
-    b.zero(value);
-    b.if_then(
-        ScalarPredicate::IndexLt {
-            lhs: linear(),
-            rhs: Expr::Const(i64::try_from(len)?),
-        },
-        |b| body(b, value),
-    );
-    let groups = len.div_ceil(HEALTH_GROUP_SIZE);
-    let mut ir = b.finish();
-    ir.body
-        .stmts
-        .extend(scratch.statements(value, 0, groups, groups)?);
-    Ok(ir)
 }
 
 /// Clip and form Nesterov momentum, staging velocity and the direction's

@@ -1,9 +1,9 @@
 //! Fixed-order row partials and repair for gradient norm reduction.
-use crate::tensor::BinaryOp;
+use crate::tensor::{BinaryOp, ReduceOp};
+use crate::tile::row_tree::RowTree;
 use crate::tile::{
-    Block, DType, Dim, Expr, KernelParam, MemorySpace, RegionInput, RegionValue, ScalarBinaryOp,
-    ScalarBuilder, ScalarExpr, ScalarMemory, ScalarPredicate, SharedLayout, Stmt, TileIR,
-    TileLayout, TileVar, VirtualTensor,
+    Block, DType, Dim, Expr, KernelParam, RegionInput, RegionValue, ScalarBinaryOp, ScalarBuilder,
+    ScalarExpr, ScalarMemory, ScalarPredicate, Stmt, TileIR, TileVar, VirtualTensor,
 };
 use anyhow::{Context, Result, ensure};
 use std::ops::Range;
@@ -13,40 +13,15 @@ pub const ROW_THREADS: usize = 128;
 fn arithmetic(op: BinaryOp, a: impl Into<ScalarExpr>, b: impl Into<ScalarExpr>) -> ScalarExpr {
     ScalarExpr::binary(ScalarBinaryOp::Arithmetic(op), a, b)
 }
-fn shared(b: &mut ScalarBuilder) -> TileVar {
-    let shared = b.var();
-    b.stmts.push(Stmt::AllocTile {
-        var: shared,
-        space: MemorySpace::Shared,
-        layout: TileLayout::Shared(SharedLayout::row_major(ROW_THREADS)),
-        dtype: DType::F32,
-        rows: 1,
-        cols: ROW_THREADS,
-    });
-    shared
-}
-fn finish_row(b: &mut ScalarBuilder, scratch: TileVar, dot: TileVar, row: Expr) -> Result<()> {
+fn finish_row(
+    b: &mut ScalarBuilder,
+    tree: RowTree,
+    scratch: TileVar,
+    dot: TileVar,
+    row: Expr,
+) -> Result<()> {
+    tree.reduce_to_shared(b, scratch, dot, ReduceOp::Sum)?;
     let lane = Expr::ThreadIdx(Dim::X);
-    b.store(ScalarMemory::Shared(scratch), lane.clone(), dot);
-    b.barrier();
-    for stride in [64, 32, 16, 8, 4, 2, 1] {
-        b.when(
-            ScalarPredicate::IndexLt {
-                lhs: lane.clone(),
-                rhs: Expr::Const(stride),
-            },
-            |b| {
-                let peer = b.load(
-                    ScalarMemory::Shared(scratch),
-                    lane.clone() + Expr::Const(stride),
-                );
-                b.set(dot, arithmetic(BinaryOp::Add, dot, peer));
-                b.store(ScalarMemory::Shared(scratch), lane.clone(), dot);
-                Ok(())
-            },
-        )?;
-        b.barrier();
-    }
     b.when(
         ScalarPredicate::IndexLt {
             lhs: lane,
@@ -80,7 +55,8 @@ pub fn accumulate_ir(
         "norm gradient storage unsupported"
     );
     let mut b = ScalarBuilder::default();
-    let scratch = shared(&mut b);
+    let tree = RowTree::new(ROW_THREADS)?;
+    let scratch = tree.scratch(&mut b);
     let row = Expr::BlockIdx(Dim::X) + Expr::Const(i64::try_from(range.start / ROW_ELEMENTS)?);
     let local_start = Expr::Sub(
         Box::new(row.clone() * ROW_ELEMENTS),
@@ -140,7 +116,7 @@ pub fn accumulate_ir(
                             arithmetic(BinaryOp::Add, dot, arithmetic(BinaryOp::Mul, value, value)),
                         );
                     }
-                    finish_row(b, scratch, dot, row)
+                    finish_row(b, tree, scratch, dot, row)
                 },
             )
         },
@@ -165,12 +141,13 @@ pub fn accumulate_ir(
             },
         ],
         body: Block { stmts: b.stmts },
-        shared_mem_bytes: ROW_THREADS * 4,
+        shared_mem_bytes: tree.scratch_bytes(),
     })
 }
 pub fn repair_ir() -> Result<TileIR> {
     let mut b = ScalarBuilder::default();
-    let scratch = shared(&mut b);
+    let tree = RowTree::new(ROW_THREADS)?;
+    let scratch = tree.scratch(&mut b);
     b.stmts.push(Stmt::LoadIndex {
         name: "norm_row".into(),
         source: "rows".into(),
@@ -188,7 +165,7 @@ pub fn repair_ir() -> Result<TileIR> {
             arithmetic(BinaryOp::Add, dot, arithmetic(BinaryOp::Mul, g, g)),
         );
     }
-    finish_row(&mut b, scratch, dot, row)?;
+    finish_row(&mut b, tree, scratch, dot, row)?;
     Ok(TileIR {
         kernel_name: "resident_norm_boundary_rows".into(),
         params: vec![
@@ -209,6 +186,6 @@ pub fn repair_ir() -> Result<TileIR> {
             },
         ],
         body: Block { stmts: b.stmts },
-        shared_mem_bytes: ROW_THREADS * 4,
+        shared_mem_bytes: tree.scratch_bytes(),
     })
 }

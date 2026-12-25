@@ -463,6 +463,10 @@ pub enum Inst<'a> {
         dst: Operand<'a, F32>,
         src: Operand<'a, I32>,
     },
+    TruncF32 {
+        dst: Operand<'a, F32>,
+        src: Operand<'a, F32>,
+    },
     RoundI32F32 {
         dst: Operand<'a, I32>,
         src: Operand<'a, F32>,
@@ -952,6 +956,10 @@ impl<'a> Inst<'a> {
 
     pub fn setp_lt_i32(dst: Operand<'a, Pred>, a: Operand<'a, I32>, b: Operand<'a, I32>) -> Self {
         Inst::SetpI32(SetpInst::new(dst, a, b, CompareOp::Lt))
+    }
+
+    pub fn setp_ge_f32(dst: Operand<'a, Pred>, a: Operand<'a, F32>, b: Operand<'a, F32>) -> Self {
+        Inst::SetpF32(SetpInst::new(dst, a, b, CompareOp::Ge))
     }
 
     pub fn setp_gt_f32(dst: Operand<'a, Pred>, a: Operand<'a, F32>, b: Operand<'a, F32>) -> Self {

@@ -44,6 +44,7 @@ pub mod region;
 pub mod scalar;
 pub use scalar::{
     LoopCarry, ScalarBinaryOp, ScalarBuilder, ScalarExpr, ScalarMemory, ScalarPredicate,
+    ScalarRounding,
 };
 
 pub use access::{

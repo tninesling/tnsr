@@ -379,6 +379,12 @@ pub enum Stmt {
         index: Expr,
         value: TileVar,
     },
+    /// Explicit scalar rounding boundary. Both registers hold FP32 values.
+    RoundScalar {
+        dest: TileVar,
+        src: TileVar,
+        mode: super::ScalarRounding,
+    },
     /// Assign an f32 scalar expression, including loop-state updates.
     SetScalar {
         dest: TileVar,

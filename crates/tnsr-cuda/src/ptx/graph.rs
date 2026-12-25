@@ -2034,6 +2034,7 @@ fn lower_stmt<'a>(func: &mut Function<'a>, ctx: &mut LoweringContext<'a>, stmt: 
         | Stmt::LoadBits { .. }
         | Stmt::StoreByte { .. }
         | Stmt::SetScalar { .. }
+        | Stmt::RoundScalar { .. }
         | Stmt::LoadScalar { .. }
         | Stmt::StoreScalar { .. }
         | Stmt::WarpReduce { .. }

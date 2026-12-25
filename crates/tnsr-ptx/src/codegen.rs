@@ -625,6 +625,7 @@ impl<'a> fmt::Display for Inst<'a> {
             }
             Inst::StGlobalByte { src, addr } => write!(f, "st.global.u8 [{addr}], {src};"),
             Inst::ConvertF32I32 { dst, src } => write!(f, "cvt.rn.f32.s32 {dst}, {src};"),
+            Inst::TruncF32 { dst, src } => write!(f, "cvt.rzi.f32.f32 {dst}, {src};"),
             Inst::RoundI32F32 { dst, src } => write!(f, "cvt.rni.s32.f32 {dst}, {src};"),
             Inst::DivRnF32 { dst, a, b } => write!(f, "div.rn.f32 {dst}, {a}, {b};"),
             Inst::LdGlobalU32 { dst, addr } => write!(f, "ld.global.u32 {dst}, [{addr}];"),

@@ -827,7 +827,9 @@ fn validate(
                 validate_scalar(&super::ScalarExpr::Var(*value), tiles)?;
                 validate_memory(target, tiles, params, true)?;
             }
-            Stmt::WarpReduce { dest, src, .. } | Stmt::WarpBroadcastLeader { dest, src } => {
+            Stmt::RoundScalar { dest, src, .. }
+            | Stmt::WarpReduce { dest, src, .. }
+            | Stmt::WarpBroadcastLeader { dest, src } => {
                 validate_scalar(&super::ScalarExpr::Var(*src), tiles)?;
                 define_scalar(*dest, tiles)?;
             }

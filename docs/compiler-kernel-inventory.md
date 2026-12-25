@@ -7,12 +7,50 @@ backward schedules because a cheaper forward pass can make backward costlier.
 
 | Family | Current specialization | Reusable compiler building block | What a replacement must preserve |
 | --- | --- | --- | --- |
-| SwiGLU | [Explicit FP32 pair](../crates/tnsr-tile/src/tile/swiglu.rs) and [mixed CUDA matcher](../crates/tnsr-cuda/src/ptx/mixed/swiglu_pair.rs) | [Pointwise regions](../crates/tnsr-tile/src/tile/region.rs) and [fusion scoring](../crates/tnsr-compiler/src/fusion_cost.rs) | Primitive autodiff operand order, masks and escaping outputs. Mixed training also needs BF16 rounding boundaries and replay lifetimes. |
+| SwiGLU | [Fixed FP32 schedule](../crates/tnsr-tile/src/tile/swiglu.rs) and [mixed CUDA matcher](../crates/tnsr-cuda/src/ptx/mixed/swiglu_pair.rs) | [Pointwise regions](../crates/tnsr-tile/src/tile/region.rs) and [fusion scoring](../crates/tnsr-compiler/src/fusion_cost.rs) | Primitive autodiff operand order, masks and escaping outputs. Mixed training also needs BF16 rounding boundaries and replay lifetimes. |
 | LayerNorm | [Paired rows](../crates/tnsr-cuda/src/ptx/mixed/layer_norm_pair.rs) | [Reduction regions](../crates/tnsr-tile/src/tile/reduction_region.rs) | Reduction order and access to normalized values for parameter gradients. |
 | Adam and Muon | [Update and health kernels](../crates/tnsr-cuda-kernels/src/optimizer.rs) and [Muon stages](../crates/tnsr-cuda-kernels/src/optimizer/muon.rs) | Multiple pointwise outputs and reductions | Clipping and the health check before publishing any weights or moments. Matrix products remain separate. |
 | Softmax and indexed loss | [Attention normalization](../crates/tnsr-cuda/src/ptx/mixed/attention_softmax.rs) and [loss rows](../crates/tnsr-cuda/src/ptx/graph/indexed_loss.rs) | [Online normalization recognition](../crates/tnsr-compiler/src/plan/online.rs) | Masks, valid indices, nonfinite behavior and the selected reduction policy. |
 | GEMM | [NT128 with bias](../crates/tnsr-cuda/src/ptx/mixed/nt128_bias.rs) | [Matrix regions](../crates/tnsr-tile/src/tile/matmul_region.rs) and [schedules](../crates/tnsr-tile/src/tile/matmul_schedule.rs) | Layout, alignment, accumulator precision and device resource limits. |
 | Streaming attention | [Windowed training pairs](../crates/tnsr-cuda-kernels/src/attention.rs) and [decoder scans](../crates/tnsr-cuda-kernels/src/decoder.rs) | [Normalized scan lowering](../crates/tnsr-tile/src/tile/normalized_schedule.rs) | Causal ranges, running statistics, synchronization and both gradient paths. |
+
+## From primitives to a training pair
+
+The opt-in [pointwise planner](../crates/tnsr-compiler/src/pointwise.rs)
+accepts ordinary tensor expressions. SwiGLU needs no operator-specific rule
+in the planner.
+
+```rust
+use tnsr::compiler::{AnalyticalFusionScorer, PointwisePlan};
+let plan = PointwisePlan::compile(
+    &[4096, 683],
+    &AnalyticalFusionScorer::default(),
+    |[gate, up]| tnsr::tensor::silu(gate) * up,
+)?;
+let (forward, backward) = plan.lower("swiglu_forward", "swiglu_backward")?;
+```
+
+1. [Trace one element](../crates/tnsr-tile/src/tile/vjp.rs) with the existing
+   autodiff implementation. Replace the unit gradient seed with the incoming
+   gradient when extracting the backward program.
+2. Find the forward intermediates directly needed by backward. Evaluate all
+   subsets of up to five values. For larger sets, partition the values into
+   five groups in program order and search over groups. This bounds the
+   search at 32 pairs and can miss a better combination within a group.
+3. Score both kernels together through `FusionScorer`. Prefer fewer saved
+   buffers on ties. Only the winning pair becomes Tile IR. Forward writes
+   its result and then the saved values. Backward takes the original inputs,
+   the incoming gradient and those saved values, then writes gradients in
+   argument order. Each saved value needs one full extra FP32 buffer.
+4. Run the comparison below before changing dispatch. The compatibility
+   wrapper uses the same extraction and lowering with a fixed recomputation
+   schedule. The mixed BF16 matcher shares the trace helper and keeps its
+   own rounding, selection and replay rules.
+
+The planner covers contiguous FP32 pointwise expressions and scalar
+constants. It rejects reductions and mixed storage. It preserves primitive
+operand order. Whole-graph matching and automatic adoption by the training
+runtime remain separate work.
 
 ## Comparing SwiGLU implementations
 
@@ -30,11 +68,27 @@ python3 -m unittest integrations.kernel_research.test_compare_swiglu
 ```
 
 For two routes in one build, supply the same executable twice and pass
-the alternate route with `--candidate-arg=--generated` when available.
+the alternate route with `--candidate-arg=--generated`. To compare against
+the old standalone implementation, build the reference from `22e86e9`,
+the probe-only commit before the lowering changes.
+
+```sh
+probe=target/release/examples/swiglu_training_probe
+python3 -m integrations.kernel_research.compare_swiglu "$probe" "$probe" \
+  --candidate-arg=--generated --require-identical-ptx
+```
+
 Use `--ptx` instead of `--require-identical-ptx` to record differences
 when instruction selection intentionally changes. The comparator prints
 one JSON record per shape and exits nonzero on a failed check. Offline
 checks alone cannot establish numerical parity or performance.
+
+The first offline comparison against the old lowering reproduced the
+PTX byte for byte for both routes at 1×1, 2×683, 257×259, 512×683,
+4096×683, 1024×2048 and 32768×1280. At 4096×683, the default scorer
+evaluated 32 candidates and chose recomputation with zero extra buffers.
+The compiler tests also exercise partial and full retention with a
+different scorer.
 
 Only add `--gpu` on an exclusive GPU turn. Each probe checks forward and
 both gradients against primitive autograd before and after CUDA graph

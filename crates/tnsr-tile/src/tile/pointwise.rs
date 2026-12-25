@@ -335,6 +335,29 @@ mod tests {
     }
 
     #[test]
+    fn saved_and_recomputed_gradients_use_the_same_operands() -> Result<()> {
+        let pair = crate::tile::PointwiseVjp::trace(|[x, y]| {
+            let product = x * y;
+            product.clone() * product
+        })?;
+        let [x, y] = pair.inputs;
+        let product = pair.graph.inputs(pair.forward)[0];
+        let fwd = F32Pointwise::extract(&pair.graph, &[x, y], &[pair.forward, product])?;
+        let saved = F32Pointwise::extract(
+            &pair.graph,
+            &[x, y, pair.incoming, product],
+            &pair.gradients,
+        )?;
+        let replay = F32Pointwise::extract(&pair.graph, &[x, y, pair.incoming], &pair.gradients)?;
+        let outputs = fwd.evaluate(&[-2., 3.]);
+        assert_eq!(outputs, [36., -6.]);
+        let gradients = saved.evaluate(&[-2., 3., 0.5, outputs[1]]);
+        assert_eq!(gradients, [-18., 12.]);
+        assert_eq!(gradients, replay.evaluate(&[-2., 3., 0.5]));
+        Ok(())
+    }
+
+    #[test]
     fn rejects_unknown_boundaries_mixed_values_and_dynamic_broadcasts() {
         let a = TensorExpr::input("x", vec![3]);
         let graph: TensorGraph<f32> = (-a.clone().cast(ValueDType::BF16)).into();

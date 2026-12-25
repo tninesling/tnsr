@@ -83,6 +83,16 @@ impl<D: TileDType, G> From<TensorGraph<D, G>> for TileGraph {
 }
 
 impl TileGraph {
+    /// Package standalone kernels in launch order for offline code generation.
+    pub fn from_kernels(kernels: impl IntoIterator<Item = TileIR>) -> Result<Self> {
+        let mut result = Self::from_graph(&TensorGraph::<f32>::new());
+        for kernel in kernels {
+            kernel.validate_layouts()?;
+            result.graph.add_node(kernel);
+        }
+        Ok(result)
+    }
+
     /// Validate layouts and optimize indices in physical and diagnostic tile kernels.
     pub fn optimize_indices(&mut self) -> Result<()> {
         for ir in self.graph.node_weights_mut() {

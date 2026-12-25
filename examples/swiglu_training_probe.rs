@@ -1,4 +1,4 @@
-//! Explicit stable SwiGLU VJP qualification. GPU execution requires --gpu.
+//! Stable SwiGLU VJP qualification. GPU execution requires --gpu.
 use anyhow::{Result, ensure};
 use clap::Parser;
 use tnsr::tile::swiglu::SwiGluTraining;
@@ -14,6 +14,9 @@ struct Args {
     ptx: bool,
     #[arg(long)]
     gpu: bool,
+    /// Ask the pointwise compiler to choose the forward/backward save set.
+    #[arg(long)]
+    generated: bool,
     /// Matched captured primitive-versus-fused samples; no full-model claim.
     #[arg(long, default_value_t = 20)]
     samples: usize,
@@ -27,12 +30,35 @@ fn main() -> Result<()> {
         args.samples >= 2 && args.repeats > 0,
         "at least two samples and positive repeats required"
     );
-    let training = SwiGluTraining::new(vec![args.rows, args.width])?;
-    let forward = training.lower_forward()?;
-    let backward = training.lower_backward()?;
+    let shape = [args.rows, args.width];
+    let ((forward, backward), values, candidates, saved) = if args.generated {
+        use tnsr::compiler::{AnalyticalFusionScorer, PointwisePlan};
+        let plan =
+            PointwisePlan::compile(&shape, &AnalyticalFusionScorer::default(), |[gate, up]| {
+                tnsr::tensor::silu(gate) * up
+            })?;
+        (
+            plan.lower("swiglu_forward", "swiglu_backward")?,
+            plan.scalar_values(),
+            plan.candidate_count,
+            plan.saved.len(),
+        )
+    } else {
+        let training = SwiGluTraining::new(shape.to_vec())?;
+        (
+            (training.lower_forward()?, training.lower_backward()?),
+            [
+                training.forward_scalar_operations(),
+                training.backward_scalar_operations(),
+            ],
+            1,
+            0,
+        )
+    };
+    let n = args.rows * args.width;
     for kernel in [&forward, &backward] {
         ensure!(
-            matches!(kernel.body.stmts.first(), Some(tnsr::tile::Stmt::BoundsCheck { extent }) if *extent == training.extent()),
+            matches!(kernel.body.stmts.first(), Some(tnsr::tile::Stmt::BoundsCheck { extent }) if *extent == n),
             "expected leading extent check for {}",
             kernel.kernel_name
         );
@@ -47,11 +73,16 @@ fn main() -> Result<()> {
             })
             .collect::<Vec<_>>()
     });
+    #[cfg(feature = "cuda")]
+    let source = || -> Result<String> {
+        let tiles = tnsr::tile::TileGraph::from_kernels([forward.clone(), backward.clone()])?;
+        Ok(tnsr::ptx::PtxGraph::from(tiles).to_ptx())
+    };
     let ptx_sha256 = if args.ptx {
         #[cfg(feature = "cuda")]
         {
             use ring::digest::{SHA256, digest};
-            let source = tnsr::ptx::swiglu::module_source(&training)?;
+            let source = source()?;
             Some(
                 digest(&SHA256, source.as_bytes())
                     .as_ref()
@@ -68,16 +99,16 @@ fn main() -> Result<()> {
     println!(
         "{}",
         serde_json::json!({
-            "shape":training.shape(), "elements":training.extent(),
-            "forward_scalar_values":training.forward_scalar_operations(),
-            "backward_scalar_values":training.backward_scalar_operations(),
+            "shape":shape, "elements":n,
+            "forward_scalar_values":values[0],
+            "backward_scalar_values":values[1],
             "forward_parameters":forward.params.len(), "backward_parameters":backward.params.len(),
-            "abi":abi, "ptx_sha256":ptx_sha256, "automatic_selection":false
+            "abi":abi, "ptx_sha256":ptx_sha256, "automatic_selection":args.generated, "candidates":candidates, "saved":saved
         })
     );
     if args.gpu {
         #[cfg(feature = "cuda")]
-        return gpu(&args, &training);
+        return gpu(&args, n, saved, source()?);
         #[cfg(not(feature = "cuda"))]
         anyhow::bail!("--gpu requires --features cuda");
     }
@@ -174,7 +205,7 @@ fn primitive_training_graph(
 }
 
 #[cfg(feature = "cuda")]
-fn gpu(args: &Args, training: &SwiGluTraining) -> Result<()> {
+fn gpu(args: &Args, n: usize, saved: usize, source: String) -> Result<()> {
     use anyhow::Context;
     use cudarc::{
         driver::{
@@ -189,7 +220,7 @@ fn gpu(args: &Args, training: &SwiGluTraining) -> Result<()> {
         graph::{NodeIndex, TensorGraph, TensorGraphNode},
         ptx::{
             PtxExecutor, PtxPlanAction,
-            swiglu::{BACKWARD_KERNEL, FORWARD_KERNEL, module_source},
+            swiglu::{BACKWARD_KERNEL, FORWARD_KERNEL},
         },
         tensor::{Parameter, TensorExpr},
     };
@@ -225,7 +256,7 @@ fn gpu(args: &Args, training: &SwiGluTraining) -> Result<()> {
         allocated_bytes: usize,
         samples_us: Vec<f64>,
     }
-    let n = training.extent();
+
     let mut gate: Vec<f32> = (0..n).map(|i| ((i % 257) as f32 - 128.0) * 0.125).collect();
     let mut up: Vec<f32> = (0..n).map(|i| ((i % 31) as f32 - 15.0) * 0.125).collect();
     let mut incoming: Vec<f32> = (0..n).map(|i| ((i % 19) as f32 - 9.0) * 0.03125).collect();
@@ -406,11 +437,11 @@ fn gpu(args: &Args, training: &SwiGluTraining) -> Result<()> {
         samples_us: Vec::new(),
     });
 
-    let fused_module = device.load_module(Ptx::from_src(module_source(training)?))?;
+    let fused_module = device.load_module(Ptx::from_src(source))?;
     let forward_kernel = fused_module.load_function(FORWARD_KERNEL)?;
     let backward_kernel = fused_module.load_function(BACKWARD_KERNEL)?;
     let fused_resources = serde_json::json!({"forward_registers":forward_kernel.num_regs()?, "backward_registers":backward_kernel.num_regs()?, "forward_local_bytes":forward_kernel.local_size_bytes()?, "backward_local_bytes":backward_kernel.local_size_bytes()?});
-    let storage = vec![
+    let mut storage = vec![
         stream.memcpy_stod(&gate)?,
         stream.memcpy_stod(&up)?,
         stream.memcpy_stod(&incoming)?,
@@ -418,6 +449,10 @@ fn gpu(args: &Args, training: &SwiGluTraining) -> Result<()> {
         stream.alloc_zeros::<f32>(n)?,
         stream.alloc_zeros::<f32>(n)?,
     ];
+    for _ in 0..saved {
+        storage.push(stream.alloc_zeros::<f32>(n)?);
+    }
+    let scratch = 6..storage.len();
     let pointers: Vec<u64> = storage.iter().map(|s| s.device_ptr(&stream).0).collect();
     let config = LaunchConfig {
         grid_dim: (u32::try_from(n.div_ceil(256))?, 1, 1),
@@ -426,11 +461,11 @@ fn gpu(args: &Args, training: &SwiGluTraining) -> Result<()> {
     };
     let submit = || -> Result<()> {
         let mut forward = stream.launch_builder(&forward_kernel);
-        for &i in &[0, 1, 3] {
+        for i in [0, 1, 3].into_iter().chain(scratch.clone()) {
             forward.arg(&pointers[i]);
         }
         let mut backward = stream.launch_builder(&backward_kernel);
-        for &i in &[0, 1, 2, 4, 5] {
+        for i in [0, 1, 2].into_iter().chain(scratch.clone()).chain([4, 5]) {
             backward.arg(&pointers[i]);
         }
         // SAFETY: bindings are live, disjoint contiguous f32 arrays of n
@@ -464,7 +499,7 @@ fn gpu(args: &Args, training: &SwiGluTraining) -> Result<()> {
         storage,
         outputs: [3, 4, 5],
         launches: 2,
-        allocated_bytes: 6 * n * 4,
+        allocated_bytes: (6 + saved) * n * 4,
         samples_us: Vec::new(),
     });
     for _ in 0..5 {
@@ -502,7 +537,7 @@ fn gpu(args: &Args, training: &SwiGluTraining) -> Result<()> {
     };
     let baseline_total: f64 = modes[0].samples_us.iter().sum();
     let candidate_total: f64 = modes[1].samples_us.iter().sum();
-    let results: Vec<_> = modes.iter().enumerate().map(|(i,m)| serde_json::json!({"variant":if i==0 {"ordinary_primitive_fusion"} else {"explicit_stable_swiglu_training"}, "launches_per_pair":m.launches,"preallocated_bytes":m.allocated_bytes,"median_us":median(&m.samples_us),"samples_us":m.samples_us})).collect();
+    let results: Vec<_> = modes.iter().enumerate().map(|(i,m)| serde_json::json!({"variant":if i==0 {"ordinary_primitive_fusion"} else if args.generated {"compiler_pointwise_training"} else {"explicit_stable_swiglu_training"}, "launches_per_pair":m.launches,"preallocated_bytes":m.allocated_bytes,"median_us":median(&m.samples_us),"samples_us":m.samples_us})).collect();
     println!(
         "{}",
         serde_json::json!({"qualified":true,"reference":"primitive GPU stable SiLU autograd, all3 outputs, NaN classes and original finite gates", "protocol":"alternating variant order; resident storage; CUDA-graph repetitions; CUDA events; uploads/readback excluded; objective wrapper removed", "repeats":args.repeats,"results":results,"captured_activation_throughput_ratio":baseline_total/candidate_total,"fused_resources":fused_resources,"full_model_speedup":null})

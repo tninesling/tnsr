@@ -4,12 +4,10 @@
 //! its masks, quotients and gradient accumulation order. It deliberately avoids
 //! the algebraically simplified sigmoid derivative. Forward saves only gate/up
 //! operands; backward recomputes inexpensive scalar locals in registers.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 
-use crate::graph::{NodeIndex, TensorGraph, TensorGraphNode};
-use crate::tensor::{Parameter, Shape};
-
-use super::{F32Pointwise, TileIR, pointwise::extent};
+use super::{F32Pointwise, PointwiseVjp, TileIR, pointwise::extent};
+use crate::tensor::Shape;
 
 /// A bounded homogeneous-F32 training schedule, independent of reduction policy.
 ///
@@ -29,41 +27,11 @@ impl SwiGluTraining {
     pub fn new(shape: Shape) -> Result<Self> {
         ensure!(!shape.is_empty(), "SwiGLU shape must be nonempty");
         let extent = extent(&shape)?;
-        let gate = Parameter::new(vec![0.0], vec![1]);
-        let up = Parameter::new(vec![0.0], vec![1]);
-        let gate_id = gate.id();
-        let up_id = up.id();
-        let graph: TensorGraph<f32> = (crate::tensor::silu(gate) * up).into();
-        let output = *graph.toposort().last().context("empty SwiGLU template")?;
-        // with_gradients appends its scalar loss seed first. Replace that seed
-        // with dvalue, so no extra multiply-by-one enters the actual VJP.
-        let seed = NodeIndex::new(graph.graph.node_count());
-        let graph = graph.with_gradients(output);
-        ensure!(
-            matches!(&graph[seed], TensorGraphNode::Constant {data, ..} if data.as_slice() == [1.0]),
-            "SwiGLU autodiff seed contract changed"
-        );
-        let parameter = |target| {
-            graph
-                .graph
-                .node_indices()
-                .find(
-                    |&n| matches!(graph[n], TensorGraphNode::Parameter { id, .. } if id == target),
-                )
-                .context("missing SwiGLU input")
-        };
-        let gate = parameter(gate_id)?;
-        let up = parameter(up_id)?;
-        let gradients = &graph.gradient_metadata().param_to_grad;
-        let gate_gradient = *gradients
-            .get(&gate_id)
-            .context("missing SwiGLU gate gradient")?;
-        let up_gradient = *gradients
-            .get(&up_id)
-            .context("missing SwiGLU up gradient")?;
-        let forward = F32Pointwise::extract(&graph, &[gate, up], &[output])?;
+        let vjp = PointwiseVjp::trace(|[gate, up]| crate::tensor::silu(gate) * up)?;
+        let forward = F32Pointwise::extract(&vjp.graph, &vjp.inputs, &[vjp.forward])?;
+        let [gate, up] = vjp.inputs;
         let backward =
-            F32Pointwise::extract(&graph, &[gate, up, seed], &[gate_gradient, up_gradient])?;
+            F32Pointwise::extract(&vjp.graph, &[gate, up, vjp.incoming], &vjp.gradients)?;
         Ok(Self {
             shape,
             extent,
@@ -96,7 +64,8 @@ impl SwiGluTraining {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::TensorExpr;
+    use crate::graph::TensorGraph;
+    use crate::tensor::{Parameter, TensorExpr};
     use crate::tile::Stmt;
     use crate::{Executor, SimpleExecutor};
     use std::collections::HashMap;

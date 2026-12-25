@@ -19,24 +19,40 @@ def options(argv):
     mode.add_argument("--plan-only", action="store_true", help="run just the CPU memory planner")
     p.add_argument("--dry-run", action="store_true", help="preview commands without launching the probe")
     p.add_argument("--probe", default="target/release/examples/rotary_decoder_probe")
-    p.add_argument("--model", default="32m", choices=["32m", "126m"])
+    p.add_argument("--model", default="32m", choices=["32m", "126m", "250m", "350m"])
     p.add_argument("--sequence", type=int, default=128,
                    choices=[128, 256, 512, 1024, 1536, 2048, 3072, 4096, 8192])
     p.add_argument("--steps", type=int, default=10, help="total steps including warmup")
     p.add_argument("--warmup", type=int, default=2, help="exclude these steps from timing medians")
     p.add_argument("--accumulations", type=int, default=1)
-    p.add_argument("--fp8-weight-cache", action="store_true", help="add three cached FP8 controls")
+    p.add_argument("--microbatch-rows", type=int, default=1)
+    p.add_argument("--checkpoint-blocks", type=int)
+    p.add_argument("--agent", action="store_true",
+                   help="masked weighted loss, local window 512, every fourth layer global")
+    p.add_argument("--fused-only", action="store_true", help="skip dense and staged optimizer controls")
+    p.add_argument("--autotune-matmuls", action="store_true",
+                   help="compare BF16 fused with search, repeat if TNSR_AUTOTUNE_CACHE_DIR is set")
+    p.add_argument("--fp8-weight-cache", action="store_true", help="add cached FP8 controls")
     args = p.parse_args(argv)
     if not 0 <= args.warmup < args.steps:
         p.error("require 0 <= warmup < steps")
     if args.accumulations < 1 or (args.fp8_weight_cache and args.accumulations < 2):
         p.error("use positive accumulations and at least two with --fp8-weight-cache")
+    if args.microbatch_rows < 1 or (args.checkpoint_blocks is not None and args.checkpoint_blocks < 1):
+        p.error("microbatch rows and checkpoint interval must be positive")
+    if args.plan_only and args.autotune_matmuls:
+        p.error("measurement needs a GPU, omit --autotune-matmuls for CPU planning")
     return args
 
 
 def commands(args):
     common = [args.probe, str(args.sequence), "--model", args.model, "--streaming-swiglu",
               "--steps", str(args.steps), "--accumulations", str(args.accumulations)]
+    common.extend(["--microbatch-rows", str(args.microbatch_rows)])
+    if args.agent:
+        common.extend(["--agent-loss", "--window", "512", "--global-every", "4"])
+    if args.checkpoint_blocks:
+        common.extend(["--checkpoint-blocks", str(args.checkpoint_blocks)])
     if args.plan_only:
         common.append("--plan-only")
     modes = {"bf16": [], "fp8": ["--native-fp8"]}
@@ -45,7 +61,13 @@ def commands(args):
     for compute, flags in modes.items():
         for state, storage in [("dense", []), ("packed", ["--packed-moments"]),
                                ("fused", ["--fused-packed-adamw"])]:
-            yield f"{compute}_{state}", common + flags + storage
+            if not args.fused_only or state == "fused":
+                yield f"{compute}_{state}", common + flags + storage
+    if args.autotune_matmuls:
+        tuned = common + ["--fused-packed-adamw", "--autotune-matmuls"]
+        yield "bf16_tuned_fused", tuned
+        if os.environ.get("TNSR_AUTOTUNE_CACHE_DIR"):
+            yield "bf16_tuned_repeat_fused", tuned
 
 
 def fields(line):
@@ -56,13 +78,25 @@ def summarize(args, name, output):
     lines = output.splitlines()
     headers = {}
     for line in lines:
-        if line.startswith(("parameters=", "optimizer=", "moment_bits=", "fused_packed_adamw=")):
+        if line.startswith(("parameters=", "optimizer=", "moment_bits=", "fused_packed_adamw=", "agent_loss=", "setup_s=")):
             headers.update(fields(line))
     if (int(headers["sequence"]) != args.sequence or headers["optimizer"] != "adamw"
             or int(headers["moment_bits"]) != (32 if name.endswith("_dense") else 8)
             or headers["fused_packed_adamw"] != str(name.endswith("_fused")).lower()):
         raise ValueError("probe shape or optimizer mismatch")
+    tokens = args.sequence * args.microbatch_rows * args.accumulations
+    if (int(headers["rows"]) != args.microbatch_rows or int(headers["positions_per_update"]) != tokens
+            or headers["agent_loss"] != str(args.agent).lower()
+            or int(headers["checkpoint_interval"]) != (args.checkpoint_blocks or 0)):
+        raise ValueError("probe objective, batch or checkpoint mismatch")
     result = dict(parameters=int(headers["parameters"]))
+    tuning = [json.loads(line.split("=", 1)[1]) for line in lines if line.startswith("autotune=")]
+    if len(tuning) != int(name.startswith("bf16_tuned_")):
+        raise ValueError("unexpected schedule search mode")
+    if tuning:
+        reports = tuning[0]["reports"]
+        result["autotune"] = dict(tuning[0], disk_hits=sum("disk=hit" in r for r in reports),
+                                  disk_misses=sum("disk=miss" in r for r in reports))
     cached = name.startswith("fp8_cached_")
     fp8 = [line for line in lines if line.startswith("native_fp8=")]
     if len(fp8) != int(name.startswith("fp8_")):
@@ -82,12 +116,15 @@ def summarize(args, name, output):
         plan, = (fields(line) for line in lines if line.startswith("microbatch_rows="))
         payload = json.loads(plan["logical_plan"])
         total = int(plan["estimated_bytes"])
-        if int(plan["microbatch_rows"]) != 1 or total <= 0 or sum(payload.values()) != total:
+        if int(plan["microbatch_rows"]) != args.microbatch_rows or total <= 0 or sum(payload.values()) != total:
             raise ValueError("inconsistent memory estimate")
         return dict(result, logical_plan=payload, estimated_mib=total / 2**20)
 
     if [int(s["step"]) for s in steps] != list(range(1, args.steps + 1)):
         raise ValueError("missing or out-of-order steps")
+    result["setup_s"] = float(headers["setup_s"])
+    if not math.isfinite(result["setup_s"]) or result["setup_s"] < 0:
+        raise ValueError("invalid setup time")
     traces = []
     for s in steps:
         row = {k: float(s[k]) for k in ("loss", "grad_norm", "seconds", "tokens_per_s")}
@@ -98,7 +135,6 @@ def summarize(args, name, output):
         if row["kernel_launches"] <= 0 or not 0 < row["pool_used_high_mib"] <= row["pool_reserved_high_mib"]:
             raise ValueError("invalid launch or pool counts")
         # The probe rounds elapsed seconds to 8 decimals and throughput to an integer.
-        tokens = args.sequence * args.accumulations
         error = abs(row["seconds"] * row["tokens_per_s"] - tokens)
         if error > row["seconds"] * 0.51 + row["tokens_per_s"] * 5.1e-9:
             raise ValueError("timing does not match accumulation count")
@@ -131,17 +167,22 @@ def run(args):
         env = dict(os.environ, CUDA_VISIBLE_DEVICES="") if args.plan_only else None
         log = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, text=True, env=env, timeout=1800)
         row.update(summarize(args, name, log.stdout))
-        base = results["bf16_dense"]
+        baseline = "bf16_fused" if args.fused_only else "bf16_dense"
+        base = results[baseline]
         if row["parameters"] != base["parameters"]:
             raise ValueError("parameter count changed")
         if args.plan_only:
-            row["estimated_mib_saved_vs_bf16_dense"] = base["estimated_mib"] - row["estimated_mib"]
+            row[f"estimated_mib_saved_vs_{baseline}"] = base["estimated_mib"] - row["estimated_mib"]
         else:
-            row["speedup_vs_bf16_dense"] = row["median_tokens_per_s"] / base["median_tokens_per_s"]
-            row["pool_mib_saved_vs_bf16_dense"] = base["peak_pool_used_mib"] - row["peak_pool_used_mib"]
+            row[f"speedup_vs_{baseline}"] = row["median_tokens_per_s"] / base["median_tokens_per_s"]
+            row[f"pool_mib_saved_vs_{baseline}"] = base["peak_pool_used_mib"] - row["peak_pool_used_mib"]
             # Compare each optimized path with its directly corresponding control.
             controls = []
-            if name.endswith("_fused"):
+            if name == "bf16_tuned_repeat_fused":
+                controls.append("bf16_tuned_fused")
+            if name.endswith("_fused") and name != "bf16_fused":
+                controls.append("bf16_fused")
+            if name.endswith("_fused") and name.replace("_fused", "_packed") in results:
                 controls.append(name.replace("_fused", "_packed"))
             if name.startswith("fp8_cached_"):
                 controls.append(name.replace("_cached", ""))
@@ -149,13 +190,15 @@ def run(args):
                 other = results[ref]
                 pairs = list(zip(row["steps"], other["steps"]))
                 row.setdefault("comparisons", {})[ref] = dict(
+                    setup_seconds_saved=other["setup_s"] - row["setup_s"],
                     speedup=row["median_tokens_per_s"] / other["median_tokens_per_s"],
                     pool_used_mib_saved=other["peak_pool_used_mib"] - row["peak_pool_used_mib"],
                     launches_removed=other["median_kernel_launches"] - row["median_kernel_launches"],
                     max_loss_delta=max(abs(a["loss"] - b["loss"]) for a, b in pairs),
                     max_norm_delta=max(abs(a["grad_norm"] - b["grad_norm"]) for a, b in pairs))
     return dict(dry_run=preview, plan_only=args.plan_only, model=args.model, sequence=args.sequence,
-                accumulations=args.accumulations, steps=args.steps, warmup=args.warmup, results=results)
+                accumulations=args.accumulations, microbatch_rows=args.microbatch_rows, agent=args.agent,
+                checkpoint_blocks=args.checkpoint_blocks, steps=args.steps, warmup=args.warmup, results=results)
 
 
 if __name__ == "__main__":

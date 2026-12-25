@@ -14,8 +14,13 @@ def log(cmd):
     packed = fused or "--packed-moments" in cmd
     cache = "--fp8-weight-cache" in cmd
     plan = "--plan-only" in cmd
-    lines = ["parameters=32000000 sequence=128 graph_s=0.031",
-             "optimizer=adamw checkpoint_interval=0",
+    accum = int(cmd[cmd.index("--accumulations") + 1])
+    rows = int(cmd[cmd.index("--microbatch-rows") + 1])
+    weighted = "--agent-loss" in cmd
+    interval = int(cmd[cmd.index("--checkpoint-blocks") + 1]) if "--checkpoint-blocks" in cmd else 0
+    lines = [f"agent_loss={str(weighted).lower()} rows={rows} positions_per_update={128*accum*rows}",
+             "parameters=32000000 sequence=128 graph_s=0.031",
+             f"optimizer=adamw checkpoint_interval={interval}",
              f"moment_bits={8 if packed else 32}", f"fused_packed_adamw={str(fused).lower()}"]
     if "--native-fp8" in cmd:
         info = dict(forward=41, input_gradient=41, weight_gradient=41,
@@ -27,14 +32,16 @@ def log(cmd):
             lines.append(f"native_fp8=Fp8Info {{ {fields} }}")
     if plan:
         size = (256 if packed else 512) * 2**20
-        lines.append(f'microbatch_rows=1 estimated_bytes={size} logical_plan={{"moments_bytes":{size}}}')
+        lines.append(f'microbatch_rows={rows} estimated_bytes={size} logical_plan={{"moments_bytes":{size}}}')
         return "\n".join(lines)
-    accum = int(cmd[cmd.index("--accumulations") + 1])
+    lines.append("setup_s=0.8")
+    if "--autotune-matmuls" in cmd:
+        lines.append('autotune={"local_hits":10,"reports":["GEMM disk=hit"],"replacements":3}')
     for step, speed in enumerate([100, 8000, 16000, 10000], 1):
         speed *= 2 if fused else 1
         pool = (800 if step == 1 else 640) - (256 if packed else 0)
         launches = 100 if step == 1 else 48
-        lines.append(f"step={step} loss={6-step}.00000 grad_norm=1.5000 seconds={128*accum/speed:.8f} "
+        lines.append(f"step={step} loss={6-step}.00000 grad_norm=1.5000 seconds={128*accum*rows/speed:.8f} "
                      f"tokens_per_s={speed} pool_used_high_mib={pool} pool_reserved_high_mib=900 "
                      f"kernel_launches={launches}")
         if cache:
@@ -77,6 +84,31 @@ class Comparison(unittest.TestCase):
         self.assertEqual(fused["comparisons"]["fp8_cached_packed"]["speedup"], 2)
         self.assertEqual(fused["comparisons"]["fp8_fused"]["max_loss_delta"], 0)
         self.assertEqual((fused["first_loss"], fused["last_loss"], fused["last_grad_norm"]), (5, 2, 1.5))
+
+    def test_agent_matched_controls(self, run):
+        run.side_effect = lambda cmd, **kw: bench.subprocess.CompletedProcess(cmd, 0, log(cmd))
+        options = ["--model", "350m", "--fused-only", "--agent", "--checkpoint-blocks", "2",
+                   "--microbatch-rows", "2", "--accumulations", "4", "--fp8-weight-cache"]
+        plan = bench.run(bench.options(options + ["--plan-only"]))
+        self.assertEqual(list(plan["results"]), ["bf16_fused", "fp8_fused", "fp8_cached_fused"])
+        args = bench.options(options + ["--gpu", "--steps", "4", "--autotune-matmuls"])
+        with patch.dict(bench.os.environ, {"TNSR_AUTOTUNE_CACHE_DIR": "cache"}):
+            results = bench.run(args)["results"]
+        repeat = results["bf16_tuned_repeat_fused"]
+        self.assertEqual(repeat["autotune"]["disk_hits"], 1)
+        self.assertEqual(repeat["comparisons"]["bf16_tuned_fused"]["setup_seconds_saved"], 0)
+        tuned = results["bf16_tuned_fused"]
+        self.assertIn("--window", tuned["command"])
+        self.assertEqual(tuned["autotune"]["replacements"], 3)
+        self.assertEqual(tuned["setup_s"], 0.8)
+        self.assertEqual(results["fp8_fused"]["comparisons"]["bf16_fused"]["speedup"], 1)
+        self.assertEqual(tuned["speedup_vs_bf16_fused"], 1)
+        valid = log(tuned["command"])
+        for malformed in [valid.replace("agent_loss=true", "agent_loss=false"),
+                          valid.replace("rows=2", "rows=1"), valid.replace("autotune=", "missing="),
+                          valid.replace("positions_per_update=1024", "positions_per_update=512")]:
+            with self.assertRaises(ValueError):
+                bench.summarize(args, "bf16_tuned_fused", malformed)
 
     def test_rejects_incomplete_nonfinite_and_fallback_results(self, run):
         args = bench.options(["--gpu", "--steps", "4"])

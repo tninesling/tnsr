@@ -10,7 +10,9 @@ mod plan;
 pub use plan::*;
 pub mod fusion_cost;
 mod lowering;
+mod pointwise;
 pub use fusion_cost::{AnalyticalFusionScorer, FusionCost, FusionFeatures, FusionScorer};
+pub use pointwise::PointwisePlan;
 pub use tile::{DType, MatMulCapabilities, MatMulPrecision, MatMulSchedule, ReductionSchedule};
 
 /// Constraints that affect graph partitioning before kernels are scheduled.

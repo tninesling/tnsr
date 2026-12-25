@@ -1,5 +1,4 @@
 //! Exact ordered forward scope and codegen qualification.
-use super::cooperative_ordered_forward::lower_forward;
 use super::forward_eligible as eligible_original_forward;
 use super::*;
 const VOCABULARY: usize = 4096;
@@ -45,24 +44,24 @@ fn render(
         ctx.param_ptrs.insert(name.into(), pointer);
         ctx.param_dtypes.insert(name.into(), dtype);
     }
+    let (mut tiles, out) = fixture(1, VOCABULARY);
+    let ir = &mut tiles.graph[out];
+    ir.params
+        .iter_mut()
+        .find(|p| p.name == "logits")
+        .unwrap()
+        .dtype = dtype;
+    ir.params
+        .iter_mut()
+        .find(|p| p.name == "targets")
+        .unwrap()
+        .dtype = target_dtype;
     if cooperative {
-        lower_forward(&mut func, &mut ctx);
-    } else {
-        let row = forward_row(&mut func, &mut ctx);
-        let row_start = multiply_u64(&mut func, row.clone(), VOCABULARY);
-        let (maximum, sum) =
-            emit_row_softmax_stats(&mut func, &mut ctx, row_start.clone(), VOCABULARY);
-        let target = load_index_at(&mut func, &ctx, "targets", row.clone());
-        let offset = func.add_u64_register();
-        func.add_inst(Inst::add_u64(offset.clone(), row_start, target));
-        let value = load_param_f32_at(&mut func, &ctx, "logits", offset);
-        let shifted = func.add_f32_register();
-        func.add_inst(Inst::sub_f32(shifted.clone(), maximum, value));
-        let logarithm = emit_log(&mut func, sum);
-        let loss = func.add_f32_register();
-        func.add_inst(Inst::add_f32(loss.clone(), shifted, logarithm));
-        store_param_f32_at(&mut func, &ctx, "output", row, loss);
+        assert!(enable_cooperative_ordered_forward(ir, 49152));
+        assert!(!enable_cooperative_ordered_forward(ir, 49152));
     }
+    ctx.indexed_loss_rows = Some(schedule_for_ir(ir).unwrap());
+    lower_forward(&mut func, &mut ctx, VOCABULARY, cooperative);
     func.add_inst(Inst::Label(ctx.return_label));
     func.add_inst(Inst::Ret);
     let mut module = crate::ptx::Module::new_with_target(target.compute_capability);

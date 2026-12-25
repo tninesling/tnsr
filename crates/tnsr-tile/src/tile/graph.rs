@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 #[allow(dead_code)]
+#[derive(Clone)]
 pub struct TileGraph {
     pub graph: Graph<TileIR, usize>,
     pub region_kernels: Vec<TileRegionKernel>,
@@ -26,6 +27,7 @@ pub struct TileGraph {
     pub physical_nodes: Option<HashSet<NodeIndex>>,
 }
 
+#[derive(Clone)]
 pub struct TileRegionKernel {
     pub region_id: usize,
     pub ir: TileIR,

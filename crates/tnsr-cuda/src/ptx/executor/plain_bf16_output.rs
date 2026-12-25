@@ -20,23 +20,6 @@ fn force_rejection<T>(run: impl FnOnce() -> T) -> T {
         run()
     })
 }
-fn clone_tiles(t: &TileGraph) -> TileGraph {
-    let regions = |v: &[crate::tile::graph::TileRegionKernel]| {
-        v.iter()
-            .map(|k| crate::tile::graph::TileRegionKernel {
-                region_id: k.region_id,
-                ir: k.ir.clone(),
-            })
-            .collect()
-    };
-    TileGraph {
-        graph: t.graph.clone(),
-        region_kernels: regions(&t.region_kernels),
-        reduction_region_kernels: regions(&t.reduction_region_kernels),
-        matmul_region_kernels: regions(&t.matmul_region_kernels),
-        physical_nodes: t.physical_nodes.clone(),
-    }
-}
 impl<D: CudaDType> PtxExecutor<D> {
     pub(super) fn compile_tile_variant_with_plan(
         &self,
@@ -75,7 +58,7 @@ impl<D: CudaDType> PtxExecutor<D> {
         // Clone the complete optimized baseline only after at least one exact
         // proof succeeds. Existing CE candidate/fallback compilation is applied
         // independently to either module; its metadata stays tied to its body.
-        let baseline = clone_tiles(&tiles);
+        let baseline = tiles.clone();
         let selected = rewrites.iter().map(|(id, _)| *id).collect::<HashSet<_>>();
         for (id, ir) in rewrites {
             let kernel = tiles

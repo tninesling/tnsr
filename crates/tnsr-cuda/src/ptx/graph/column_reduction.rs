@@ -173,52 +173,21 @@ fn lower_columns<'a>(
         shared_base.clone(),
         Operand::symbol("reduction_partials"),
     ));
-    let address = shared_address_for_lane(func, shared_base.clone(), local.clone());
-    func.add_inst(Inst::StSharedF32 {
-        addr: address,
-        src: vec![accumulator.clone()],
-        vec: super::super::instructions::VecWidth::Scalar,
-    });
-    func.add_inst(Inst::BarSync { barrier_id: 0 });
-    for stride in [64u64, 32, 16, 8, 4, 2, 1] {
-        let skip = next_label(ctx, "column_reduction_tree_skip");
-        let inactive = func.add_predicate_register();
-        func.add_inst(Inst::setp_ge_u64(
-            inactive.clone(),
-            row_lane.clone(),
-            Operand::imm_u64(stride),
-        ));
-        func.add_inst(Inst::Bra {
-            condition: inactive,
-            target: skip,
-        });
-        let peer = func.add_u64_register();
-        func.add_inst(Inst::add_u64(
-            peer.clone(),
-            local.clone(),
-            Operand::imm_u64(stride * q),
-        ));
-        let peer_address = shared_address_for_lane(func, shared_base.clone(), peer);
-        let peer_value = func.add_f32_register();
-        func.add_inst(Inst::LdSharedF32 {
-            dst: vec![peer_value.clone()],
-            addr: peer_address,
-            vec: super::super::instructions::VecWidth::Scalar,
-        });
-        func.add_inst(Inst::add_f32(
-            accumulator.clone(),
-            accumulator.clone(),
-            peer_value,
-        ));
-        let address = shared_address_for_lane(func, shared_base.clone(), local.clone());
-        func.add_inst(Inst::StSharedF32 {
-            addr: address,
-            src: vec![accumulator.clone()],
-            vec: super::super::instructions::VecWidth::Scalar,
-        });
-        func.add_inst(Inst::Label(skip));
-        func.add_inst(Inst::BarSync { barrier_id: 0 });
+    SharedTree {
+        lanes: 128,
+        spacing: q,
+        op: crate::tensor::ReduceOp::Sum,
+        join: "column_reduction_tree_skip",
+        reuse_address: false,
     }
+    .emit(
+        func,
+        ctx,
+        &accumulator,
+        row_lane.clone(),
+        local,
+        shared_base,
+    );
     // No barriers remain. Only a valid column's contributor0 evaluates the
     // original pure reduced epilogue and stores its unchanged typed result.
     let not_leader = func.add_predicate_register();

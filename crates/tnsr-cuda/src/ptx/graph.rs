@@ -158,60 +158,26 @@ impl PtxGraph {
         forward: bool,
         backward: bool,
     ) -> Option<TileGraph> {
-        let physical = |node| {
-            tiles
-                .physical_nodes
-                .as_ref()
-                .is_none_or(|nodes| nodes.contains(&node))
-        };
-        if !tiles.graph.node_indices().any(|node| {
-            physical(node)
-                && ((backward
-                    && indexed_loss::cooperative_ordered_eligible(
-                        &tiles.graph[node],
-                        shared_limit,
-                    ))
-                    || (forward
-                        && indexed_loss::forward_eligible(&tiles.graph[node], shared_limit)))
-        }) {
+        let eligible: Vec<_> = tiles
+            .graph
+            .node_indices()
+            .filter(|n| {
+                tiles
+                    .physical_nodes
+                    .as_ref()
+                    .is_none_or(|set| set.contains(n))
+            })
+            .filter_map(|n| {
+                indexed_loss::candidate(&tiles.graph[n], shared_limit, forward, backward)
+                    .map(|pass| (n, pass))
+            })
+            .collect();
+        if eligible.is_empty() {
             return None;
         }
-        let clone_regions = |regions: &[crate::tile::graph::TileRegionKernel]| {
-            regions
-                .iter()
-                .map(|k| crate::tile::graph::TileRegionKernel {
-                    region_id: k.region_id,
-                    ir: k.ir.clone(),
-                })
-                .collect()
-        };
-        let baseline = TileGraph {
-            graph: tiles.graph.clone(),
-            region_kernels: clone_regions(&tiles.region_kernels),
-            reduction_region_kernels: clone_regions(&tiles.reduction_region_kernels),
-            matmul_region_kernels: clone_regions(&tiles.matmul_region_kernels),
-            physical_nodes: tiles.physical_nodes.clone(),
-        };
-        for node in tiles.graph.node_indices().collect::<Vec<_>>() {
-            if tiles
-                .physical_nodes
-                .as_ref()
-                .is_some_and(|nodes| !nodes.contains(&node))
-            {
-                continue;
-            }
-            if backward {
-                indexed_loss::enable_cooperative_ordered_backward(
-                    &mut tiles.graph[node],
-                    shared_limit,
-                );
-            }
-            if forward {
-                indexed_loss::enable_cooperative_ordered_forward(
-                    &mut tiles.graph[node],
-                    shared_limit,
-                );
-            }
+        let baseline = tiles.clone();
+        for (node, pass) in eligible {
+            pass.apply(&mut tiles.graph[node]);
         }
         Some(baseline)
     }
@@ -233,11 +199,12 @@ impl PtxGraph {
         ))
     }
 
-    pub(crate) fn indexed_loss_cooperative_ordered_backward_nodes(&self) -> Vec<NodeIndex> {
+    fn cooperative_nodes(&self, pass: indexed_loss::Pass) -> Vec<NodeIndex> {
         self.indexed_loss_rows
             .iter()
             .filter_map(|(&node, s)| {
-                (s.cooperative_ordered_backward
+                (s.cooperative
+                    && s.pass == pass
                     && self
                         .physical_nodes
                         .as_ref()
@@ -245,6 +212,10 @@ impl PtxGraph {
                 .then_some(node)
             })
             .collect()
+    }
+
+    pub(crate) fn indexed_loss_cooperative_ordered_backward_nodes(&self) -> Vec<NodeIndex> {
+        self.cooperative_nodes(indexed_loss::Pass::Backward)
     }
 
     pub(crate) fn indexed_loss_cooperative_ordered_backward_programs(&self) -> usize {
@@ -252,17 +223,7 @@ impl PtxGraph {
     }
 
     pub(crate) fn indexed_loss_cooperative_ordered_forward_nodes(&self) -> Vec<NodeIndex> {
-        self.indexed_loss_rows
-            .iter()
-            .filter_map(|(&node, s)| {
-                (s.cooperative_ordered_forward
-                    && self
-                        .physical_nodes
-                        .as_ref()
-                        .is_none_or(|nodes| nodes.contains(&node)))
-                .then_some(node)
-            })
-            .collect()
+        self.cooperative_nodes(indexed_loss::Pass::Forward)
     }
 
     pub(crate) fn indexed_loss_cooperative_ordered_forward_programs(&self) -> usize {
@@ -1635,107 +1596,29 @@ fn lower_stmt<'a>(func: &mut Function<'a>, ctx: &mut LoweringContext<'a>, stmt: 
                 gradient,
             ));
         }
-        Stmt::IndexedCrossEntropyCooperativeOrdered { .. } => {
-            indexed_loss::lower_cooperative_ordered_forward(func, ctx)
-        }
-        Stmt::IndexedCrossEntropy {
-            vocabulary,
-            row_count: _,
-        } => {
-            let row = if let Some(schedule) = ctx.indexed_loss_rows {
-                debug_assert_eq!(schedule.vocabulary, *vocabulary);
-                indexed_loss::forward_row(func, ctx)
-            } else {
-                global_linear_tid(func)
-            };
-            let row_start = func.add_u64_register();
-            func.add_inst(Inst::mul_u64(
-                row_start.clone(),
-                row.clone(),
-                Operand::imm_u64(*vocabulary as u64),
-            ));
-            let (maximum, exponential_sum) =
-                emit_row_softmax_stats(func, ctx, row_start.clone(), *vocabulary);
-            let target = load_index_at(func, ctx, "targets", row.clone());
-            let target_offset = func.add_u64_register();
-            func.add_inst(Inst::add_u64(target_offset.clone(), row_start, target));
-            let target_logit = load_param_f32_at(func, ctx, "logits", target_offset);
-            let shifted = func.add_f32_register();
-            func.add_inst(Inst::sub_f32(shifted.clone(), maximum, target_logit));
-            let log_sum = emit_log(func, exponential_sum);
-            let loss = func.add_f32_register();
-            func.add_inst(Inst::add_f32(loss.clone(), shifted, log_sum));
-            store_param_f32_at(func, ctx, "output", row, loss);
-        }
-        Stmt::IndexedCrossEntropyBackwardCooperativeOrdered {
-            vocabulary,
-            row_count,
-        } => {
-            debug_assert_eq!(
-                ctx.indexed_loss_rows.map(|s| s.rows as usize),
-                Some(*row_count)
-            );
-            indexed_loss::lower_cooperative_ordered_backward(func, ctx, *vocabulary);
+        Stmt::IndexedCrossEntropy { vocabulary, .. }
+        | Stmt::IndexedCrossEntropyCooperativeOrdered { vocabulary, .. } => {
+            indexed_loss::lower_forward(
+                func,
+                ctx,
+                *vocabulary,
+                matches!(stmt, Stmt::IndexedCrossEntropyCooperativeOrdered { .. }),
+            )
         }
         Stmt::IndexedCrossEntropyBackward {
             vocabulary,
             row_count,
+        }
+        | Stmt::IndexedCrossEntropyBackwardCooperativeOrdered {
+            vocabulary,
+            row_count,
         } => {
-            if ctx.indexed_loss_rows.is_some() {
-                debug_assert_eq!(
-                    ctx.indexed_loss_rows.map(|s| s.rows as usize),
-                    Some(*row_count)
-                );
-                indexed_loss::lower_backward(func, ctx, *vocabulary);
-                return;
+            if let Some(schedule) = ctx.indexed_loss_rows {
+                debug_assert_eq!(schedule.rows as usize, *row_count);
+                indexed_loss::lower_backward(func, ctx, *vocabulary, schedule.cooperative);
+            } else {
+                indexed_loss::lower_element(func, ctx, *vocabulary);
             }
-            let tid = global_linear_tid(func);
-            let row = func.add_u64_register();
-            func.add_inst(Inst::div_u64(
-                row.clone(),
-                tid.clone(),
-                Operand::imm_u64(*vocabulary as u64),
-            ));
-            let row_start = func.add_u64_register();
-            func.add_inst(Inst::mul_u64(
-                row_start.clone(),
-                row.clone(),
-                Operand::imm_u64(*vocabulary as u64),
-            ));
-            let column = func.add_u64_register();
-            func.add_inst(Inst::sub_u64(
-                column.clone(),
-                tid.clone(),
-                row_start.clone(),
-            ));
-            let (maximum, exponential_sum) =
-                emit_row_softmax_stats(func, ctx, row_start, *vocabulary);
-            let logit = load_param_f32_at(func, ctx, "logits", tid.clone());
-            let shifted = func.add_f32_register();
-            func.add_inst(Inst::sub_f32(shifted.clone(), logit, maximum));
-            let exponential = emit_exp(func, shifted);
-            let probability = func.add_f32_register();
-            func.add_inst(Inst::div_f32(
-                probability.clone(),
-                exponential,
-                exponential_sum,
-            ));
-            let target = load_index_at(func, ctx, "targets", row.clone());
-            let is_target = func.add_predicate_register();
-            func.add_inst(Inst::setp_eq_u64(is_target.clone(), column, target));
-            let indicator = func.add_f32_register();
-            func.add_inst(Inst::selp_f32(
-                indicator.clone(),
-                Operand::imm_f32(1.0),
-                Operand::imm_f32(0.0),
-                is_target,
-            ));
-            let difference = func.add_f32_register();
-            func.add_inst(Inst::sub_f32(difference.clone(), probability, indicator));
-            let upstream = load_param_f32_at(func, ctx, "grad_output", row);
-            let gradient = func.add_f32_register();
-            func.add_inst(Inst::mul_f32(gradient.clone(), difference, upstream));
-            store_param_f32_at(func, ctx, "output", tid, gradient);
         }
         Stmt::Conv2d { geometry } => lower_conv2d(func, ctx, *geometry),
         Stmt::ConvTranspose2d { geometry } => lower_conv_transpose2d(func, ctx, *geometry),
@@ -2631,10 +2514,21 @@ fn begin_strided_counted_loop<'a>(
     initial: Operand<'a, U64>,
     step: u64,
 ) -> CountedLoop<'a> {
-    let counter = func.add_u64_register();
-    func.add_inst(Inst::mov_u64(counter.clone(), initial));
     let start = next_label(ctx, &format!("{prefix}_loop"));
     let end = next_label(ctx, &format!("{prefix}_end"));
+    counted_loop(func, start, end, limit, initial, step)
+}
+
+fn counted_loop<'a>(
+    func: &mut Function<'a>,
+    start: &'a str,
+    end: &'a str,
+    limit: usize,
+    initial: Operand<'a, U64>,
+    step: u64,
+) -> CountedLoop<'a> {
+    let counter = func.add_u64_register();
+    func.add_inst(Inst::mov_u64(counter.clone(), initial));
     func.add_inst(Inst::Label(start));
     let done = func.add_predicate_register();
     func.add_inst(Inst::setp_ge_u64(
@@ -2954,78 +2848,92 @@ fn block_reduce_f32<'a>(
         shared_base.clone(),
         Operand::symbol(shared_name),
     ));
-    let shared_address = shared_address_for_lane(func, shared_base.clone(), lane.clone());
-    func.add_inst(Inst::StSharedF32 {
-        addr: shared_address,
-        src: vec![accumulator.clone()],
-        vec: super::instructions::VecWidth::Scalar,
-    });
-    func.add_inst(Inst::BarSync { barrier_id: 0 });
-
-    let mut stride = thread_count / 2;
-    while stride != 0 {
-        let skip = next_label(ctx, "block_reduction_skip");
-        let inactive = func.add_predicate_register();
-        func.add_inst(Inst::setp_ge_u64(
-            inactive.clone(),
-            lane.clone(),
-            Operand::imm_u64(stride),
-        ));
-        func.add_inst(Inst::Bra {
-            condition: inactive,
-            target: skip,
-        });
-        let peer_lane = func.add_u64_register();
-        func.add_inst(Inst::add_u64(
-            peer_lane.clone(),
-            lane.clone(),
-            Operand::imm_u64(stride),
-        ));
-        let peer_byte_offset = func.add_u64_register();
-        func.add_inst(Inst::mul_u64(
-            peer_byte_offset.clone(),
-            peer_lane,
-            Operand::imm_u64(std::mem::size_of::<f32>() as u64),
-        ));
-        let peer_address = func.add_u64_register();
-        func.add_inst(Inst::add_u64(
-            peer_address.clone(),
-            shared_base.clone(),
-            peer_byte_offset,
-        ));
-        let peer = func.add_f32_register();
-        func.add_inst(Inst::LdSharedF32 {
-            dst: vec![peer.clone()],
-            addr: peer_address,
-            vec: super::instructions::VecWidth::Scalar,
-        });
-        match op {
-            crate::tensor::ReduceOp::Sum | crate::tensor::ReduceOp::Mean => func.add_inst(
-                Inst::add_f32(accumulator.clone(), accumulator.clone(), peer),
-            ),
-            crate::tensor::ReduceOp::Max => func.add_inst(Inst::max_f32(
-                accumulator.clone(),
-                accumulator.clone(),
-                peer,
-            )),
-        }
-        let lane_address = shared_address_for_lane(func, shared_base.clone(), lane.clone());
-        func.add_inst(Inst::StSharedF32 {
-            addr: lane_address,
-            src: vec![accumulator.clone()],
-            vec: super::instructions::VecWidth::Scalar,
-        });
-        func.add_inst(Inst::Label(skip));
-        func.add_inst(Inst::BarSync { barrier_id: 0 });
-        stride /= 2;
+    SharedTree {
+        lanes: thread_count,
+        spacing: 1,
+        op,
+        join: "block_reduction_skip",
+        reuse_address: false,
     }
-    let reduced_accumulator = func.add_f32_register();
-    func.add_inst(Inst::LdSharedF32 {
-        dst: vec![reduced_accumulator.clone()],
-        addr: shared_base,
-        vec: super::instructions::VecWidth::Scalar,
-    });
-    reduced_accumulator
+    .emit(
+        func,
+        ctx,
+        &accumulator,
+        lane.clone(),
+        lane,
+        shared_base.clone(),
+    );
+    read_shared(func, shared_base)
+}
+
+fn read_shared<'a>(func: &mut Function<'a>, address: Operand<'a, U64>) -> Operand<'a, F32> {
+    let value = func.add_f32_register();
+    func.add_inst(Inst::load_shared_scalar_f32(value.clone(), address));
+    value
+}
+
+/// One contiguous or interleaved reduction group per column. Only active
+/// contributors update shared memory, but the entire block reaches each barrier.
+/// With interleaved columns the group leader holds its own final accumulator.
+struct SharedTree {
+    lanes: u64,
+    spacing: u64,
+    op: crate::tensor::ReduceOp,
+    join: &'static str,
+    reuse_address: bool,
+}
+
+impl SharedTree {
+    fn emit<'a>(
+        &self,
+        func: &mut Function<'a>,
+        ctx: &mut LoweringContext<'a>,
+        acc: &Operand<'a, F32>,
+        lane: Operand<'a, U64>,
+        local: Operand<'a, U64>,
+        base: Operand<'a, U64>,
+    ) {
+        use crate::tensor::ReduceOp;
+        let own = shared_address_for_lane(func, base.clone(), local.clone());
+        func.add_inst(Inst::store_shared_scalar_f32(own.clone(), acc.clone()));
+        func.add_inst(Inst::BarSync { barrier_id: 0 });
+        let mut stride = self.lanes / 2;
+        while stride > 0 {
+            let skip = next_label(ctx, self.join);
+            let inactive = func.add_predicate_register();
+            func.add_inst(Inst::setp_ge_u64(
+                inactive.clone(),
+                lane.clone(),
+                Operand::imm_u64(stride),
+            ));
+            func.add_inst(Inst::Bra {
+                condition: inactive,
+                target: skip,
+            });
+            let peer = func.add_u64_register();
+            func.add_inst(Inst::add_u64(
+                peer.clone(),
+                local.clone(),
+                Operand::imm_u64(stride * self.spacing),
+            ));
+            let addr = shared_address_for_lane(func, base.clone(), peer);
+            let value = read_shared(func, addr);
+            let combine = match self.op {
+                ReduceOp::Max => Inst::max_f32,
+                ReduceOp::Mean | ReduceOp::Sum => Inst::add_f32,
+            };
+            func.add_inst(combine(acc.clone(), acc.clone(), value));
+            let address = if self.reuse_address {
+                own.clone()
+            } else {
+                shared_address_for_lane(func, base.clone(), local.clone())
+            };
+            func.add_inst(Inst::store_shared_scalar_f32(address, acc.clone()));
+            func.add_inst(Inst::Label(skip));
+            func.add_inst(Inst::BarSync { barrier_id: 0 });
+            stride /= 2;
+        }
+    }
 }
 
 fn lower_cooperative_reduction_region<'a>(
@@ -4173,96 +4081,6 @@ fn emit_log<'a>(func: &mut Function<'a>, value: Operand<'a, F32>) -> Operand<'a,
         Operand::imm_f32(std::f32::consts::LN_2),
     ));
     logarithm
-}
-
-fn emit_row_softmax_stats<'a>(
-    func: &mut Function<'a>,
-    ctx: &mut LoweringContext<'a>,
-    row_start: Operand<'a, U64>,
-    vocabulary: usize,
-) -> (Operand<'a, F32>, Operand<'a, F32>) {
-    let maximum = func.add_f32_register();
-    func.add_inst(Inst::mov_f32(
-        maximum.clone(),
-        Operand::imm_f32(f32::NEG_INFINITY),
-    ));
-    let maximum_column = func.add_u64_register();
-    func.add_inst(Inst::mov_u64(maximum_column.clone(), Operand::imm_u64(0)));
-    let maximum_loop =
-        bumpalo::format!(in ctx.arena, "ce_max_{}", ctx.label_counter).into_bump_str();
-    let maximum_end =
-        bumpalo::format!(in ctx.arena, "ce_max_end_{}", ctx.label_counter).into_bump_str();
-    ctx.label_counter += 1;
-    func.add_inst(Inst::Label(maximum_loop));
-    let maximum_done = func.add_predicate_register();
-    func.add_inst(Inst::setp_ge_u64(
-        maximum_done.clone(),
-        maximum_column.clone(),
-        Operand::imm_u64(vocabulary as u64),
-    ));
-    func.add_inst(Inst::Bra {
-        condition: maximum_done,
-        target: maximum_end,
-    });
-    let offset = func.add_u64_register();
-    func.add_inst(Inst::add_u64(
-        offset.clone(),
-        row_start.clone(),
-        maximum_column.clone(),
-    ));
-    let value = load_param_f32_at(func, ctx, "logits", offset);
-    func.add_inst(Inst::max_f32(maximum.clone(), maximum.clone(), value));
-    func.add_inst(Inst::add_u64(
-        maximum_column.clone(),
-        maximum_column.clone(),
-        Operand::imm_u64(1),
-    ));
-    func.add_inst(Inst::BraUni {
-        target: maximum_loop,
-    });
-    func.add_inst(Inst::Label(maximum_end));
-
-    let exponential_sum = func.add_f32_register();
-    func.add_inst(Inst::mov_f32(
-        exponential_sum.clone(),
-        Operand::imm_f32(0.0),
-    ));
-    let sum_column = func.add_u64_register();
-    func.add_inst(Inst::mov_u64(sum_column.clone(), Operand::imm_u64(0)));
-    let sum_loop = bumpalo::format!(in ctx.arena, "ce_sum_{}", ctx.label_counter).into_bump_str();
-    let sum_end =
-        bumpalo::format!(in ctx.arena, "ce_sum_end_{}", ctx.label_counter).into_bump_str();
-    ctx.label_counter += 1;
-    func.add_inst(Inst::Label(sum_loop));
-    let sum_done = func.add_predicate_register();
-    func.add_inst(Inst::setp_ge_u64(
-        sum_done.clone(),
-        sum_column.clone(),
-        Operand::imm_u64(vocabulary as u64),
-    ));
-    func.add_inst(Inst::Bra {
-        condition: sum_done,
-        target: sum_end,
-    });
-    let offset = func.add_u64_register();
-    func.add_inst(Inst::add_u64(offset.clone(), row_start, sum_column.clone()));
-    let value = load_param_f32_at(func, ctx, "logits", offset);
-    let shifted = func.add_f32_register();
-    func.add_inst(Inst::sub_f32(shifted.clone(), value, maximum.clone()));
-    let exponential = emit_exp(func, shifted);
-    func.add_inst(Inst::add_f32(
-        exponential_sum.clone(),
-        exponential_sum.clone(),
-        exponential,
-    ));
-    func.add_inst(Inst::add_u64(
-        sum_column.clone(),
-        sum_column,
-        Operand::imm_u64(1),
-    ));
-    func.add_inst(Inst::BraUni { target: sum_loop });
-    func.add_inst(Inst::Label(sum_end));
-    (maximum, exponential_sum)
 }
 
 fn contiguous_strides(shape: &[usize]) -> Vec<usize> {

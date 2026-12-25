@@ -38,9 +38,10 @@ prepare)
     ./runner --list --ignored | grep -Fx "$worker: test"
     ./runner --exact "$suite::gemm_discovery_sweep" --nocapture --test-threads=1 >preflight.log
     sed -n 's/^.*GEMM,//p' preflight.log >plan.csv
-    [[ $(wc -l <plan.csv) == 163 ]]
+    count=$(sed -n 's/^GEMM_COUNT=//p' preflight.log)
+    [[ "$count" =~ ^[1-9][0-9]*$ && $(wc -l <plan.csv) == $((count + 1)) ]]
     sha256sum runner plan.csv >checksums
-    echo "Prepared 162 GEMMs in $dir"
+    echo "Prepared $count GEMMs in $dir"
     ;;
 run)
     [[ $# == 3 ]] || usage
@@ -60,7 +61,8 @@ run)
     nvidia-smi --query-gpu=name,uuid,driver_version,temperature.gpu,power.draw,clocks.sm --format=csv >device.csv
     export TNSR_GEMM_OUTPUT="$PWD/results"
     ./runner --ignored --exact "$worker" --nocapture --test-threads=1 2>&1 | tee benchmark.log
-    jq -e '.verified == 162 and (.candidates|length)==162' results/report.json >/dev/null
+    count=$(( $(wc -l <plan.csv) - 1 ))
+    jq -e --argjson count "$count" '.verified == $count and (.candidates|length)==$count' results/report.json >/dev/null
     summary results/report.json | tee results/summary.csv
     ;;
 summary)

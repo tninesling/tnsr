@@ -49,6 +49,19 @@ fn trials(case: Case) -> Result<Vec<Trial>> {
             )
         })
         .with_context(|| format!("searching {label}"))?;
+    // Pin coverage by workload in both preflight and the device runner.
+    // This catches losing one layout even if another workload adds one.
+    let expected = match label {
+        "qkv-wgrad" | "down-wgrad" | "gate-wgrad" => 36,
+        "down-forward" => 24,
+        "qkv-forward" | "qkv-input-grad" | "gate-input-grad" | "gate-forward" => 42,
+        _ => anyhow::bail!("missing schedule coverage for {label}"),
+    };
+    ensure!(
+        ranked.len() == expected,
+        "expected {expected} schedules for {label}, got {}",
+        ranked.len()
+    );
     // Geometry, padding and staging from bf16-gemm-idle-acceptance.json.
     // That experiment used F32 outputs and varied index sharing separately.
     let previous = match label {
@@ -163,7 +176,7 @@ pub(super) fn preflight() -> Result<()> {
             );
         }
     }
-    ensure!(total == 162, "expected 162 candidates, got {total}");
+    println!("GEMM_COUNT={total}");
     Ok(())
 }
 
@@ -291,8 +304,9 @@ fn benchmark_discovered_gemms() -> Result<()> {
         println!("{label}: {verified}/{} verified so far", rows.len());
     }
     ensure!(
-        rows.len() == 162 && verified == 162,
-        "only {verified}/162 verified, inspect report.json"
+        verified == rows.len(),
+        "only {verified}/{} verified, inspect report.json",
+        rows.len()
     );
     Ok(())
 }

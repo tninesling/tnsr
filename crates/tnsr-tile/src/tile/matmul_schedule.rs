@@ -330,7 +330,6 @@ impl MatMulSchedule {
     /// Construct one of the bounded BF16 rectangles, without applying source
     /// layout/copy proofs. Callers own logical-rank/full-tile/coverage policy and
     /// MUST configure actual operand layouts/pipeline before final admission.
-    #[cfg(any(feature = "cuda", test))]
     pub(crate) fn bf16_rectangle_geometry(mut self, m: usize, n: usize) -> Option<Self> {
         if self.plan != MatMulPlan::TensorCoreBF16
             || self.storage_dtype != DType::BF16
@@ -341,18 +340,24 @@ impl MatMulSchedule {
                     n: 16,
                     k: 16,
                 })
-            || !matches!((m, n), (128, 64) | (64, 128))
         {
             return None;
         }
+        // Eight compute warps. Doubling the fragment footprint on each
+        // axis halves K, keeping unpadded operand staging at 12 KiB.
+        let (warp_side, k) = match (m, n) {
+            (32, 64) | (64, 32) => (16, 64),
+            (64, 128) | (128, 64) => (32, 32),
+            _ => return None,
+        };
         self.accumulator_exchange = MatMulAccumulatorExchange::FullTile;
         self.fragment_load = MatMulFragmentLoad::PreloadAll;
-        self.block_tile = MatMulTile { m, n, k: 32 };
+        self.block_tile = MatMulTile { m, n, k };
         self.block_threads = (32, 8, 1);
-        self.warp_topology = (m / 32, n / 32);
-        self.warp_fragments = (2, 2);
+        self.warp_topology = (m / warp_side, n / warp_side);
+        self.warp_fragments = (warp_side / 16, warp_side / 16);
         self.accumulator_layout = MatMulAccumulatorLayout::WarpFragment;
-        self.operand_layouts = (SharedLayout::row_major(32), SharedLayout::row_major(n));
+        self.operand_layouts = (SharedLayout::row_major(k), SharedLayout::row_major(n));
         self.pipeline_stages = 1;
         self.copy_bytes = 4;
         self.async_operands = (false, false);

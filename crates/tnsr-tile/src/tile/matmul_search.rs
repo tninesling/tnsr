@@ -1,4 +1,4 @@
-//! Offline search over ordinary full-tile GEMMs. No target probing or dispatch.
+//! Schedule enumeration for ordinary full-tile GEMMs. No target probing or dispatch.
 use anyhow::{Context, Result, ensure};
 
 use super::{
@@ -11,7 +11,7 @@ impl MatMulRegion {
     /// first if admitted. The caller selects arithmetic and target capabilities
     /// before search. No split-K, reordering of K, or input-map changes.
     ///
-    /// At most five geometries × three layouts × two staging policies. An empty
+    /// At most nine geometries × three layouts × two staging policies. An empty
     /// result means no candidate met the conservative two-block resource budget.
     pub fn schedule_candidates(
         &self,
@@ -152,12 +152,12 @@ impl MatMulSchedule {
             // M/N tails are predicated. Keep the exact number of 16-wide K
             // instructions, including any zero padding on the last step.
             let shape = self.logical_shape;
+            let instructions = |depth| shape.k.div_ceil(depth) * (depth / 16);
+            let fits = |m, n, k| {
+                shape.m >= m && shape.n >= n && instructions(k) == instructions(self.block_tile.k)
+            };
             for (side, k) in [(32, 32), (32, 64), (64, 32)] {
-                if shape.m >= side
-                    && shape.n >= side
-                    && shape.k.div_ceil(k) * (k / 16)
-                        == shape.k.div_ceil(self.block_tile.k) * (self.block_tile.k / 16)
-                {
+                if fits(side, side, k) {
                     let square = Self {
                         block_tile: MatMulTile {
                             m: side,
@@ -176,6 +176,15 @@ impl MatMulSchedule {
                     if eight != square && eight != self {
                         geometries.push(eight);
                     }
+                }
+            }
+            // Keep the original scratch policy. The rectangle builder
+            // defaults to an overlay for its explicit CUDA policy callers.
+            for (m, n) in [(32, 64), (64, 32), (64, 128), (128, 64)] {
+                if let Some(rect) = self.bf16_rectangle_geometry(m, n)
+                    && fits(m, n, rect.block_tile.k)
+                {
+                    geometries.push(rect.with_shared_memory_reuse(self.reuse_shared_memory));
                 }
             }
         }
@@ -231,7 +240,7 @@ mod tests {
         let schedules = region.schedule_candidates(resources, true)?;
         assert_eq!(schedules.first(), Some(&region.schedule));
         assert_eq!(schedules, region.schedule_candidates(resources, true)?);
-        assert!(schedules.len() <= 30);
+        assert!(schedules.len() <= 54);
         assert_eq!(*region, original);
         for (i, &s) in schedules.iter().enumerate() {
             assert!(!schedules[..i].contains(&s));
@@ -242,6 +251,11 @@ mod tests {
             assert_eq!(s.plan, region.schedule.plan);
             assert_eq!(s.instruction_tile, region.schedule.instruction_tile);
             assert_eq!(s.grid_group_m, region.schedule.grid_group_m);
+            if s.plan == MatMulPlan::TensorCoreBF16 {
+                assert_eq!(s.reuse_shared_memory, region.schedule.reuse_shared_memory);
+                let count = |t: MatMulTile| region.k.div_ceil(t.k) * (t.k / 16);
+                assert_eq!(count(s.block_tile), count(region.schedule.block_tile));
+            }
             let mut tiles = TileGraph::from_graph(&TensorGraph::<f32>::new());
             tiles.add_matmul_regions(&[MatMulRegion {
                 schedule: s,
@@ -276,7 +290,52 @@ mod tests {
                         && s.pipeline_stages == 2)
             );
         }
-        assert!(candidates.iter().any(|s| s.warp_topology == (2, 4)));
+        assert!(
+            candidates
+                .iter()
+                .any(|s| s.block_tile.m == 64 && s.block_tile.n == 64 && s.warp_topology == (2, 4))
+        );
+        for (m, n, k, fragments) in [
+            (32, 64, 64, 1),
+            (64, 32, 64, 1),
+            (64, 128, 32, 2),
+            (128, 64, 32, 2),
+        ] {
+            let side = 16 * fragments;
+            assert!(candidates.iter().any(|s| {
+                s.block_tile == MatMulTile { m, n, k }
+                    && s.warp_topology == (m / side, n / side)
+                    && s.warp_fragments == (fragments, fragments)
+                    && s.block_threads == (32, 8, 1)
+                    && s.async_operands == (true, true)
+            }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rectangles_require_coverage_and_exchange_budget() -> Result<()> {
+        let narrow = region::<half::bf16>(33, 65, 128, MatMulPrecision::NativeHalf)?;
+        let candidates = check_all(&narrow)?;
+        assert!(candidates.iter().any(|s| s.block_tile
+            == MatMulTile {
+                m: 32,
+                n: 64,
+                k: 64
+            }));
+        assert!(
+            candidates
+                .iter()
+                .all(|s| s.block_tile.m <= 33 && s.block_tile.n <= 65)
+        );
+
+        // The full 128×64 F32 exchange alone consumes the default 32 KiB
+        // per resident block. Only overlaying operand storage lets it fit.
+        let mut r = region::<half::bf16>(256, 256, 128, MatMulPrecision::NativeHalf)?;
+        let large = |s: &MatMulSchedule| s.block_tile.m == 128 || s.block_tile.n == 128;
+        assert!(!check_all(&r)?.iter().any(large));
+        r.schedule = r.schedule.with_shared_memory_reuse(true);
+        assert!(check_all(&r)?.iter().any(large));
         Ok(())
     }
 

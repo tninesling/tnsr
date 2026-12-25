@@ -4,33 +4,12 @@
 //! its masks, quotients and gradient accumulation order. It deliberately avoids
 //! the algebraically simplified sigmoid derivative. Forward saves only gate/up
 //! operands; backward recomputes inexpensive scalar locals in registers.
-use std::collections::HashMap;
-
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 
 use crate::graph::{NodeIndex, TensorGraph, TensorGraphNode};
-use crate::tensor::{BinaryOp, Parameter, Shape, UnaryOp};
+use crate::tensor::{Parameter, Shape};
 
-use super::{
-    Block, DType, Dim, Expr, KernelParam, ScalarBinaryOp, ScalarBuilder, ScalarExpr, ScalarMemory,
-    Stmt, TileIR,
-};
-
-#[derive(Clone, Debug)]
-enum Op {
-    Input(usize),
-    Constant(f32),
-    Unary(UnaryOp, usize),
-    Binary(BinaryOp, usize, usize),
-    Gt(usize, usize),
-    Mask(usize, usize),
-}
-
-#[derive(Clone, Debug)]
-struct Program {
-    ops: Vec<Op>,
-    outputs: Vec<usize>,
-}
+use super::{F32Pointwise, TileIR, pointwise::extent};
 
 /// A bounded homogeneous-F32 training schedule, independent of reduction policy.
 ///
@@ -42,21 +21,14 @@ struct Program {
 pub struct SwiGluTraining {
     shape: Shape,
     extent: usize,
-    forward: Program,
-    backward: Program,
+    forward: F32Pointwise,
+    backward: F32Pointwise,
 }
 
 impl SwiGluTraining {
     pub fn new(shape: Shape) -> Result<Self> {
-        ensure!(
-            !shape.is_empty() && !shape.contains(&0),
-            "SwiGLU shape must be nonempty"
-        );
-        let extent = shape.iter().try_fold(1usize, |n, &d| {
-            n.checked_mul(d)
-                .context("SwiGLU element count overflowed usize")
-        })?;
-        ensure!(i64::try_from(extent).is_ok(), "SwiGLU extent exceeds i64");
+        ensure!(!shape.is_empty(), "SwiGLU shape must be nonempty");
+        let extent = extent(&shape)?;
         let gate = Parameter::new(vec![0.0], vec![1]);
         let up = Parameter::new(vec![0.0], vec![1]);
         let gate_id = gate.id();
@@ -71,17 +43,17 @@ impl SwiGluTraining {
             matches!(&graph[seed], TensorGraphNode::Constant {data, ..} if data.as_slice() == [1.0]),
             "SwiGLU autodiff seed contract changed"
         );
-        let mut inputs = HashMap::from([(seed, 2)]);
-        for node in graph.graph.node_indices() {
-            if let TensorGraphNode::Parameter { id, .. } = graph[node] {
-                if id == gate_id {
-                    inputs.insert(node, 0);
-                }
-                if id == up_id {
-                    inputs.insert(node, 1);
-                }
-            }
-        }
+        let parameter = |target| {
+            graph
+                .graph
+                .node_indices()
+                .find(
+                    |&n| matches!(graph[n], TensorGraphNode::Parameter { id, .. } if id == target),
+                )
+                .context("missing SwiGLU input")
+        };
+        let gate = parameter(gate_id)?;
+        let up = parameter(up_id)?;
         let gradients = &graph.gradient_metadata().param_to_grad;
         let gate_gradient = *gradients
             .get(&gate_id)
@@ -89,8 +61,9 @@ impl SwiGluTraining {
         let up_gradient = *gradients
             .get(&up_id)
             .context("missing SwiGLU up gradient")?;
-        let forward = Program::extract(&graph, &[output], &inputs)?;
-        let backward = Program::extract(&graph, &[gate_gradient, up_gradient], &inputs)?;
+        let forward = F32Pointwise::extract(&graph, &[gate, up], &[output])?;
+        let backward =
+            F32Pointwise::extract(&graph, &[gate, up, seed], &[gate_gradient, up_gradient])?;
         Ok(Self {
             shape,
             extent,
@@ -106,189 +79,17 @@ impl SwiGluTraining {
         self.extent
     }
     pub fn forward_scalar_operations(&self) -> usize {
-        self.forward.ops.len()
+        self.forward.operation_count()
     }
     pub fn backward_scalar_operations(&self) -> usize {
-        self.backward.ops.len()
+        self.backward.operation_count()
     }
 
     pub fn lower_forward(&self) -> Result<TileIR> {
-        self.forward.lower("swiglu_forward", self.extent, 2)
+        self.forward.lower("swiglu_forward", &self.shape)
     }
     pub fn lower_backward(&self) -> Result<TileIR> {
-        self.backward.lower("swiglu_backward", self.extent, 3)
-    }
-}
-
-impl Program {
-    fn extract<G>(
-        graph: &TensorGraph<f32, G>,
-        outputs: &[NodeIndex],
-        inputs: &HashMap<NodeIndex, usize>,
-    ) -> Result<Self> {
-        fn visit<G>(
-            graph: &TensorGraph<f32, G>,
-            node: NodeIndex,
-            inputs: &HashMap<NodeIndex, usize>,
-            values: &mut HashMap<NodeIndex, usize>,
-            ops: &mut Vec<Op>,
-        ) -> Result<usize> {
-            if let Some(&value) = values.get(&node) {
-                return Ok(value);
-            }
-            let op = if let Some(&input) = inputs.get(&node) {
-                Op::Input(input)
-            } else {
-                let args = graph
-                    .inputs(node)
-                    .into_iter()
-                    .map(|n| visit(graph, n, inputs, values, ops))
-                    .collect::<Result<Vec<_>>>()?;
-                match &graph[node] {
-                    TensorGraphNode::Constant { data, .. } => {
-                        ensure!(data.len() == 1, "SwiGLU template constant is not scalar");
-                        Op::Constant(data[0])
-                    }
-                    TensorGraphNode::Unary { op, .. } => Op::Unary(*op, args[0]),
-                    TensorGraphNode::Binary { op, .. } => Op::Binary(*op, args[0], args[1]),
-                    TensorGraphNode::Gt { .. } => Op::Gt(args[0], args[1]),
-                    TensorGraphNode::Mask { .. } => Op::Mask(args[0], args[1]),
-                    TensorGraphNode::Reshape { .. } | TensorGraphNode::BroadcastAxis { .. } => {
-                        ensure!(
-                            graph[node].shape().iter().product::<usize>() == 1,
-                            "SwiGLU template view is not scalar"
-                        );
-                        values.insert(node, args[0]);
-                        return Ok(args[0]);
-                    }
-                    other => bail!("unsupported SwiGLU template operation {}", other.name()),
-                }
-            };
-            let value = ops.len();
-            ops.push(op);
-            values.insert(node, value);
-            Ok(value)
-        }
-        let mut ops = Vec::new();
-        let mut values = HashMap::new();
-        let outputs = outputs
-            .iter()
-            .map(|&n| visit(graph, n, inputs, &mut values, &mut ops))
-            .collect::<Result<_>>()?;
-        Ok(Self { ops, outputs })
-    }
-
-    fn lower(&self, name: &str, extent: usize, input_count: usize) -> Result<TileIR> {
-        let index = Expr::Mul(
-            Box::new(Expr::BlockIdx(Dim::X)),
-            Box::new(Expr::BlockDim(Dim::X)),
-        ) + Expr::ThreadIdx(Dim::X);
-        let mut builder = ScalarBuilder::default();
-        builder.stmts.push(Stmt::BoundsCheck { extent });
-        let mut registers = Vec::with_capacity(self.ops.len());
-        for op in &self.ops {
-            let value = match *op {
-                Op::Input(input) => {
-                    ensure!(input < input_count, "SwiGLU input outside kernel bindings");
-                    builder.load(
-                        ScalarMemory::Global(format!("input_{input}")),
-                        index.clone(),
-                    )
-                }
-                Op::Constant(value) => builder.value(ScalarExpr::Constant(value)),
-                Op::Unary(op, input) => builder.value(ScalarExpr::unary(op, registers[input])),
-                Op::Binary(op, lhs, rhs) => builder.value(ScalarExpr::binary(
-                    ScalarBinaryOp::Arithmetic(op),
-                    registers[lhs],
-                    registers[rhs],
-                )),
-                Op::Gt(lhs, rhs) => {
-                    let dest = builder.var();
-                    builder.stmts.push(Stmt::Gt {
-                        dest,
-                        a: registers[lhs],
-                        b: registers[rhs],
-                    });
-                    dest
-                }
-                Op::Mask(values, condition) => {
-                    let dest = builder.var();
-                    builder.stmts.push(Stmt::Mask {
-                        dest,
-                        values: registers[values],
-                        condition: registers[condition],
-                    });
-                    dest
-                }
-            };
-            registers.push(value);
-        }
-        for (output, &value) in self.outputs.iter().enumerate() {
-            builder.store(
-                ScalarMemory::Global(format!("output_{output}")),
-                index.clone(),
-                registers[value],
-            );
-        }
-        let params = (0..input_count)
-            .map(|i| KernelParam {
-                name: format!("input_{i}"),
-                dtype: DType::F32,
-                is_input: true,
-            })
-            .chain((0..self.outputs.len()).map(|i| KernelParam {
-                name: format!("output_{i}"),
-                dtype: DType::F32,
-                is_input: false,
-            }))
-            .collect();
-        Ok(TileIR {
-            kernel_name: name.into(),
-            params,
-            body: Block {
-                stmts: builder.stmts,
-            },
-            shared_mem_bytes: 0,
-        })
-    }
-
-    #[cfg(test)]
-    fn evaluate(&self, inputs: &[f32]) -> Vec<f32> {
-        let mut values: Vec<f32> = Vec::with_capacity(self.ops.len());
-        for op in &self.ops {
-            let value = match *op {
-                Op::Input(i) => inputs[i],
-                Op::Constant(x) => x,
-                Op::Unary(op, i) => match op {
-                    UnaryOp::Neg => -values[i],
-                    UnaryOp::Exp => values[i].exp(),
-                    UnaryOp::Log => values[i].ln(),
-                    UnaryOp::Relu => values[i].max(0.0),
-                },
-                Op::Binary(op, a, b) => match op {
-                    BinaryOp::Add => values[a] + values[b],
-                    BinaryOp::Sub => values[a] - values[b],
-                    BinaryOp::Mul => values[a] * values[b],
-                    BinaryOp::Div => values[a] / values[b],
-                },
-                Op::Gt(a, b) => {
-                    if values[a] > values[b] {
-                        1.0
-                    } else {
-                        0.0
-                    }
-                }
-                Op::Mask(a, b) => {
-                    if values[b] != 0.0 {
-                        values[a]
-                    } else {
-                        0.0
-                    }
-                }
-            };
-            values.push(value);
-        }
-        self.outputs.iter().map(|&i| values[i]).collect()
+        self.backward.lower("swiglu_backward", &self.shape)
     }
 }
 
@@ -296,7 +97,9 @@ impl Program {
 mod tests {
     use super::*;
     use crate::tensor::TensorExpr;
+    use crate::tile::Stmt;
     use crate::{Executor, SimpleExecutor};
+    use std::collections::HashMap;
 
     fn same(a: f32, b: f32) {
         assert!(

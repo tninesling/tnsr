@@ -12,6 +12,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use tnsr_core::{
     parameters::NamedParameters,
+    quantization::WeightPolicy,
     tensor::{IndexTensor, TensorExpr, ValueDType},
 };
 use tnsr_nn::{RotaryDecoder as Base, RotaryDecoderConfig};
@@ -206,11 +207,24 @@ impl Decoder {
     }
 
     pub fn forward(&self, tokens: IndexTensor, precision: ValueDType) -> Result<Tensor> {
+        self.qat_forward(tokens, precision, WeightPolicy::F32)
+    }
+
+    /// Build CPU logits with quantization-aware training (QAT) for the selected
+    /// weights. The embedding and output projection share a single matrix.
+    /// The policy applies to FP32 masters before the optional BF16 casts.
+    pub fn qat_forward(
+        &self,
+        tokens: IndexTensor,
+        precision: ValueDType,
+        policy: WeightPolicy,
+    ) -> Result<Tensor> {
         let &[_, sequence] = tokens.shape().as_slice() else {
             anyhow::bail!("expected [batch, sequence] tokens")
         };
         let masks = self.config.masks(sequence)?;
-        self.model.forward_with_masks(tokens, precision, &masks)
+        self.model
+            .qat_forward_with_masks(tokens, precision, &masks, policy)
     }
 
     /// Weighted loss with exact rank-one target feeds in flattened token
@@ -226,15 +240,30 @@ impl Decoder {
         weights: Tensor,
         precision: ValueDType,
     ) -> Result<Tensor> {
+        self.qat_chunked_weighted_loss(tokens, target_chunks, weights, precision, WeightPolicy::F32)
+    }
+
+    /// Chunked version of [Self::qat_weighted_loss]. All chunks use the same
+    /// classifier as [Self::qat_forward]. See [Self::chunked_weighted_loss]
+    /// for target order and activation checkpointing.
+    pub fn qat_chunked_weighted_loss(
+        &self,
+        tokens: IndexTensor,
+        target_chunks: &[IndexTensor],
+        weights: Tensor,
+        precision: ValueDType,
+        policy: WeightPolicy,
+    ) -> Result<Tensor> {
         let &[_, sequence] = tokens.shape().as_slice() else {
             anyhow::bail!("expected [batch, sequence] tokens")
         };
-        self.model.chunked_weighted_loss_with_masks(
+        self.model.qat_chunked_weighted_loss_with_masks(
             tokens,
             target_chunks,
             weights,
             precision,
             &self.config.masks(sequence)?,
+            policy,
         )
     }
 
@@ -245,12 +274,25 @@ impl Decoder {
         weights: Tensor,
         precision: ValueDType,
     ) -> Result<Tensor> {
+        self.qat_weighted_loss(tokens, targets, weights, precision, WeightPolicy::F32)
+    }
+
+    /// Sum weighted token losses using [Self::qat_forward]. Straight-through
+    /// gradients update the original FP32 parameters, including tied weights.
+    pub fn qat_weighted_loss(
+        &self,
+        tokens: IndexTensor,
+        targets: IndexTensor,
+        weights: Tensor,
+        precision: ValueDType,
+        policy: WeightPolicy,
+    ) -> Result<Tensor> {
         ensure!(
             tokens.shape() == targets.shape() && tokens.shape() == weights.shape(),
             "target and weight shapes must match tokens"
         );
         let losses = self
-            .forward(tokens, precision)?
+            .qat_forward(tokens, precision, policy)?
             .indexed_cross_entropy_indices(targets)
             * weights;
         let rows = losses.shape().iter().product();

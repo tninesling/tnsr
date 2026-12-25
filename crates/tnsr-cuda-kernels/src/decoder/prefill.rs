@@ -4,7 +4,7 @@
 //! online softmax statistics and the running numerator stay f32; MMA operands
 //! (including unnormalized probabilities) and the final output are BF16.
 use super::AttentionScan;
-use crate::mma::{exchange, fragment, mma};
+use crate::mma::{bf16_schedule, exchange, fragment, mma};
 use crate::tensor::{BinaryOp, UnaryOp};
 use crate::tile::*;
 use anyhow::{Context, Result, ensure};
@@ -47,15 +47,6 @@ fn sm(v: TileVar) -> ScalarMemory {
 }
 fn constant(x: f32) -> ScalarExpr {
     ScalarExpr::Constant(x)
-}
-fn schedule(m: usize, n: usize, k: usize) -> MatMulSchedule {
-    crate::mma::schedule(
-        MatMulTile { m, n, k },
-        WARPS as u32,
-        (m / 16, n / 16),
-        (1, 1),
-        (SharedLayout::row_major(k), SharedLayout::row_major(n)),
-    )
 }
 // Every thread participates in barriers; predicates only surround scalar memory.
 fn distribute(
@@ -178,9 +169,9 @@ pub fn ir(scan: &AttentionScan) -> Result<TileIR> {
     let denominator = b.shared(1, queries, DType::F32);
     let rescale = b.shared(1, queries, DType::F32);
     let changed = b.shared(1, 1, DType::F32);
-    let mut qk_schedule = schedule(queries, keys, padded);
+    let mut qk_schedule = bf16_schedule(queries, keys, padded, WARPS);
     qk_schedule.operand_layouts.1 = key_layout;
-    let pv_schedule = schedule(queries, padded, keys);
+    let pv_schedule = bf16_schedule(queries, padded, keys, WARPS);
     let qk = fragment(&mut b, qk_schedule);
     let pv = fragment(&mut b, pv_schedule);
     let body_start = b.stmts.len();

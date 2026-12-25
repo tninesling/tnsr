@@ -3,7 +3,11 @@ name = "tnsr-io"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+optimizer = ["dep:tnsr-training"]
+
 [dependencies]
+tnsr-training = { path = "../tnsr-training", optional = true }
 tnsr-core = { path = "../tnsr-core", default-features = false }
 anyhow = "1"
 half = "2"

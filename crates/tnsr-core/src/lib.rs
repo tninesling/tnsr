@@ -8,8 +8,10 @@ use num_traits::Float;
 
 pub mod alloc;
 pub mod data;
+pub mod fp8;
 pub mod graph;
 pub mod parameters;
+pub mod quantization;
 pub mod tensor;
 
 /// Available execution backends.
@@ -355,8 +357,41 @@ where
     fn execute_with_indices<G>(
         &mut self,
         graph: &TensorGraph<D, G>,
+        inputs: HashMap<String, Vec<D>>,
+        indices: tensor::IndexInputs,
+    ) -> Result<Vec<D>> {
+        self.execute_with_matmul(graph, inputs, indices, |_, _, _, _| Ok(false))
+    }
+
+    fn get_gradients(&self, graph: &TensorGraph<D, WithGrad>) -> HashMap<usize, Vec<D>> {
+        let mut result = HashMap::new();
+
+        // Iterate through all parameters in the gradient metadata
+        for (param_id, grad_node_idx) in &graph.gradient_metadata().param_to_grad {
+            // Look up the gradient value from our computed values
+            if let Some(grad_value) = self.values.get(grad_node_idx) {
+                result.insert(*param_id, grad_value.with(|v| v.to_vec()));
+            }
+        }
+
+        result
+    }
+}
+
+impl<D: Float + Send + Sync + 'static> SimpleExecutor<D> {
+    /// Execute with an optional numerical override for each plain MatMul.
+    /// Return true after writing the entire row-major output, or false for
+    /// ordinary CPU arithmetic. The executor retains ownership of storage
+    /// and applies any graph BF16 rounding after the override.
+    ///
+    /// The callback can run with parameter locks held. Use the supplied
+    /// operand slices directly and do not access parameter storage from it.
+    pub fn execute_with_matmul<G>(
+        &mut self,
+        graph: &TensorGraph<D, G>,
         mut inputs: HashMap<String, Vec<D>>,
         indices: tensor::IndexInputs,
+        mut matmul: impl FnMut(graph::NodeIndex, &[D], &[D], &mut [D]) -> Result<bool>,
     ) -> Result<Vec<D>> {
         let index_values = graph.index_sources(indices)?;
         let dtypes = graph::mixed::value_dtypes(graph);
@@ -382,6 +417,45 @@ where
         for (pos, node_idx) in order.iter().enumerate() {
             let node = &graph[*node_idx];
             let result = match node {
+                TensorGraphNode::FakeFp8 { config, shape } => {
+                    let ins = graph.inputs(*node_idx);
+                    let [input] = ins.as_slice() else {
+                        anyhow::bail!("expected a single FP8 input");
+                    };
+                    let x = self.values.get(input).context("missing FP8 input")?;
+                    anyhow::ensure!(
+                        std::any::TypeId::of::<D>() == std::any::TypeId::of::<f32>()
+                            && x.len() > 0
+                            && shape.iter().try_fold(1_usize, |n, &d| n.checked_mul(d))
+                                == Some(x.len()),
+                        "fake FP8 quantization requires a complete FP32 tensor"
+                    );
+                    let mut out = self.pool.take(x.len());
+                    x.with(|src| -> anyhow::Result<()> {
+                        for (from, to) in src.iter().zip(out.iter_mut()) {
+                            let value = from.to_f32().context("invalid FP8 input")?;
+                            *to = D::from(config.round(value))
+                                .context("invalid FP8 reconstruction")?;
+                        }
+                        Ok(())
+                    })?;
+                    Value::Owned(out)
+                }
+                TensorGraphNode::FakeQuantize { format, shape } => {
+                    let [rows, width] = shape.as_slice() else {
+                        anyhow::bail!("fake quantization requires a matrix")
+                    };
+                    let ins = graph.inputs(*node_idx);
+                    let x = self.values.get(&ins[0]).context("missing weight matrix")?;
+                    anyhow::ensure!(
+                        std::any::TypeId::of::<D>() == std::any::TypeId::of::<f32>()
+                            && rows.checked_mul(*width) == Some(x.len()),
+                        "fake quantization requires a complete FP32 matrix"
+                    );
+                    let mut out = self.pool.take(x.len());
+                    x.with(|src| quantization::simulate_into(src, &mut out, *width, *format))?;
+                    Value::Owned(out)
+                }
                 TensorGraphNode::Cast { .. } => {
                     let ins = graph.inputs(*node_idx);
                     let x = self
@@ -451,7 +525,13 @@ where
                     Value::Owned(out)
                 }
                 TensorGraphNode::Linear { .. } => {
-                    let mut out = matmul_forward(graph, &self.values, &mut self.pool, *node_idx)?;
+                    let mut out = matmul_forward(
+                        graph,
+                        &self.values,
+                        &mut self.pool,
+                        *node_idx,
+                        |_, _, _| Ok(false),
+                    )?;
                     let ins = graph.inputs(*node_idx);
                     let bias = self.values.get(&ins[2]).context("linear bias missing")?;
                     let width = *node.shape().last().context("linear output rank missing")?;
@@ -469,6 +549,7 @@ where
                         &self.values,
                         &mut self.pool,
                         *node_idx,
+                        |a, b, out| matmul(*node_idx, a, b, out),
                     )?)
                 }
                 TensorGraphNode::Embedding { .. } => {
@@ -792,20 +873,6 @@ where
             .context("Output value not computed")?;
         Ok(out.with(|v| v.to_vec()))
     }
-
-    fn get_gradients(&self, graph: &TensorGraph<D, WithGrad>) -> HashMap<usize, Vec<D>> {
-        let mut result = HashMap::new();
-
-        // Iterate through all parameters in the gradient metadata
-        for (param_id, grad_node_idx) in &graph.gradient_metadata().param_to_grad {
-            // Look up the gradient value from our computed values
-            if let Some(grad_value) = self.values.get(grad_node_idx) {
-                result.insert(*param_id, grad_value.with(|v| v.to_vec()));
-            }
-        }
-
-        result
-    }
 }
 
 fn rowmajor_strides(shape: &[usize]) -> Vec<usize> {
@@ -1081,6 +1148,7 @@ fn matmul_forward<D, G>(
     values: &HashMap<petgraph::graph::NodeIndex, Value<D>>,
     pool: &mut BufferPool<D>,
     node_idx: petgraph::graph::NodeIndex,
+    evaluate: impl FnOnce(&[D], &[D], &mut [D]) -> Result<bool>,
 ) -> Result<Vec<D>>
 where
     D: Float + Send + Sync + 'static,
@@ -1114,7 +1182,10 @@ where
     let batch_count: usize = out_batch_shape.iter().product();
 
     let mut out = pool.take(batch_count * m * n);
-    a_val.with_pair(b_val, |a, b| {
+    a_val.with_pair(b_val, |a, b| -> Result<()> {
+        if evaluate(a, b, &mut out)? {
+            return Ok(());
+        }
         if uses_f32_accumulation::<D>() {
             let a_f32: Vec<f32> = a.iter().map(|value| value.to_f32().unwrap()).collect();
             let b_f32: Vec<f32> = b.iter().map(|value| value.to_f32().unwrap()).collect();
@@ -1126,7 +1197,7 @@ where
                         *value = D::from(dot_product(&a_f32, &b_f32, i, j, k, n)).unwrap();
                     }
                 });
-                return;
+                return Ok(());
             }
 
             let a_batch_shape = &a_shape[..a_shape.len() - 2];
@@ -1166,7 +1237,7 @@ where
                     }
                 }
             }
-            return;
+            return Ok(());
         }
 
         #[cfg(feature = "parallel")]
@@ -1180,7 +1251,7 @@ where
                     *value = sum;
                 }
             });
-            return;
+            return Ok(());
         }
 
         let a_batch_shape = &a_shape[..a_shape.len() - 2];
@@ -1216,7 +1287,8 @@ where
                 }
             }
         }
-    });
+        Ok(())
+    })?;
     Ok(out)
 }
 

@@ -1,5 +1,7 @@
 mod indices;
 mod plain_bf16_output;
+#[cfg(test)]
+mod quantization_tests;
 mod replay;
 mod square128_streamed;
 use indices::{IndexArgument, IndexBuffers};
@@ -52,12 +54,29 @@ pub(super) fn decoder_ptx(mut ir: crate::tile::TileIR, target: PtxTarget) -> Res
     Ok(PtxGraph::from(tiles).with_target(target))
 }
 
+/// Scalar warp reductions in the weight codec require exactly one active
+/// warp per consecutive block, including the last block of every row.
+pub(super) fn fake_quantize_launch(shape: &[usize], len: usize) -> Result<LaunchConfig> {
+    use tnsr_cuda_kernels::quantization::THREADS;
+    anyhow::ensure!(
+        matches!(shape, [rows, width] if len > 0 && width.is_multiple_of(THREADS)
+            && rows.checked_mul(*width) == Some(len))
+            && i32::try_from(len / THREADS).is_ok(),
+        "invalid fake quantization launch extent"
+    );
+    Ok(LaunchConfig {
+        grid_dim: (u32::try_from(len / THREADS)?, 1, 1),
+        block_dim: (u32::try_from(THREADS)?, 1, 1),
+        shared_mem_bytes: 0,
+    })
+}
+
 type RegionValues<T> = Vec<(petgraph::graph::NodeIndex, Arc<CudaSlice<T>>)>;
 
 // This versions the in-memory compilation-key schema, not the crate release.
 // Bump it whenever signature encoding or generated-code-affecting inputs change.
 const PTX_GRAPH_SIGNATURE_MAGIC: &[u8] = b"tnsr-ptx-graph";
-const PTX_GRAPH_SIGNATURE_VERSION: u8 = 50;
+const PTX_GRAPH_SIGNATURE_VERSION: u8 = 53;
 
 /// Measurements from the most recent successful PTX compilation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1801,7 +1820,9 @@ impl<D: CudaDType> PtxExecutor<D> {
                     }
                     device_data
                 }
-                TensorGraphNode::Unary { .. } => {
+                TensorGraphNode::FakeFp8 { .. }
+                | TensorGraphNode::FakeQuantize { .. }
+                | TensorGraphNode::Unary { .. } => {
                     let kernel_name = ptx_graph
                         .kernel_name(*node_idx)
                         .context("Missing compiled unary kernel")?;
@@ -1817,11 +1838,17 @@ impl<D: CudaDType> PtxExecutor<D> {
                     let mut out = self.take_buffer(len)?;
                     if len != 0 {
                         let f = self.kernel_function(module, kernel_name)?;
-                        let cfg = LaunchConfig::for_num_elems(len as u32);
+                        let cfg = if matches!(node, TensorGraphNode::FakeQuantize { .. }) {
+                            fake_quantize_launch(node.shape(), len)?
+                        } else {
+                            LaunchConfig::for_num_elems(u32::try_from(len)?)
+                        };
                         let mut launcher = stream.launch_builder(&f);
                         launcher.arg(input.as_ref());
                         launcher.arg(&mut out);
                         self.record_kernel_launch();
+                        // SAFETY: input and output have equal length. Ordinary unary
+                        // kernels bounds-check, and quantization uses exact full warps.
                         unsafe { launcher.launch(cfg) }.with_context(|| {
                             format!("CUDA {} kernel launch failed", kernel_name)
                         })?;
@@ -2911,6 +2938,18 @@ fn graph_compilation_signature<D: crate::tile::TileDType, G>(
         signature_usize(&mut signature, node_index.index());
         signature_str(&mut signature, node.name());
         match node {
+            TensorGraphNode::FakeFp8 { config, .. } => {
+                signature.push(36);
+                signature.push(match config.format() {
+                    tnsr_core::fp8::Fp8Format::E4M3 => 0,
+                    tnsr_core::fp8::Fp8Format::E5M2 => 1,
+                });
+                signature.extend_from_slice(&config.scale().to_bits().to_le_bytes());
+            }
+            TensorGraphNode::FakeQuantize { format, .. } => {
+                signature.push(35);
+                signature_str(&mut signature, &format!("{format:?}"));
+            }
             TensorGraphNode::Linear { .. } => signature.push(34),
             TensorGraphNode::Cast { dtype, .. } => {
                 signature.push(33);

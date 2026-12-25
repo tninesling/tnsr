@@ -481,7 +481,15 @@ fn reconstruct_address(expression: &Expr) -> Expr {
 }
 
 fn address_cost(expression: &Expr) -> usize {
+    // The e-graph removes literal identities for free. Charging them here
+    // can make a tied reconstruction look cheaper, changing which subtrees
+    // remain available for sharing across otherwise identical loads.
     match expression {
+        Expr::Add(a, b) | Expr::Sub(a, b) if **b == Expr::Const(0) => address_cost(a),
+        Expr::Add(a, b) if **a == Expr::Const(0) => address_cost(b),
+        Expr::Mul(a, b) if **b == Expr::Const(1) => address_cost(a),
+        Expr::Mul(a, b) if **a == Expr::Const(1) => address_cost(b),
+        Expr::FloorDiv(a, 1) => address_cost(a),
         Expr::FloorDiv(a, _) | Expr::Mod(a, _) => 80 + address_cost(a),
         Expr::Add(a, b) | Expr::Sub(a, b) => 1 + address_cost(a) + address_cost(b),
         Expr::Mul(a, b) => 3 + address_cost(a) + address_cost(b),
@@ -717,6 +725,28 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn neutral_offsets_preserve_packed_address_grouping() -> Result<()> {
+        use crate::tile::Dim;
+        let address = |row: Expr| {
+            row * 3584_usize
+                + Expr::Var("chunk".into()) * 256_usize
+                + (Expr::Const(32) + Expr::ThreadIdx(Dim::X))
+        };
+        let y = Expr::BlockIdx(Dim::Y);
+        let expected = normalize_address(&address(y.clone()))?;
+        let reversed = Expr::Mul(Box::new(Expr::Const(1)), Box::new(y.clone()));
+        for padded in [
+            address(y.clone() * 1_usize) + Expr::Const(0),
+            Expr::Const(0) + address(reversed),
+            Expr::Sub(Box::new(address(y.clone())), Box::new(Expr::Const(0))),
+            address(Expr::FloorDiv(Box::new(y), 1)),
+        ] {
+            assert_eq!(normalize_address(&padded)?, expected);
+        }
+        Ok(())
+    }
+
     #[test]
     fn identity_folding_strength_reduction_and_quotient_reconstruction() {
         let x = Expr::Var("x".into());

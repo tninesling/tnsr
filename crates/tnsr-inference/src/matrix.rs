@@ -1,5 +1,5 @@
 //! Bounded CPU execution for immutable, externally encoded matrices.
-use super::{Decoder, Layer, PackedModel, linear, rotation_table};
+use super::{AttentionPlan, Decoder, Layer, PackedModel, global_windows, linear, rotation_table};
 use anyhow::{Context, Result, ensure};
 use rayon::{ThreadPool, ThreadPoolBuilder, prelude::*};
 use std::{
@@ -197,13 +197,31 @@ impl Decoder {
     pub fn from_matrices(
         config: RotaryDecoderConfig,
         kv_heads: usize,
+        matrices: BTreeMap<String, Arc<dyn Matrix>>,
+        vectors: BTreeMap<String, Vec<f32>>,
+    ) -> Result<Self> {
+        Self::from_matrices_with_windows(
+            config,
+            kv_heads,
+            &global_windows(config)?,
+            matrices,
+            vectors,
+        )
+    }
+
+    /// Bind the same roles as [Self::from_matrices] with one attention window
+    /// per logical layer, as in [Self::with_windows]. Repeated passes share
+    /// matrix storage but each has its own window and KV cache.
+    pub fn from_matrices_with_windows(
+        config: RotaryDecoderConfig,
+        kv_heads: usize,
+        windows: &[Option<usize>],
         mut matrices: BTreeMap<String, Arc<dyn Matrix>>,
         mut vectors: BTreeMap<String, Vec<f32>>,
     ) -> Result<Self> {
-        config.parameter_count_with_kv_heads(kv_heads)?;
+        let AttentionPlan { kv_width, steps } = AttentionPlan::new(config, kv_heads, windows)?;
         let w = config.width;
         let hidden = config.hidden;
-        let kv_width = w / config.heads * kv_heads;
         let qkv = w + 2 * kv_width;
         let embedding = matrices
             .remove("token.weight")
@@ -258,11 +276,6 @@ impl Decoder {
             final_norm,
             rotations: rotation_table(config, config.max_sequence)?,
         };
-        let mut steps = Vec::new();
-        steps.try_reserve_exact(config.effective_layers()?)?;
-        for i in config.layer_order()? {
-            steps.push((i, super::KvCache::new(kv_width, config.max_sequence)));
-        }
         Ok(Self::empty(config, Arc::new(weights), steps))
     }
 }
@@ -285,6 +298,98 @@ mod tests {
             self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(self.rows[i].clone())
         }
+    }
+
+    #[test]
+    fn tied_grouped_rows_match_dense_hybrid_loop_and_cache() -> Result<()> {
+        use tnsr_nn::{LayerLoop, RotaryDecoder};
+
+        let config = RotaryDecoderConfig {
+            vocab: 37,
+            width: 16,
+            heads: 4,
+            hidden: 21,
+            layers: 2,
+            layer_loop: Some(LayerLoop {
+                start: 0,
+                end: 2,
+                repeats: 2,
+            }),
+            max_sequence: 13,
+            ..RotaryDecoderConfig::RUST_126M
+        };
+        let model = RotaryDecoder::new_grouped(config, 2, 42)?;
+        let mut matrices: BTreeMap<String, Arc<dyn Matrix>> = BTreeMap::new();
+        let mut vectors = BTreeMap::new();
+        for (name, entry) in model.parameters().iter() {
+            let data = entry.parameter.values()?;
+            if let &[_, width] = entry.parameter.shape().as_slice() {
+                let rows = data.chunks_exact(width).map(<[f32]>::to_vec).collect();
+                matrices.insert(
+                    name.to_owned(),
+                    Arc::new(Counted {
+                        rows,
+                        calls: AtomicUsize::new(0),
+                    }),
+                );
+            } else {
+                vectors.insert(name.to_owned(), data);
+            }
+        }
+        let bind = |heads, windows: &[Option<usize>]| {
+            Decoder::from_matrices_with_windows(
+                config,
+                heads,
+                windows,
+                matrices.clone(),
+                vectors.clone(),
+            )
+        };
+        let windows = [Some(2), None, Some(4), Some(100)];
+        assert!(bind(2, &windows[..config.layers]).is_err());
+        assert!(bind(2, &[Some(0); 4]).is_err());
+        assert!(bind(3, &windows).is_err());
+        let mut rows = bind(2, &windows)?;
+        let mut dense = Decoder::with_windows(&model, &windows)?;
+        let (Embedding::Rows(token), Projection::Rows(output)) =
+            (&rows.weights.embeddings, &rows.weights.output)
+        else {
+            anyhow::bail!("expected row-backed vocabulary");
+        };
+        assert!(Arc::ptr_eq(&token.source, &output.source));
+        assert_eq!(
+            rows.steps
+                .iter()
+                .map(|(i, c)| (*i, c.width, c.limit))
+                .collect::<Vec<_>>(),
+            [(0, 8, 2), (1, 8, 13), (0, 8, 4), (1, 8, 13)]
+        );
+
+        let prompt = [1, 2, 3, 4, 5, 6];
+        let expected = dense.prefill(&prompt)?;
+        assert_eq!(rows.prefill_chunked(&prompt, 3)?, expected);
+        let mut global = Decoder::from_matrices(config, 2, matrices, vectors)?;
+        assert_eq!(
+            global.prefill(&prompt)?,
+            Decoder::new(&model)?.prefill(&prompt)?
+        );
+        assert_ne!(global.prefill(&prompt)?, expected);
+        assert_eq!(rows.append(&[7, 8])?, dense.append(&[7, 8])?);
+        assert_eq!(rows.append(&[9])?, dense.append(&[9])?);
+        assert_eq!(
+            rows.cache_bytes(),
+            (2 + 9 + 4 + 9) * 8 * 2 * size_of::<f32>()
+        );
+        assert_eq!(rows.allocated_cache_bytes(), dense.allocated_cache_bytes());
+        for ((_, a), (_, b)) in rows.steps.iter().zip(&dense.steps) {
+            assert_eq!(a.keys, b.keys);
+            assert_eq!(a.values, b.values);
+        }
+        // Wrapped rings cannot reuse an evicted prefix after a branch.
+        let changed = [1, 2, 3, 4, 8, 9];
+        assert_eq!(rows.prefill(&changed)?, dense.fork().append(&changed)?);
+        assert_eq!(rows.reused_tokens(), 0);
+        Ok(())
     }
 
     #[test]

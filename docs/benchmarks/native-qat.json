@@ -1,0 +1,188 @@
+{
+  "scope": "CPU restart and mixed GGUF parity smoke test. Sample too small to compare model quality.",
+  "source": {
+    "application": "rust-lm",
+    "step": 149,
+    "descriptor_sha256": "e5e827bd4c728f8cd8729ed613afae08eed5066b7a4b8f154370050295f2af44",
+    "model_sha256": "67472240f33d6a44dd584e70289db9e06b4e4568fdb50e4f22fdb51559ab0672",
+    "parameters": 125854464,
+    "tokenizer_sha256": "323bb04afec6ca7e50df9045926a39aabd6fcca546d01a714b2e05a81434eee1"
+  },
+  "settings": {
+    "backend": "cpu",
+    "lr": 9.999999747378752e-05,
+    "optimizer": "adam",
+    "precision": "f32"
+  },
+  "qat": {
+    "policy": {
+      "embedding": "q8_0",
+      "matrices": "q4_0"
+    },
+    "start_step": 0
+  },
+  "train_rows": [
+    [
+      922,
+      2681,
+      97,
+      5208,
+      897,
+      5208
+    ],
+    [
+      8735,
+      32,
+      312,
+      5845,
+      49,
+      44
+    ]
+  ],
+  "train_sha256": "6705cd7353ec63c4132600afa34c6f756f2d70aca50a2f7a3c3202aa7eaecded",
+  "eval_rows": [
+    [
+      351,
+      1737,
+      8401,
+      7283,
+      2194,
+      93
+    ],
+    [
+      2222,
+      80,
+      3033,
+      11104,
+      120,
+      298
+    ],
+    [
+      13354,
+      1659,
+      672,
+      32,
+      735,
+      940
+    ]
+  ],
+  "eval_sha256": "87b034713a1ce4fd50da5ea07decfb5e3f737885325f7be7054371c7e9abcce6",
+  "restart": {
+    "updates": [
+      1,
+      1
+    ],
+    "identical_step_metrics": true,
+    "identical_bundle_bytes": true,
+    "identity": {
+      "descriptor_sha256": "2cc3ef8e216b71bc25f3cf1f01ba810e9c36d0042e73faee128b801751d82245",
+      "model_sha256": "4ddfb6b3b57548d8e93b24cba515dac2c69b0b2ac82dc0b7b681e99804d89344"
+    }
+  },
+  "reference": "gguf 0.19.0",
+  "vocabulary": 16384,
+  "exports": {
+    "original": {
+      "model_sha256": "67472240f33d6a44dd584e70289db9e06b4e4568fdb50e4f22fdb51559ab0672",
+      "gguf_sha256": "52adcedec09101ce31120cc014e55ae2400b49024faf29dc4cc5137a3e0011bc",
+      "step_metrics": [],
+      "gguf_bytes": 77352960,
+      "encodings": {
+        "F32": 33,
+        "Q4_0": 80,
+        "Q8_0": 1
+      },
+      "exact_reference_bytes": true,
+      "quantization_rmse": 0.0016773567737508846,
+      "targets": 15,
+      "loss_nats": 8.656064361749683,
+      "perplexity": 5744.880341323084,
+      "logit_error": {
+        "max_abs": 0.0,
+        "rmse": 0.0
+      }
+    },
+    "dense_finetune": {
+      "model_sha256": "c79bd491798db88d795017e4edd3c21251b3c885fa9f4b6c4b87660bcbc0953a",
+      "gguf_sha256": "fa2137090279d98d0347c5f0b3a727b9378bebbbf294df09f5f2bdae9465b560",
+      "step_metrics": [
+        {
+          "gradient_norm": 17.69218729258316,
+          "loss": 8.699379920959473,
+          "policy": {
+            "embedding": "f32",
+            "matrices": "f32"
+          },
+          "row": 0,
+          "step": 1
+        },
+        {
+          "gradient_norm": 12.995213157412508,
+          "loss": 7.877951145172119,
+          "policy": {
+            "embedding": "f32",
+            "matrices": "f32"
+          },
+          "row": 1,
+          "step": 2
+        }
+      ],
+      "gguf_bytes": 77352960,
+      "encodings": {
+        "F32": 33,
+        "Q4_0": 80,
+        "Q8_0": 1
+      },
+      "exact_reference_bytes": true,
+      "quantization_rmse": 0.0016773987701067788,
+      "targets": 15,
+      "loss_nats": 8.454217073101153,
+      "perplexity": 4694.82948754542,
+      "logit_error": {
+        "max_abs": 0.0,
+        "rmse": 0.0
+      }
+    },
+    "qat_finetune": {
+      "model_sha256": "4ddfb6b3b57548d8e93b24cba515dac2c69b0b2ac82dc0b7b681e99804d89344",
+      "gguf_sha256": "bde2436b39f0a4152e9bb0395226c1e9fae2de7abb63bae772b2beca53a0b412",
+      "step_metrics": [
+        {
+          "gradient_norm": 18.009221824727803,
+          "loss": 8.700860977172852,
+          "policy": {
+            "embedding": "q8_0",
+            "matrices": "q4_0"
+          },
+          "row": 0,
+          "step": 1
+        },
+        {
+          "gradient_norm": 13.032159033222841,
+          "loss": 7.872553825378418,
+          "policy": {
+            "embedding": "q8_0",
+            "matrices": "q4_0"
+          },
+          "row": 1,
+          "step": 2
+        }
+      ],
+      "gguf_bytes": 77352960,
+      "encodings": {
+        "F32": 33,
+        "Q4_0": 80,
+        "Q8_0": 1
+      },
+      "exact_reference_bytes": true,
+      "quantization_rmse": 0.001677401131710128,
+      "targets": 15,
+      "loss_nats": 8.455045956667412,
+      "perplexity": 4698.722567786256,
+      "logit_error": {
+        "max_abs": 0.0,
+        "rmse": 0.0
+      }
+    }
+  }
+}

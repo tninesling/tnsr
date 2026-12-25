@@ -13,6 +13,7 @@ mod shared_reuse;
 #[cfg(test)]
 mod square128_streamed;
 use convolution::{lower_conv_transpose2d, lower_conv2d};
+mod fp8;
 mod matmul;
 mod scalar;
 #[cfg(test)]
@@ -435,6 +436,7 @@ struct LoweringContext<'a> {
     /// Arena for allocating strings (labels, etc.)
     arena: &'a bumpalo::Bump,
     /// Maps TileVar to PTX register operands (for scalar/simple cases)
+    packed_regs: HashMap<TileVar, Operand<'a, B32>>,
     tile_to_reg: HashMap<TileVar, Operand<'a, F32>>,
     /// Tracks allocated shared memory base pointers
     shared_mem_ptrs: HashMap<TileVar, Operand<'a, U64>>,
@@ -465,6 +467,7 @@ impl<'a> LoweringContext<'a> {
         let return_label = arena.alloc_str("kernel_return");
         Self {
             arena,
+            packed_regs: HashMap::new(),
             tile_to_reg: HashMap::new(),
             tile_dtypes: HashMap::new(),
             shared_mem_ptrs: HashMap::new(),
@@ -1621,10 +1624,13 @@ fn lower_stmt<'a>(func: &mut Function<'a>, ctx: &mut LoweringContext<'a>, stmt: 
             let dest = ctx.get_or_alloc_reg(func, *dest);
             reduction::lower_axis(func, ctx, dest, *op, *axis, input_shape, output_shape);
         }
-        Stmt::LoadByte { .. }
+        Stmt::LoadPacked32 { .. } | Stmt::Fp8Mma { .. } => fp8::lower(func, ctx, stmt),
+        Stmt::StoreFp8x4 { .. }
+        | Stmt::LoadByte { .. }
         | Stmt::LoadBits { .. }
         | Stmt::StoreByte { .. }
         | Stmt::SetScalar { .. }
+        | Stmt::RoundScalar { .. }
         | Stmt::LoadScalar { .. }
         | Stmt::StoreScalar { .. }
         | Stmt::WarpReduce { .. }

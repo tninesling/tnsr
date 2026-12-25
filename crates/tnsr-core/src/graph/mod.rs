@@ -88,6 +88,16 @@ pub enum TensorGraphNode<D> {
     Linear {
         shape: crate::tensor::Shape,
     },
+    /// FP32 values reconstructed from one scaled FP8 tensor.
+    FakeFp8 {
+        config: crate::fp8::Fp8Config,
+        shape: crate::tensor::Shape,
+    },
+    /// FP32 result after row-wise quantization and reconstruction.
+    FakeQuantize {
+        format: crate::quantization::WeightFormat,
+        shape: crate::tensor::Shape,
+    },
     Cast {
         dtype: crate::tensor::ValueDType,
         shape: crate::tensor::Shape,
@@ -206,6 +216,8 @@ pub enum TensorGraphNode<D> {
 impl<D> TensorGraphNode<D> {
     pub fn name(&self) -> &'static str {
         match self {
+            TensorGraphNode::FakeFp8 { .. } => "FakeFp8",
+            TensorGraphNode::FakeQuantize { .. } => "FakeQuantize",
             TensorGraphNode::Cast { .. } => "Cast",
             TensorGraphNode::Linear { .. } => "Linear",
             TensorGraphNode::IndexSource { .. } => "IndexSource",
@@ -255,7 +267,9 @@ impl<D> TensorGraphNode<D> {
 
     pub fn shape(&self) -> &crate::tensor::Shape {
         match self {
-            TensorGraphNode::Cast { shape, .. } => shape,
+            TensorGraphNode::Cast { shape, .. }
+            | TensorGraphNode::FakeFp8 { shape, .. }
+            | TensorGraphNode::FakeQuantize { shape, .. } => shape,
             TensorGraphNode::Linear { shape } => shape,
             TensorGraphNode::IndexSource { source } => source.shape(),
             TensorGraphNode::Constant { shape, .. } => shape,
@@ -288,11 +302,24 @@ impl<D> TensorGraphNode<D> {
     }
 }
 
+/// Provenance of one differentiated rank-two `A @ B`. Either derivative
+/// can be absent after pruning frozen inputs. Nodes identify the contractions
+/// themselves, before contribution casts and gradient accumulation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MatMulVjp {
+    pub forward: NodeIndex,
+    pub operands: [NodeIndex; 2],
+    pub output_gradient: NodeIndex,
+    pub lhs_gradient: Option<NodeIndex>,
+    pub rhs_gradient: Option<NodeIndex>,
+}
+
 /// Directed acyclic graph (DAG) representation of tensor computations.
 #[derive(Clone)]
 pub struct TensorGraph<D, G = NoGrad> {
     pub graph: Graph<TensorGraphNode<D>, usize>,
     gradients: G,
+    matmul_vjps: Option<Arc<[MatMulVjp]>>,
     checkpoint_order: Option<Arc<[NodeIndex]>>,
     checkpoint_sources: Option<Arc<[(NodeIndex, NodeIndex)]>>,
 }
@@ -311,11 +338,19 @@ impl<D> TensorGraph<D, NoGrad> {
             checkpoint_order: None,
             checkpoint_sources: None,
             gradients: NoGrad,
+            matmul_vjps: None,
         }
     }
 }
 
 impl<D, G> TensorGraph<D, G> {
+    /// Differentiated rank-two products with at least one live derivative.
+    /// Returns `None` on undifferentiated graphs. Revalidate against current
+    /// edges before lowering because graph storage is publicly mutable.
+    pub fn matmul_vjps(&self) -> Option<&[MatMulVjp]> {
+        self.matmul_vjps.as_deref()
+    }
+
     pub fn len(&self) -> usize {
         self.graph.node_count()
     }
@@ -421,6 +456,7 @@ where
         options: GradientOptions,
     ) -> TensorGraph<D, WithGrad> {
         let forward_nodes = self.graph.node_count();
+        let mut matmul_vjps = Vec::new();
         let primal_dtypes = mixed::value_dtypes(&self);
         let compact_softmax =
             options.compact_softmax && std::any::TypeId::of::<D>() == std::any::TypeId::of::<f32>();
@@ -507,7 +543,12 @@ where
 
             // Generate gradient nodes based on operation type
             match &self.graph[node_idx] {
-                TensorGraphNode::Cast { .. } => {
+                // Identity STE: the incoming gradient passes to the FP32
+                // master once, including at saturated codes. Scales have no
+                // separate gradients. Consumers use the rounded primal.
+                TensorGraphNode::FakeFp8 { .. }
+                | TensorGraphNode::FakeQuantize { .. }
+                | TensorGraphNode::Cast { .. } => {
                     self.accumulate_gradient(
                         &primal_dtypes,
                         &mut node_to_grad,
@@ -775,6 +816,16 @@ where
                         input_b_shape,
                     );
                     let grad_b = self.lower_gradient_expr(&grad_b_expr, &mut gradient_nodes);
+
+                    if !linear && a_rank == 2 && b_rank == 2 {
+                        matmul_vjps.push(MatMulVjp {
+                            forward: node_idx,
+                            operands: [input_a, input_b],
+                            output_gradient: grad_output,
+                            lhs_gradient: Some(grad_a),
+                            rhs_gradient: Some(grad_b),
+                        });
+                    }
 
                     self.accumulate_gradient(
                         &primal_dtypes,
@@ -1344,6 +1395,7 @@ where
             forward_nodes,
             &mut param_to_grad,
             &mut gradient_nodes,
+            &mut matmul_vjps,
         );
 
         // Liveness pins sink nodes. A gradient shared with another backward
@@ -1367,6 +1419,7 @@ where
             graph: self.graph,
             checkpoint_order: None,
             checkpoint_sources: None,
+            matmul_vjps: Some(matmul_vjps.into()),
             gradients: WithGrad {
                 param_to_grad,
                 gradient_nodes,
@@ -1435,6 +1488,7 @@ impl<D: crate::tensor::DType> TensorGraph<D, WithGrad> {
             checkpoint_order: None,
             checkpoint_sources: None,
             gradients: NoGrad,
+            matmul_vjps: None,
         }
     }
 }

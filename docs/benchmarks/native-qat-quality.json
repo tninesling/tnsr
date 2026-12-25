@@ -1,0 +1,188 @@
+{
+  "scope": "Native 126M step-149 CPU comparison on scaling-v1 code. One training seed and one window per sampled document.",
+  "source": {
+    "descriptor_sha256": "e5e827bd4c728f8cd8729ed613afae08eed5066b7a4b8f154370050295f2af44",
+    "model_sha256": "67472240f33d6a44dd584e70289db9e06b4e4568fdb50e4f22fdb51559ab0672"
+  },
+  "tokenizer_sha256": "323bb04afec6ca7e50df9045926a39aabd6fcca546d01a714b2e05a81434eee1",
+  "sample": {
+    "seed": 20261224,
+    "validation": {
+      "file_sha256": "b6141a50fd7a15e33e3127f496b245051e641b21fb54f35f219adb8cbf89debe",
+      "sample_sha256": "0dee4cd7ae89c6bf7826138f48e5cc1d68513a4cf4e15c09780621f4ebec2617",
+      "rows": 32,
+      "targets": 1024
+    },
+    "train": {
+      "file_sha256": "9e00a7c0c1de8b0658833c5e7c318f3f28f16960daadd66035b910ce1c87ab34",
+      "sample_sha256": "91c7277e9d959abbf5da3daee011178bb497d63c61bdb47f1b8e3bf5fbceca04",
+      "rows": 12,
+      "targets": 384
+    }
+  },
+  "updates": 12,
+  "settings": {
+    "backend": "cpu",
+    "lr": 9.999999747378752e-05,
+    "optimizer": "adam",
+    "precision": "f32"
+  },
+  "training": {
+    "dense": {
+      "policy": {
+        "embedding": "f32",
+        "matrices": "f32"
+      },
+      "start_step": 0
+    },
+    "qat": {
+      "policy": {
+        "embedding": "q8_0",
+        "matrices": "q4_0"
+      },
+      "start_step": 0
+    }
+  },
+  "exports": {
+    "original-f32": {
+      "model_sha256": "67472240f33d6a44dd584e70289db9e06b4e4568fdb50e4f22fdb51559ab0672",
+      "gguf_sha256": "0a9dd093a166b2bce0201fe66a589e67e7da5227812aff80118354c7037d1afa",
+      "gguf_bytes": 503599008,
+      "policy": {
+        "embedding": "f32",
+        "matrices": "f32"
+      },
+      "loss_nats": 8.76028106573355,
+      "perplexity": 6375.903374132236
+    },
+    "baseline": {
+      "model_sha256": "67472240f33d6a44dd584e70289db9e06b4e4568fdb50e4f22fdb51559ab0672",
+      "gguf_sha256": "52adcedec09101ce31120cc014e55ae2400b49024faf29dc4cc5137a3e0011bc",
+      "gguf_bytes": 77352960,
+      "policy": {
+        "embedding": "q8_0",
+        "matrices": "q4_0"
+      },
+      "loss_nats": 8.756904473293153,
+      "perplexity": 6354.410853160718
+    },
+    "dense": {
+      "model_sha256": "9bee0a39dac077f4e4fc18a133eb4e5025907e91c1f882e444a3e55b414d3eee",
+      "gguf_sha256": "4cba00862d7f219b27ecf594c6a8d0322b893e4bdf9ea44c0b1888432a1e2a06",
+      "gguf_bytes": 77352960,
+      "policy": {
+        "embedding": "q8_0",
+        "matrices": "q4_0"
+      },
+      "loss_nats": 8.678043817910776,
+      "perplexity": 5872.5475755333055,
+      "reference_payloads_matched": 114,
+      "row_loss_nats": [
+        8.799556749476809,
+        8.892241198294494,
+        8.551766395051596,
+        7.980519277369587,
+        8.559930745549819,
+        8.682918252175165,
+        8.802495414608426,
+        9.17203130618821,
+        8.957054456618526,
+        8.278040077696366,
+        8.332248327994545,
+        8.48339839711689,
+        8.980375092972206,
+        8.920126174234783,
+        8.703418984045973,
+        9.429017373992782,
+        8.455494020319966,
+        9.476457250106487,
+        8.056736676523382,
+        8.42750891460608,
+        8.46280653560917,
+        8.411537588971738,
+        8.235974144518211,
+        8.824906637638659,
+        8.67624492731049,
+        9.033292413004473,
+        8.824415090932314,
+        9.005198531852727,
+        8.874686608599566,
+        8.292137006323761,
+        8.577485474585385,
+        8.537382128856148
+      ]
+    },
+    "qat": {
+      "model_sha256": "28618cd35a6bcc977e2918a97491f54a7ade728882428f6dd9aa3239fab0a393",
+      "gguf_sha256": "6fe05f55e0efe265c10e1d4ecd7591077a3692b2bd3492ce9274807aec2ee607",
+      "gguf_bytes": 77352960,
+      "policy": {
+        "embedding": "q8_0",
+        "matrices": "q4_0"
+      },
+      "loss_nats": 8.679789205087966,
+      "perplexity": 5882.806394970675,
+      "reference_payloads_matched": 114,
+      "row_loss_nats": [
+        8.798790533793934,
+        8.893929829419513,
+        8.554380950963202,
+        7.987816760847512,
+        8.562463991722986,
+        8.684041027127664,
+        8.8021641573979,
+        9.169868752735736,
+        8.959432660389961,
+        8.283337556832521,
+        8.333497797905869,
+        8.485429541521285,
+        8.978386328831975,
+        8.92182499302988,
+        8.706575424174973,
+        9.432282507773968,
+        8.456599387528438,
+        9.471927072603233,
+        8.06237481194578,
+        8.42988133163243,
+        8.465650823121557,
+        8.415512308658196,
+        8.240011632699574,
+        8.826123500809278,
+        8.678147899979463,
+        9.03352514563986,
+        8.826756232988824,
+        9.005461489705162,
+        8.874691073382454,
+        8.293104836456758,
+        8.579447891006756,
+        8.539816310188824
+      ]
+    }
+  },
+  "paired": {
+    "qat_minus_dense_nats": 0.0017453871772103724,
+    "qat_lower_loss_rows": 5,
+    "ties": 0,
+    "rows": 32,
+    "paired_bootstrap_95_nats": [
+      0.000955422288562574,
+      0.0025194209110893373
+    ]
+  },
+  "bootstrap": {
+    "resamples": 10000,
+    "unit": "validation document",
+    "seed": 20261224
+  },
+  "recovery": "QAT process interrupted during publication. Verified all staged step-12 bundle checksums and used a byte-identical copy for export.",
+  "resume_check_excluded_from_scores": {
+    "gradient_norm": 10.891409916248087,
+    "loss": 8.04945182800293,
+    "policy": {
+      "embedding": "q8_0",
+      "matrices": "q4_0"
+    },
+    "row": 0,
+    "step": 13
+  }
+}

@@ -14,6 +14,19 @@ pub enum ScalarBinaryOp {
     DivRn,
 }
 
+/// Round an FP32 scalar, retaining FP32 storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalarRounding {
+    /// Round through a finite-saturating FP8 byte with ties to even.
+    Fp8(tnsr_core::fp8::Fp8Format),
+    /// Round through IEEE binary16 with ties to even.
+    F16,
+    /// Round toward zero to an integral value.
+    Trunc,
+    /// Round to the nearest integral value, breaking ties away from zero.
+    NearestAway,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScalarExpr {
     Constant(f32),
@@ -143,6 +156,12 @@ impl ScalarBuilder {
         self.set(var, value);
         var
     }
+    pub fn round(&mut self, src: TileVar, mode: ScalarRounding) -> TileVar {
+        let dest = self.var();
+        self.stmts
+            .push(super::Stmt::RoundScalar { dest, src, mode });
+        dest
+    }
     // These operations share Tile statements with the register builder
     // and require a declared destination, unlike SetScalar.
     fn register(&mut self) -> TileVar {
@@ -156,6 +175,12 @@ impl ScalarBuilder {
             cols: 1,
         });
         var
+    }
+
+    pub fn sqrt(&mut self, src: TileVar) -> TileVar {
+        let dest = self.register();
+        self.stmts.push(super::Stmt::Sqrt { dest, src });
+        dest
     }
 
     /// Caller proves 16-byte base alignment and a complete F32 group.
@@ -372,6 +397,31 @@ mod tests {
             shared_mem_bytes: 0,
         }
     }
+    #[test]
+    fn scalar_rounding_requires_defined_f32_and_produces_f32() {
+        for mode in [
+            ScalarRounding::F16,
+            ScalarRounding::Trunc,
+            ScalarRounding::NearestAway,
+        ] {
+            let mut b = ScalarBuilder::default();
+            let undefined = b.var();
+            b.round(undefined, mode);
+            assert!(ir(b).validate_layouts().is_err());
+
+            let mut b = ScalarBuilder::default();
+            let x = b.value(ScalarExpr::Constant(-1.5));
+            let rounded = b.round(x, mode);
+            assert_ne!(x, rounded);
+            b.store(
+                ScalarMemory::Global("output".into()),
+                Expr::Const(0),
+                rounded,
+            );
+            ir(b).validate_layouts().unwrap();
+        }
+    }
+
     #[test]
     fn carries_escape_empty_loops_but_body_definitions_do_not() {
         let mut builder = ScalarBuilder::default();

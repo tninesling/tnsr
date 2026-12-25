@@ -1,5 +1,7 @@
 //! Compare proposed training graphs before creating a device context.
-use crate::{AdamGroup, mixed::value_dtypes, quantized::BLOCK_SIZE, resident::ResidentLayout};
+use crate::{
+    AdamGroup, MomentStorage, mixed::value_dtypes, quantized::BLOCK_SIZE, resident::ResidentLayout,
+};
 use anyhow::{Context, Result, ensure};
 use std::{collections::HashMap, sync::Arc};
 use tnsr_core::{
@@ -78,6 +80,28 @@ impl TrainingFootprint {
         muon_ids: &[usize],
         packed: bool,
     ) -> Result<Self> {
+        Self::estimate_with_storage(
+            graph,
+            parameters,
+            groups,
+            muon_ids,
+            if packed {
+                MomentStorage::Packed
+            } else {
+                MomentStorage::Dense
+            },
+        )
+    }
+
+    /// Estimate with the exact workspace policy used by the resident owner.
+    pub fn estimate_with_storage(
+        graph: &TensorGraph<f32, WithGrad>,
+        parameters: Vec<(Parameter<f32>, usize)>,
+        groups: &[AdamGroup],
+        muon_ids: &[usize],
+        storage: MomentStorage,
+    ) -> Result<Self> {
+        let packed = storage != MomentStorage::Dense;
         // Mirror the alignment and health reduction width in ResidentAdam.
         let (layout, variance) =
             ResidentLayout::with_muon(parameters, groups, 256, 1024, muon_ids)?;
@@ -109,14 +133,11 @@ impl TrainingFootprint {
             }
         }
         let mut packed_words = 0;
-        let (mut largest, mut largest_adam, mut matrix, mut gram) = (0, 1, 0, 0);
+        let (mut matrix, mut gram) = (0, 0);
         for slot in &layout.parameters {
             let len = slot.range.len();
-            largest = largest.max(len);
             let adam = slot.range.end <= variance;
-            if adam {
-                largest_adam = largest_adam.max(len);
-            } else {
+            if !adam {
                 let shape = slot.parameter.shape();
                 matrix = matrix.max(len);
                 let side = shape[0].min(shape[1]);
@@ -130,11 +151,12 @@ impl TrainingFootprint {
             }
         }
         let len = layout.parameters.last().context("empty layout")?.range.end;
+        let (m, v) = layout.moment_lengths(variance, storage);
         let (moments, codec) = if packed {
             // FP32 decode/encode scratch is reused across all parameters.
-            (packed_words, sum(&[largest, largest_adam])?)
+            (packed_words, sum(&[m, v])?)
         } else {
-            (sum(&[layout.padded_len, variance.max(1)])?, 0)
+            (sum(&[m, v])?, 0)
         };
         // Two FP32 master copies and moment sets. Muon shares two matrices
         // and two Gram buffers across updates.

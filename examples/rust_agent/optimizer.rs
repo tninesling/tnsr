@@ -13,6 +13,12 @@ enum Optimizer {
 
 #[derive(clap::Args, Clone, Copy, Default)]
 pub(super) struct ExecutionOptions {
+    /// Use dynamic E4M3 projections and E5M2 adjoints on SM89+.
+    #[arg(long)]
+    pub(super) native_fp8: bool,
+    /// Reuse FP8 parameter packs across microbatches with identical masters.
+    #[arg(long, requires = "native_fp8")]
+    pub(super) fp8_weight_cache: bool,
     /// Collect scalar losses on device until the end of an update or validation group.
     #[arg(long)]
     pub(super) defer_loss_readback: bool,
@@ -39,6 +45,9 @@ pub struct OptimizerArgs {
     /// Experimental blockwise 8-bit first and second moments, including Muon velocity.
     #[arg(long)]
     packed_moments: bool,
+    /// Fused blockwise 8-bit AdamW with RN updates. Implies --packed-moments.
+    #[arg(long)]
+    fused_packed_adamw: bool,
     /// Scale the shape-adjusted Muon update only (default 1.0).
     #[arg(long)]
     muon_lr_scale: Option<f32>,
@@ -56,6 +65,7 @@ pub struct Settings {
     pub microbatch_rows: NonZeroUsize,
     muon: Option<MuonConfig>,
     packed_moments: bool,
+    fused_packed_adamw: bool,
     activation: tnsr_lm::ActivationPolicy,
 }
 
@@ -88,7 +98,8 @@ impl OptimizerArgs {
             microbatch_rows: self.microbatch_rows,
             muon,
             activation,
-            packed_moments: self.packed_moments,
+            packed_moments: self.packed_moments || self.fused_packed_adamw,
+            fused_packed_adamw: self.fused_packed_adamw,
         })
     }
 }
@@ -121,6 +132,9 @@ impl Settings {
         // A different grouping can change floating-point reduction order.
         // Forward-only validation can split a mixed F32 fusion region during lowering.
         // Lock the lowering policy on resume. Readback timing alone is interchangeable.
+        if self.execution.native_fp8 {
+            meta["native_fp8"] = json!("dynamic_e4m3_e5m2_v1");
+        }
         if self.execution.forward_only_validation {
             meta["forward_only_validation"] = json!(true);
         }
@@ -138,6 +152,9 @@ impl Settings {
         }
         if self.packed_moments {
             meta["moments"] = json!("block256_i8_u8_v1");
+            if self.fused_packed_adamw {
+                meta["adamw_update"] = json!("fused_rn_v1");
+            }
         }
         if self.activation.checkpoint_ffn {
             meta["checkpoint_ffn"] = json!(true);
@@ -191,6 +208,13 @@ impl Settings {
             .to_vec();
         if self.packed_moments {
             let ids = model.muon_parameter_ids();
+            if self.fused_packed_adamw {
+                return ResidentAdam::new_fused_packed_with_graph_replay(
+                    params,
+                    groups,
+                    self.muon.map(|config| (config, ids.as_slice())),
+                );
+            }
             return ResidentAdam::new_packed_with_graph_replay(
                 params,
                 groups,
@@ -225,6 +249,51 @@ mod tests {
     fn parse(args: &[&str]) -> Result<Settings> {
         let cli = Command::try_parse_from(["train"].into_iter().chain(args.iter().copied()))?;
         cli.args.settings(cli.activation)
+    }
+
+    #[test]
+    fn fp8_weight_cache_is_an_execution_only_option() -> Result<()> {
+        assert!(parse(&["--fp8-weight-cache"]).is_err());
+        let plain = parse(&["--native-fp8"])?;
+        let cached = parse(&["--native-fp8", "--fp8-weight-cache"])?;
+        assert!(cached.execution.fp8_weight_cache);
+        plain.check_resume(&mut cached.metadata())?;
+        cached.check_resume(&mut plain.metadata())
+    }
+
+    #[test]
+    fn fused_adamw_is_explicit_on_restart() -> Result<()> {
+        for mode in ["adamw", "muon"] {
+            let fused = parse(&["--optimizer", mode, "--fused-packed-adamw"])?;
+            let staged = parse(&["--optimizer", mode, "--packed-moments"])?;
+            assert_eq!(fused.metadata()["moments"], staged.metadata()["moments"]);
+            assert_eq!(fused.metadata()["adamw_update"], "fused_rn_v1");
+            assert!(fused.check_resume(&mut staged.metadata()).is_err());
+            assert!(staged.check_resume(&mut fused.metadata()).is_err());
+            fused.check_resume(&mut fused.metadata())?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn native_fp8_is_an_explicit_restart_contract() -> Result<()> {
+        let enabled = parse(&["--native-fp8", "--forward-only-validation"])?;
+        let same = parse(&["--forward-only-validation"])?;
+        assert!(same.metadata().get("native_fp8").is_none());
+        assert_eq!(enabled.metadata()["native_fp8"], "dynamic_e4m3_e5m2_v1");
+        enabled.check_resume(&mut enabled.metadata())?;
+        let packed = parse(&[
+            "--native-fp8",
+            "--forward-only-validation",
+            "--packed-moments",
+        ])?;
+        assert_eq!(packed.metadata()["moments"], "block256_i8_u8_v1");
+        packed.check_resume(&mut packed.metadata())?;
+        assert!(enabled.check_resume(&mut packed.metadata()).is_err());
+        assert!(packed.check_resume(&mut enabled.metadata()).is_err());
+        assert!(same.check_resume(&mut enabled.metadata()).is_err());
+        assert!(enabled.check_resume(&mut same.metadata()).is_err());
+        Ok(())
     }
 
     #[test]

@@ -20,6 +20,8 @@ mod attention_training_online;
 mod autotune;
 mod borrowed_gradient;
 mod direct;
+mod fp8;
+pub use fp8::{estimate_fp8_training, estimate_fp8_training_with_cache};
 mod metrics;
 mod validation;
 pub use metrics::ScalarHistory;
@@ -131,6 +133,9 @@ enum SourceStorage {
 }
 
 pub struct MixedExecutor {
+    // Temporary bindings live across lowering boundaries only. Reuse must
+    // treat these just like future consumers until the final scheduled read.
+    fp8_saved: HashMap<fp8::Key, Binding>,
     validation: Option<validation::Plan>,
     freshness: borrowed_gradient::Freshness,
     borrowed_prefixes: borrowed_gradient::PrefixCache,
@@ -142,7 +147,8 @@ pub struct MixedExecutor {
     attention_training_preparation: Option<attention_training_forward::rewrite::Preparation>,
     online_attention_pair_preparation:
         Option<attention_training_online::runtime_screen::Preparation>,
-    captured: Option<Captured>,
+    captured: Option<direct::Replay>,
+    fp8_weights: fp8::WeightCache,
     stream: Arc<CudaStream>,
     buffers: Vec<Buffer>,
     programs: Vec<Box<dyn Any>>,
@@ -310,6 +316,11 @@ impl MixedExecutor {
         let forced = resident.as_ref().map(|b| b.forced).unwrap_or_default();
         let reuse_intermediates = resident.is_some();
         ensure!(
+            !options.fp8_weight_cache
+                || (options.native_fp8 && reuse_intermediates && shadow_bindings.is_empty()),
+            "FP8 weight cache requires native FP8 with a resident owner and no BF16 shadow bindings"
+        );
+        ensure!(
             !options.direct_master_bindings || reuse_intermediates,
             "direct master bindings require a resident owner"
         );
@@ -366,7 +377,18 @@ impl MixedExecutor {
                     (forced == ForcedRejection::RegisterStatistics),
                 )
             });
+        let mut fp8 = fp8::Schedule::new(graph, options.native_fp8, validation.is_some())?;
+        if options.fp8_weight_cache {
+            fp8.cache_weights(graph, |n| bound_parameters.contains_key(&n))?;
+        }
+        if options.native_fp8 {
+            ensure!(
+                PtxTarget::from_context(stream.context())?.supports_fp8(),
+                "native FP8 training requires SM89 or newer"
+            );
+        }
         let mut result = Self {
+            fp8_saved: HashMap::new(),
             validation,
             freshness: borrowed_gradient::Freshness::default(),
             borrowed_prefixes: borrowed_gradient::PrefixCache::default(),
@@ -380,6 +402,7 @@ impl MixedExecutor {
             attention_training_preparation,
             online_attention_pair_preparation,
             captured: None,
+            fp8_weights: Default::default(),
             stream,
             buffers: Vec::new(),
             programs: Vec::new(),
@@ -417,6 +440,7 @@ impl MixedExecutor {
                 autotune_reports: vec![],
                 autotune_cache_hits: 0,
                 autotune_replacements: 0,
+                fp8: Default::default(),
                 streaming_attention_pairs: 0,
                 streaming_attention_workspace_bytes: 0,
                 online_attention_pair_numerical_screen_pairs: 0,
@@ -806,7 +830,13 @@ impl MixedExecutor {
                     ..
                 }
             ) && dtypes.get(&inputs[0]) == Some(&ValueDType::BF16);
-            if fuse_f32_regions && !source && !promotion && dtype == DType::F32 {
+            let projection = fp8.products.remove(&node);
+            if fuse_f32_regions
+                && !source
+                && !promotion
+                && dtype == DType::F32
+                && projection.is_none()
+            {
                 f32_region.push(node);
                 continue;
             }
@@ -815,6 +845,16 @@ impl MixedExecutor {
                 f32_region.clear();
             }
             match &graph[node] {
+                TensorGraphNode::MatMul { .. } if projection.is_some() => {
+                    let output = fp8.install(
+                        &mut result,
+                        graph,
+                        node,
+                        projection.context("missing FP8 projection")?,
+                        dtype,
+                    )?;
+                    result.values.insert(node, output);
+                }
                 TensorGraphNode::Input { .. }
                 | TensorGraphNode::Parameter { .. }
                 | TensorGraphNode::Constant { .. } => {
@@ -1036,6 +1076,7 @@ impl MixedExecutor {
                     result.reuse_intermediates(graph, &future, previously_retained_bytes)?;
             }
         }
+        fp8.finish(&result.fp8_saved)?;
         result.f32_region(graph, &f32_region, precision)?;
         if let Some(plan) = &mut result.validation {
             plan.finish(result.kernels.len());
@@ -1202,6 +1243,9 @@ impl MixedExecutor {
         nt128_bias::ldmatrix::apply(&mut result);
         nn128x64_ldmatrix::apply(&mut result);
         result.info.kernels = result.kernels.len();
+        result
+            .fp8_weights
+            .validate(&result.kernels, &result.info.fp8)?;
         if let Some(plan) = &result.validation {
             ensure!(
                 plan.total() == result.kernels.len(),
@@ -1237,21 +1281,11 @@ impl MixedExecutor {
         }
         result.synchronize()?;
         if replay && !result.kernels.is_empty() {
-            result
-                .stream
-                .begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-            let launched = result
-                .kernels
-                .iter()
-                .try_for_each(|k| k.run(&result.stream));
-            let ended = result.stream.end_capture(
-                sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
-            );
-            launched?;
-            result.captured = Some(Captured {
-                graph: Some(ended?.context("empty mixed capture")?),
-                stream: result.stream.clone(),
-            });
+            result.captured = Some(direct::Replay::capture(
+                &result.stream,
+                &result.kernels,
+                &result.fp8_weights,
+            )?);
         } else {
             result.info.replay = false;
         }
@@ -1654,6 +1688,7 @@ impl MixedExecutor {
                     .map_err(|_| anyhow::anyhow!("mixed stream lock poisoned"))?,
             )
         };
+        self.fp8_weights.refresh(&self.bound_parameters, parameters);
         if let Some(direct) = &mut self.direct {
             let retired = direct.refresh_with_shadows(
                 &self.stream,
@@ -1665,6 +1700,7 @@ impl MixedExecutor {
                     readbacks: self.readbacks.get_mut(),
                 },
                 shadows,
+                &self.fp8_weights,
             )?;
             for (&node, source) in parameters {
                 self.bound_parameters.insert(node, Arc::downgrade(source));
@@ -1817,17 +1853,23 @@ impl MixedExecutor {
             .lock()
             .map_err(|_| anyhow::anyhow!("mixed stream lock poisoned"))?;
         ensure!(self.uploaded, "mixed inputs have not been uploaded");
+        let hit = self.fp8_weights.valid();
         if let Some(captured) = &self.captured {
-            captured
-                .graph
-                .as_ref()
-                .context("mixed capture missing")?
-                .launch()?;
+            captured.launch(hit)?;
         } else {
             for k in &self.kernels {
-                k.run(&self.stream)?;
+                if !hit || !self.fp8_weights.skips(k) {
+                    k.run(&self.stream)?;
+                }
             }
         }
+        self.info.kernels = self.kernels.len()
+            - if hit {
+                self.info.fp8.weight_cache_kernels
+            } else {
+                0
+            };
+        self.fp8_weights.complete(&mut self.info.fp8);
         self.has_run = true;
         self.freshness.ran();
         Ok(())
@@ -1896,6 +1938,7 @@ impl MixedExecutor {
     pub fn kernel_labels(&self) -> Vec<&str> {
         self.kernels
             .iter()
+            .filter(|k| self.info.kernels == self.kernels.len() || !self.fp8_weights.skips(k))
             .map(|kernel| kernel.label.as_str())
             .collect()
     }
@@ -1935,6 +1978,14 @@ fn is_view(n: &TensorGraphNode<f32>) -> bool {
 
 fn typed_node<D>(n: &TensorGraphNode<f32>) -> Result<TensorGraphNode<D>> {
     Ok(match n {
+        TensorGraphNode::FakeFp8 { config, shape } => TensorGraphNode::FakeFp8 {
+            config: *config,
+            shape: shape.clone(),
+        },
+        TensorGraphNode::FakeQuantize { format, shape } => TensorGraphNode::FakeQuantize {
+            format: *format,
+            shape: shape.clone(),
+        },
         TensorGraphNode::Embedding { shape } => TensorGraphNode::Embedding {
             shape: shape.clone(),
         },

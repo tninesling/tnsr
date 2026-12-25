@@ -3,7 +3,7 @@
 //! Bind the same read-only storage twice, as packed U32 bytes and as
 //! F16 scales. Scale offsets are in halves, even for Q6_K's
 //! 210-byte blocks, whose starts need not be aligned to a U32 boundary.
-use super::{index, math};
+mod matmul;
 use crate::tensor::{
     BinaryOp::{Add, Mul, Sub},
     ReduceOp,
@@ -12,7 +12,9 @@ use crate::tile::{
     Block, DType, Dim, Expr, KernelParam, LoopCarry, ScalarBuilder, ScalarExpr as S, ScalarMemory,
     ScalarPredicate, Stmt, TileIR, TileVar,
 };
+use crate::{index, math};
 use anyhow::{Result, ensure};
+pub use matmul::Linear;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd)]
 pub enum Format {
@@ -191,17 +193,7 @@ pub fn projection_tile(
         "packed projection offset exceeds output stride"
     );
     let x = Expr::BlockIdx(Dim::X);
-    // Keep the original single-token address expressions. Even multiply
-    // by one and add zero can change the PTX index optimization schedule.
-    let y = Expr::BlockIdx(Dim::Y);
-    let first = if tokens == 1 { y } else { y * tokens };
-    let at = |base: &Expr, i: usize, pitch: usize| {
-        if tokens == 1 {
-            base.clone()
-        } else {
-            base.clone() + index(i * pitch)
-        }
-    };
+    let first = Expr::BlockIdx(Dim::Y) * tokens;
     let mut b = ScalarBuilder::default();
     let sums: Vec<_> = (0..tokens).map(|_| b.var()).collect();
     let carries = sums
@@ -216,7 +208,7 @@ pub fn projection_tile(
         unpack(b, format, x.clone() * count + chunk, |b, col, weight| {
             let base = row.clone() + col;
             for (i, &sum) in sums.iter().enumerate() {
-                let value = b.load(global("input"), at(&base, i, input));
+                let value = b.load(global("input"), base.clone() + index(i * input));
                 b.set(sum, math(Add, sum, math(Mul, weight, value)));
             }
         });
@@ -242,7 +234,7 @@ pub fn projection_tile(
             let base = first * stride + index(offset) + x.clone();
             let bias = bias.then(|| b.load(global("bias"), x));
             for (i, mut result) in dots.into_iter().enumerate() {
-                let dest = at(&base, i, stride);
+                let dest = base.clone() + index(i * stride);
                 if let Some(value) = bias {
                     result = b.value(math(Add, result, value));
                 }

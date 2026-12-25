@@ -1,7 +1,9 @@
 """Compare complete JSONL trials for one trace. Pass the baseline first."""
 import argparse
 import json
-from math import ceil, isfinite
+from hashlib import sha256
+from math import ceil, exp, fsum, isfinite, log, sqrt
+from struct import iter_unpack
 from pathlib import Path
 from statistics import median
 
@@ -11,9 +13,37 @@ def stats(values):
     return dict(median=round(median(values), 3), p95=round(values[ceil(.95 * len(values)) - 1], 3))
 
 
-def compare(files):
+def scores(path, header, run):
+    raw = path.read_bytes()
+    if sha256(raw).hexdigest() != run.get("logits_sha256"):
+        raise ValueError(f"{path}: logits do not match the first trial")
+    values = [v for v, in iter_unpack("<f", raw)]
+    if not 0 < header["vocab"] <= len(values) or not all(map(isfinite, values)):
+        raise ValueError(f"{path}: invalid vocabulary or nonfinite logits")
+    return values[:header["vocab"]]  # exclude padding rows
+
+
+def drift(before, after):
+    if len(before) != len(after):
+        raise ValueError("unequal vocabulary sizes")
+
+    def log_probs(row):
+        peak = max(row)
+        normalizer = log(fsum(exp(x - peak) for x in row))
+        return [x - peak - normalizer for x in row]
+
+    errors = [a - b for a, b in zip(before, after)]
+    kl = fsum(exp(a) * (a - b) for a, b in zip(log_probs(before), log_probs(after)))
+    return dict(max_abs=max(map(abs, errors)), rmse=sqrt(fsum(x*x for x in errors) / len(errors)),
+                kl_nats=kl)
+
+
+def compare(files, logits=None):
+    if logits and len(logits) != len(files):
+        raise ValueError("supply one logits file per benchmark, in the same order")
+    base_scores = None
     baseline = None
-    for path in files:
+    for i, path in enumerate(files):
         header, *runs = map(json.loads, path.read_text().splitlines())
         if not runs or len(runs) != header["trials"] or header["tokens"] < 2:
             raise ValueError(f"{path}: incomplete trials or no decode steps")
@@ -40,10 +70,20 @@ def compare(files):
         if "logits_sha256" in reference and header["engine"] == "tnsr":
             result["logits_matches"] = sum(r["logits_sha256"] == reference["logits_sha256"]
                                            for r in runs)
+        if "bf16_prefill" in header:
+            result["bf16_prefill"] = header["bf16_prefill"]
+        if logits:
+            current = scores(logits[i], header, runs[0])
+            if base_scores is None:
+                base_scores = current
+            result["prompt_logit_drift"] = drift(base_scores, current)
         print(json.dumps(result))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("files", nargs="+", type=Path)
-    compare(parser.parse_args().files)
+    parser.add_argument("--logits", nargs="+", type=Path,
+                        help="optional tnsr FP32 sidecars for first-step logit comparison")
+    args = parser.parse_args()
+    compare(args.files, args.logits)

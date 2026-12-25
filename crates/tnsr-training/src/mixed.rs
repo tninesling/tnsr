@@ -18,6 +18,12 @@ pub struct MixedOptions {
     pub autotune_matmuls: bool,
     /// Search order-preserving warp schedules for enabled fused attention softmax passes.
     pub autotune_softmax: bool,
+    /// Opt in to per-tensor dynamic E4M3 projections with E5M2 adjoints.
+    /// Unsupported shapes stay on the original path. Requires an SM89+ device.
+    pub native_fp8: bool,
+    /// Persist FP8 words and scales for immutable resident masters between
+    /// microbatches. Trades extra device memory for fewer conversion launches.
+    pub fp8_weight_cache: bool,
     /// Require exactly this many streaming causal training pairs (zero disables).
     /// Changes BF16 rounding boundaries. Unsupported plans fail before execution
     /// instead of silently allocating dense attention. Requires resident execution.
@@ -96,12 +102,34 @@ pub struct MixedOptions {
     pub incremental_allocation_reuse: bool,
 }
 
+/// Counts of installed native FP8 work per complete graph execution.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Fp8Info {
+    pub forward: usize,
+    pub input_gradient: usize,
+    pub weight_gradient: usize,
+    pub packs: usize,
+    pub reused_packs: usize,
+    pub calibrations: usize,
+    pub reused_scales: usize,
+    /// Persistent weight packs, calibration reductions and pinned bytes.
+    pub cached_weight_packs: usize,
+    pub cached_weight_calibrations: usize,
+    pub weight_cache_kernels: usize,
+    pub weight_cache_bytes: usize,
+    /// Complete training launches since construction. Partial validation
+    /// never populates the weight cache or contributes to these counters.
+    pub weight_cache_hits: usize,
+    pub weight_cache_misses: usize,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct MixedInfo {
     /// Unique measurements and cache hits during construction, before graph capture.
     pub autotune_reports: Vec<String>,
     pub autotune_cache_hits: usize,
     pub autotune_replacements: usize,
+    pub fp8: Fp8Info,
     pub streaming_attention_pairs: usize,
     pub streaming_attention_workspace_bytes: usize,
     /// Actually installed complete three-kernel numerical-screen pairs.

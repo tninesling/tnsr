@@ -463,6 +463,10 @@ pub enum Inst<'a> {
         dst: Operand<'a, F32>,
         src: Operand<'a, I32>,
     },
+    TruncF32 {
+        dst: Operand<'a, F32>,
+        src: Operand<'a, F32>,
+    },
     RoundI32F32 {
         dst: Operand<'a, I32>,
         src: Operand<'a, F32>,
@@ -471,6 +475,32 @@ pub enum Inst<'a> {
         dst: Operand<'a, F32>,
         a: Operand<'a, F32>,
         b: Operand<'a, F32>,
+    },
+    LdGlobalB32 {
+        dst: Operand<'a, B32>,
+        addr: Operand<'a, U64>,
+    },
+    /// PTX takes the high byte's float as its first source.
+    Fp8Pack {
+        dst: Operand<'a, B16>,
+        hi: Operand<'a, F32>,
+        lo: Operand<'a, F32>,
+        e5m2: bool,
+    },
+    /// Expand two FP8 values into exactly representable FP16 halves.
+    Fp8Unpack {
+        dst: Operand<'a, B32>,
+        src: Operand<'a, B16>,
+        e5m2: bool,
+    },
+    PackB16Pair {
+        dst: Operand<'a, B32>,
+        lo: Operand<'a, B16>,
+        hi: Operand<'a, B16>,
+    },
+    LowF16 {
+        dst: Operand<'a, F16>,
+        src: Operand<'a, B32>,
     },
     LdGlobalU32 {
         dst: Operand<'a, U32>,
@@ -704,6 +734,16 @@ pub enum Inst<'a> {
     LdMatrixX4B16 {
         frags: Vec<Operand<'a, B32>>,
         addr: Operand<'a, U64>,
+    },
+    /// Fixed register counts for a single m16n8k32 warp instruction.
+    /// Keep the fragment arrays in the function arena to avoid expanding Inst.
+    MmaFp8 {
+        dst: &'a [Operand<'a, F32>; 4],
+        a: &'a [Operand<'a, B32>; 4],
+        b: &'a [Operand<'a, B32>; 2],
+        c: &'a [Operand<'a, F32>; 4],
+        a_e5m2: bool,
+        b_e5m2: bool,
     },
     MmaBf16M16N8K16 {
         d_frags: Vec<Operand<'a, F32>>,
@@ -952,6 +992,10 @@ impl<'a> Inst<'a> {
 
     pub fn setp_lt_i32(dst: Operand<'a, Pred>, a: Operand<'a, I32>, b: Operand<'a, I32>) -> Self {
         Inst::SetpI32(SetpInst::new(dst, a, b, CompareOp::Lt))
+    }
+
+    pub fn setp_ge_f32(dst: Operand<'a, Pred>, a: Operand<'a, F32>, b: Operand<'a, F32>) -> Self {
+        Inst::SetpF32(SetpInst::new(dst, a, b, CompareOp::Ge))
     }
 
     pub fn setp_gt_f32(dst: Operand<'a, Pred>, a: Operand<'a, F32>, b: Operand<'a, F32>) -> Self {

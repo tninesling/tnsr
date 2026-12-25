@@ -1,11 +1,13 @@
 //! Blockwise 8-bit state codec. One full warp processes 256 values.
 //! Packed U32 buffers must be zeroed before encoding so tail bytes remain zero.
+mod fused;
 use crate::tensor::{ReduceOp, UnaryOp};
 use crate::tile::{
     Block, DType, Dim, Expr, KernelParam, ScalarBinaryOp as Op, ScalarBuilder, ScalarExpr as E,
     ScalarMemory, ScalarPredicate, Stmt, TileIR, TileVar,
 };
 use anyhow::Result;
+pub use fused::fused_adamw;
 pub const BLOCK: usize = 256;
 pub const THREADS: usize = 32;
 
@@ -92,6 +94,28 @@ pub fn encode(len: usize, signed: bool) -> Result<TileIR> {
         );
         Ok(())
     })?;
+    store_codes(&mut b, len, signed, values, denom, "codes")?;
+    Ok(TileIR {
+        kernel_name: "quantize_moment".into(),
+        params: vec![
+            param("values", DType::F32, true),
+            param("codes", DType::U32, false),
+            param("scales", DType::F32, false),
+        ],
+        body: Block { stmts: b.stmts },
+        shared_mem_bytes: 0,
+    })
+}
+
+fn store_codes(
+    b: &mut ScalarBuilder,
+    len: i64,
+    signed: bool,
+    values: Vec<TileVar>,
+    denom: TileVar,
+    target: &str,
+) -> Result<()> {
+    let limit = if signed { 127. } else { 255. };
     for (i, x) in values.into_iter().enumerate() {
         let index = offset(i);
         b.when(inside(index.clone(), len), |b| {
@@ -103,23 +127,14 @@ pub fn encode(len: usize, signed: bool) -> Result<TileIR> {
             };
             let value = b.value(neg(max(neg(max(q, lower)), E::Constant(-limit))));
             b.stmts.push(Stmt::StoreByte {
-                target: "codes".into(),
+                target: target.into(),
                 index,
                 value,
             });
             Ok(())
         })?;
     }
-    Ok(TileIR {
-        kernel_name: "quantize_moment".into(),
-        params: vec![
-            param("values", DType::F32, true),
-            param("codes", DType::U32, false),
-            param("scales", DType::F32, false),
-        ],
-        body: Block { stmts: b.stmts },
-        shared_mem_bytes: 0,
-    })
+    Ok(())
 }
 
 pub fn decode(len: usize, signed: bool) -> Result<TileIR> {

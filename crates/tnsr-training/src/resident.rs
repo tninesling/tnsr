@@ -1,7 +1,7 @@
 //! Grouped Adam and AdamW state shared across training backends.
 mod layout;
 use anyhow::{Result, ensure};
-pub use layout::{ParameterSlot, ResidentLayout};
+pub use layout::{MomentStorage, ParameterSlot, ResidentLayout};
 
 /// Adam hyperparameters for one parameter group. Arithmetic/state remain f32.
 #[derive(Clone, Debug)]

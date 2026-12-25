@@ -145,6 +145,9 @@ pub(super) fn load(path: &Path) -> Result<Model> {
     let bytes = fs::read(path)?;
     let revision = sha(&bytes);
     let file = Gguf::decode(bytes)?;
+    if ptq::is_native(&file.metadata) {
+        return ptq::load(file, revision);
+    }
     let shapes = file
         .tensors
         .iter()

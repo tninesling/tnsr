@@ -1,0 +1,1362 @@
+{
+  "dry_run": false,
+  "plan_only": false,
+  "model": "126m",
+  "sequence": 128,
+  "accumulations": 4,
+  "steps": 10,
+  "warmup": 2,
+  "results": {
+    "bf16_dense": {
+      "command": [
+        "target/release/examples/rotary_decoder_probe",
+        "128",
+        "--model",
+        "126m",
+        "--streaming-swiglu",
+        "--steps",
+        "10",
+        "--accumulations",
+        "4"
+      ],
+      "parameters": 125854464,
+      "steps": [
+        {
+          "loss": 9.73196,
+          "grad_norm": 24.052,
+          "seconds": 0.12787783,
+          "tokens_per_s": 4004.0,
+          "step": 1,
+          "pool_used_high_mib": 3837,
+          "pool_reserved_high_mib": 3872,
+          "kernel_launches": 8066
+        },
+        {
+          "loss": 9.22838,
+          "grad_norm": 16.6776,
+          "seconds": 0.09279476,
+          "tokens_per_s": 5518.0,
+          "step": 2,
+          "pool_used_high_mib": 3837,
+          "pool_reserved_high_mib": 3872,
+          "kernel_launches": 8066
+        },
+        {
+          "loss": 8.87095,
+          "grad_norm": 13.3511,
+          "seconds": 0.07537506,
+          "tokens_per_s": 6793.0,
+          "step": 3,
+          "pool_used_high_mib": 3837,
+          "pool_reserved_high_mib": 3872,
+          "kernel_launches": 8066
+        },
+        {
+          "loss": 8.57182,
+          "grad_norm": 13.5611,
+          "seconds": 0.07372944,
+          "tokens_per_s": 6944.0,
+          "step": 4,
+          "pool_used_high_mib": 3837,
+          "pool_reserved_high_mib": 3872,
+          "kernel_launches": 8066
+        },
+        {
+          "loss": 8.27772,
+          "grad_norm": 13.9896,
+          "seconds": 0.07354633,
+          "tokens_per_s": 6962.0,
+          "step": 5,
+          "pool_used_high_mib": 3837,
+          "pool_reserved_high_mib": 3872,
+          "kernel_launches": 8066
+        },
+        {
+          "loss": 7.97512,
+          "grad_norm": 21.83,
+          "seconds": 0.0735522,
+          "tokens_per_s": 6961.0,
+          "step": 6,
+          "pool_used_high_mib": 3837,
+          "pool_reserved_high_mib": 3872,
+          "kernel_launches": 8066
+        },
+        {
+          "loss": 7.70003,
+          "grad_norm": 34.4551,
+          "seconds": 0.07314002,
+          "tokens_per_s": 7000.0,
+          "step": 7,
+          "pool_used_high_mib": 3837,
+          "pool_reserved_high_mib": 3872,
+          "kernel_launches": 8066
+        },
+        {
+          "loss": 7.34439,
+          "grad_norm": 40.163,
+          "seconds": 0.07361566,
+          "tokens_per_s": 6955.0,
+          "step": 8,
+          "pool_used_high_mib": 3837,
+          "pool_reserved_high_mib": 3872,
+          "kernel_launches": 8066
+        },
+        {
+          "loss": 7.09631,
+          "grad_norm": 83.7559,
+          "seconds": 0.07363179,
+          "tokens_per_s": 6954.0,
+          "step": 9,
+          "pool_used_high_mib": 3837,
+          "pool_reserved_high_mib": 3872,
+          "kernel_launches": 8066
+        },
+        {
+          "loss": 6.76335,
+          "grad_norm": 62.0951,
+          "seconds": 0.0734598,
+          "tokens_per_s": 6970.0,
+          "step": 10,
+          "pool_used_high_mib": 3837,
+          "pool_reserved_high_mib": 3872,
+          "kernel_launches": 8066
+        }
+      ],
+      "median_tokens_per_s": 6958.0,
+      "median_kernel_launches": 8066.0,
+      "peak_pool_used_mib": 3837,
+      "peak_pool_reserved_mib": 3872,
+      "first_loss": 9.73196,
+      "last_loss": 6.76335,
+      "last_grad_norm": 62.0951,
+      "max_grad_norm": 83.7559,
+      "speedup_vs_bf16_dense": 1.0,
+      "pool_mib_saved_vs_bf16_dense": 0
+    },
+    "bf16_packed": {
+      "command": [
+        "target/release/examples/rotary_decoder_probe",
+        "128",
+        "--model",
+        "126m",
+        "--streaming-swiglu",
+        "--steps",
+        "10",
+        "--accumulations",
+        "4",
+        "--packed-moments"
+      ],
+      "parameters": 125854464,
+      "steps": [
+        {
+          "loss": 9.73196,
+          "grad_norm": 24.052,
+          "seconds": 0.08990243,
+          "tokens_per_s": 5695.0,
+          "step": 1,
+          "pool_used_high_mib": 2597,
+          "pool_reserved_high_mib": 2624,
+          "kernel_launches": 8778
+        },
+        {
+          "loss": 9.22838,
+          "grad_norm": 16.6776,
+          "seconds": 0.0995741,
+          "tokens_per_s": 5142.0,
+          "step": 2,
+          "pool_used_high_mib": 2597,
+          "pool_reserved_high_mib": 2624,
+          "kernel_launches": 8778
+        },
+        {
+          "loss": 8.87247,
+          "grad_norm": 13.3167,
+          "seconds": 0.08425561,
+          "tokens_per_s": 6077.0,
+          "step": 3,
+          "pool_used_high_mib": 2597,
+          "pool_reserved_high_mib": 2624,
+          "kernel_launches": 8778
+        },
+        {
+          "loss": 8.5757,
+          "grad_norm": 13.5192,
+          "seconds": 0.08152437,
+          "tokens_per_s": 6280.0,
+          "step": 4,
+          "pool_used_high_mib": 2597,
+          "pool_reserved_high_mib": 2624,
+          "kernel_launches": 8778
+        },
+        {
+          "loss": 8.28361,
+          "grad_norm": 13.9432,
+          "seconds": 0.08158335,
+          "tokens_per_s": 6276.0,
+          "step": 5,
+          "pool_used_high_mib": 2597,
+          "pool_reserved_high_mib": 2624,
+          "kernel_launches": 8778
+        },
+        {
+          "loss": 7.98504,
+          "grad_norm": 21.7617,
+          "seconds": 0.08150183,
+          "tokens_per_s": 6282.0,
+          "step": 6,
+          "pool_used_high_mib": 2597,
+          "pool_reserved_high_mib": 2624,
+          "kernel_launches": 8778
+        },
+        {
+          "loss": 7.7136,
+          "grad_norm": 34.2518,
+          "seconds": 0.08143111,
+          "tokens_per_s": 6288.0,
+          "step": 7,
+          "pool_used_high_mib": 2597,
+          "pool_reserved_high_mib": 2624,
+          "kernel_launches": 8778
+        },
+        {
+          "loss": 7.36405,
+          "grad_norm": 39.9396,
+          "seconds": 0.08162455,
+          "tokens_per_s": 6273.0,
+          "step": 8,
+          "pool_used_high_mib": 2597,
+          "pool_reserved_high_mib": 2624,
+          "kernel_launches": 8778
+        },
+        {
+          "loss": 7.12845,
+          "grad_norm": 85.2929,
+          "seconds": 0.0815467,
+          "tokens_per_s": 6279.0,
+          "step": 9,
+          "pool_used_high_mib": 2597,
+          "pool_reserved_high_mib": 2624,
+          "kernel_launches": 8778
+        },
+        {
+          "loss": 6.78789,
+          "grad_norm": 59.7318,
+          "seconds": 0.08162191,
+          "tokens_per_s": 6273.0,
+          "step": 10,
+          "pool_used_high_mib": 2597,
+          "pool_reserved_high_mib": 2624,
+          "kernel_launches": 8778
+        }
+      ],
+      "median_tokens_per_s": 6277.5,
+      "median_kernel_launches": 8778.0,
+      "peak_pool_used_mib": 2597,
+      "peak_pool_reserved_mib": 2624,
+      "first_loss": 9.73196,
+      "last_loss": 6.78789,
+      "last_grad_norm": 59.7318,
+      "max_grad_norm": 85.2929,
+      "speedup_vs_bf16_dense": 0.902198907732107,
+      "pool_mib_saved_vs_bf16_dense": 1240
+    },
+    "bf16_fused": {
+      "command": [
+        "target/release/examples/rotary_decoder_probe",
+        "128",
+        "--model",
+        "126m",
+        "--streaming-swiglu",
+        "--steps",
+        "10",
+        "--accumulations",
+        "4",
+        "--fused-packed-adamw"
+      ],
+      "parameters": 125854464,
+      "steps": [
+        {
+          "loss": 9.73196,
+          "grad_norm": 24.052,
+          "seconds": 0.07799334,
+          "tokens_per_s": 6565.0,
+          "step": 1,
+          "pool_used_high_mib": 2405,
+          "pool_reserved_high_mib": 2432,
+          "kernel_launches": 8094
+        },
+        {
+          "loss": 9.22842,
+          "grad_norm": 16.6837,
+          "seconds": 0.08738255,
+          "tokens_per_s": 5859.0,
+          "step": 2,
+          "pool_used_high_mib": 2405,
+          "pool_reserved_high_mib": 2432,
+          "kernel_launches": 8094
+        },
+        {
+          "loss": 8.87297,
+          "grad_norm": 13.3173,
+          "seconds": 0.07536686,
+          "tokens_per_s": 6793.0,
+          "step": 3,
+          "pool_used_high_mib": 2405,
+          "pool_reserved_high_mib": 2432,
+          "kernel_launches": 8094
+        },
+        {
+          "loss": 8.57592,
+          "grad_norm": 13.5208,
+          "seconds": 0.07233504,
+          "tokens_per_s": 7078.0,
+          "step": 4,
+          "pool_used_high_mib": 2405,
+          "pool_reserved_high_mib": 2432,
+          "kernel_launches": 8094
+        },
+        {
+          "loss": 8.2835,
+          "grad_norm": 13.9094,
+          "seconds": 0.07042574,
+          "tokens_per_s": 7270.0,
+          "step": 5,
+          "pool_used_high_mib": 2405,
+          "pool_reserved_high_mib": 2432,
+          "kernel_launches": 8094
+        },
+        {
+          "loss": 7.98522,
+          "grad_norm": 21.8301,
+          "seconds": 0.07052064,
+          "tokens_per_s": 7260.0,
+          "step": 6,
+          "pool_used_high_mib": 2405,
+          "pool_reserved_high_mib": 2432,
+          "kernel_launches": 8094
+        },
+        {
+          "loss": 7.71495,
+          "grad_norm": 34.4472,
+          "seconds": 0.07039717,
+          "tokens_per_s": 7273.0,
+          "step": 7,
+          "pool_used_high_mib": 2405,
+          "pool_reserved_high_mib": 2432,
+          "kernel_launches": 8094
+        },
+        {
+          "loss": 7.36269,
+          "grad_norm": 39.2347,
+          "seconds": 0.07050345,
+          "tokens_per_s": 7262.0,
+          "step": 8,
+          "pool_used_high_mib": 2405,
+          "pool_reserved_high_mib": 2432,
+          "kernel_launches": 8094
+        },
+        {
+          "loss": 7.12576,
+          "grad_norm": 85.8098,
+          "seconds": 0.07053506,
+          "tokens_per_s": 7259.0,
+          "step": 9,
+          "pool_used_high_mib": 2405,
+          "pool_reserved_high_mib": 2432,
+          "kernel_launches": 8094
+        },
+        {
+          "loss": 6.78683,
+          "grad_norm": 59.9818,
+          "seconds": 0.07138977,
+          "tokens_per_s": 7172.0,
+          "step": 10,
+          "pool_used_high_mib": 2405,
+          "pool_reserved_high_mib": 2432,
+          "kernel_launches": 8094
+        }
+      ],
+      "median_tokens_per_s": 7259.5,
+      "median_kernel_launches": 8094.0,
+      "peak_pool_used_mib": 2405,
+      "peak_pool_reserved_mib": 2432,
+      "first_loss": 9.73196,
+      "last_loss": 6.78683,
+      "last_grad_norm": 59.9818,
+      "max_grad_norm": 85.8098,
+      "speedup_vs_bf16_dense": 1.043331417073872,
+      "pool_mib_saved_vs_bf16_dense": 1432,
+      "comparisons": {
+        "bf16_packed": {
+          "speedup": 1.156431700517722,
+          "pool_used_mib_saved": 192,
+          "launches_removed": 684.0,
+          "max_loss_delta": 0.0026900000000003033,
+          "max_norm_delta": 0.7049000000000021
+        }
+      }
+    },
+    "fp8_dense": {
+      "command": [
+        "target/release/examples/rotary_decoder_probe",
+        "128",
+        "--model",
+        "126m",
+        "--streaming-swiglu",
+        "--steps",
+        "10",
+        "--accumulations",
+        "4",
+        "--native-fp8"
+      ],
+      "parameters": 125854464,
+      "fp8": {
+        "forward": 81,
+        "input_gradient": 81,
+        "weight_gradient": 81,
+        "packs": 486,
+        "reused_packs": 0,
+        "calibrations": 243,
+        "reused_scales": 243,
+        "cached_weight_packs": 0,
+        "cached_weight_calibrations": 0,
+        "weight_cache_kernels": 0,
+        "weight_cache_bytes": 0,
+        "weight_cache_hits": 0,
+        "weight_cache_misses": 0
+      },
+      "steps": [
+        {
+          "loss": 9.73606,
+          "grad_norm": 23.2903,
+          "seconds": 0.10209128,
+          "tokens_per_s": 5015.0,
+          "step": 1,
+          "pool_used_high_mib": 3925,
+          "pool_reserved_high_mib": 3936,
+          "kernel_launches": 12922
+        },
+        {
+          "loss": 9.23286,
+          "grad_norm": 16.4476,
+          "seconds": 0.10633486,
+          "tokens_per_s": 4815.0,
+          "step": 2,
+          "pool_used_high_mib": 3925,
+          "pool_reserved_high_mib": 3936,
+          "kernel_launches": 12922
+        },
+        {
+          "loss": 8.87553,
+          "grad_norm": 13.5443,
+          "seconds": 0.0816538,
+          "tokens_per_s": 6270.0,
+          "step": 3,
+          "pool_used_high_mib": 3925,
+          "pool_reserved_high_mib": 3936,
+          "kernel_launches": 12922
+        },
+        {
+          "loss": 8.58236,
+          "grad_norm": 13.6364,
+          "seconds": 0.08102856,
+          "tokens_per_s": 6319.0,
+          "step": 4,
+          "pool_used_high_mib": 3925,
+          "pool_reserved_high_mib": 3936,
+          "kernel_launches": 12922
+        },
+        {
+          "loss": 8.29109,
+          "grad_norm": 14.2895,
+          "seconds": 0.08078717,
+          "tokens_per_s": 6338.0,
+          "step": 5,
+          "pool_used_high_mib": 3925,
+          "pool_reserved_high_mib": 3936,
+          "kernel_launches": 12922
+        },
+        {
+          "loss": 8.00983,
+          "grad_norm": 24.5431,
+          "seconds": 0.08111951,
+          "tokens_per_s": 6312.0,
+          "step": 6,
+          "pool_used_high_mib": 3925,
+          "pool_reserved_high_mib": 3936,
+          "kernel_launches": 12922
+        },
+        {
+          "loss": 7.72394,
+          "grad_norm": 30.8188,
+          "seconds": 0.080906,
+          "tokens_per_s": 6328.0,
+          "step": 7,
+          "pool_used_high_mib": 3925,
+          "pool_reserved_high_mib": 3936,
+          "kernel_launches": 12922
+        },
+        {
+          "loss": 7.40079,
+          "grad_norm": 40.4283,
+          "seconds": 0.08224029,
+          "tokens_per_s": 6226.0,
+          "step": 8,
+          "pool_used_high_mib": 3925,
+          "pool_reserved_high_mib": 3936,
+          "kernel_launches": 12922
+        },
+        {
+          "loss": 7.11378,
+          "grad_norm": 62.202,
+          "seconds": 0.08112478,
+          "tokens_per_s": 6311.0,
+          "step": 9,
+          "pool_used_high_mib": 3925,
+          "pool_reserved_high_mib": 3936,
+          "kernel_launches": 12922
+        },
+        {
+          "loss": 6.81507,
+          "grad_norm": 66.4309,
+          "seconds": 0.08116017,
+          "tokens_per_s": 6309.0,
+          "step": 10,
+          "pool_used_high_mib": 3925,
+          "pool_reserved_high_mib": 3936,
+          "kernel_launches": 12922
+        }
+      ],
+      "median_tokens_per_s": 6311.5,
+      "median_kernel_launches": 12922.0,
+      "peak_pool_used_mib": 3925,
+      "peak_pool_reserved_mib": 3936,
+      "first_loss": 9.73606,
+      "last_loss": 6.81507,
+      "last_grad_norm": 66.4309,
+      "max_grad_norm": 66.4309,
+      "speedup_vs_bf16_dense": 0.9070853693590112,
+      "pool_mib_saved_vs_bf16_dense": -88
+    },
+    "fp8_packed": {
+      "command": [
+        "target/release/examples/rotary_decoder_probe",
+        "128",
+        "--model",
+        "126m",
+        "--streaming-swiglu",
+        "--steps",
+        "10",
+        "--accumulations",
+        "4",
+        "--native-fp8",
+        "--packed-moments"
+      ],
+      "parameters": 125854464,
+      "fp8": {
+        "forward": 81,
+        "input_gradient": 81,
+        "weight_gradient": 81,
+        "packs": 486,
+        "reused_packs": 0,
+        "calibrations": 243,
+        "reused_scales": 243,
+        "cached_weight_packs": 0,
+        "cached_weight_calibrations": 0,
+        "weight_cache_kernels": 0,
+        "weight_cache_bytes": 0,
+        "weight_cache_hits": 0,
+        "weight_cache_misses": 0
+      },
+      "steps": [
+        {
+          "loss": 9.73606,
+          "grad_norm": 23.2903,
+          "seconds": 0.09828811,
+          "tokens_per_s": 5209.0,
+          "step": 1,
+          "pool_used_high_mib": 2685,
+          "pool_reserved_high_mib": 2720,
+          "kernel_launches": 13634
+        },
+        {
+          "loss": 9.23286,
+          "grad_norm": 16.4476,
+          "seconds": 0.11154438,
+          "tokens_per_s": 4590.0,
+          "step": 2,
+          "pool_used_high_mib": 2685,
+          "pool_reserved_high_mib": 2720,
+          "kernel_launches": 13634
+        },
+        {
+          "loss": 8.87937,
+          "grad_norm": 13.4608,
+          "seconds": 0.08863796,
+          "tokens_per_s": 5776.0,
+          "step": 3,
+          "pool_used_high_mib": 2685,
+          "pool_reserved_high_mib": 2720,
+          "kernel_launches": 13634
+        },
+        {
+          "loss": 8.58598,
+          "grad_norm": 13.6663,
+          "seconds": 0.08871775,
+          "tokens_per_s": 5771.0,
+          "step": 4,
+          "pool_used_high_mib": 2685,
+          "pool_reserved_high_mib": 2720,
+          "kernel_launches": 13634
+        },
+        {
+          "loss": 8.29762,
+          "grad_norm": 14.397,
+          "seconds": 0.08852946,
+          "tokens_per_s": 5783.0,
+          "step": 5,
+          "pool_used_high_mib": 2685,
+          "pool_reserved_high_mib": 2720,
+          "kernel_launches": 13634
+        },
+        {
+          "loss": 8.01537,
+          "grad_norm": 23.1038,
+          "seconds": 0.08944458,
+          "tokens_per_s": 5724.0,
+          "step": 6,
+          "pool_used_high_mib": 2685,
+          "pool_reserved_high_mib": 2720,
+          "kernel_launches": 13634
+        },
+        {
+          "loss": 7.73658,
+          "grad_norm": 30.7764,
+          "seconds": 0.08921432,
+          "tokens_per_s": 5739.0,
+          "step": 7,
+          "pool_used_high_mib": 2685,
+          "pool_reserved_high_mib": 2720,
+          "kernel_launches": 13634
+        },
+        {
+          "loss": 7.43411,
+          "grad_norm": 44.4733,
+          "seconds": 0.08878824,
+          "tokens_per_s": 5767.0,
+          "step": 8,
+          "pool_used_high_mib": 2685,
+          "pool_reserved_high_mib": 2720,
+          "kernel_launches": 13634
+        },
+        {
+          "loss": 7.13527,
+          "grad_norm": 60.2944,
+          "seconds": 0.08868196,
+          "tokens_per_s": 5773.0,
+          "step": 9,
+          "pool_used_high_mib": 2685,
+          "pool_reserved_high_mib": 2720,
+          "kernel_launches": 13634
+        },
+        {
+          "loss": 6.86506,
+          "grad_norm": 64.5735,
+          "seconds": 0.08887267,
+          "tokens_per_s": 5761.0,
+          "step": 10,
+          "pool_used_high_mib": 2685,
+          "pool_reserved_high_mib": 2720,
+          "kernel_launches": 13634
+        }
+      ],
+      "median_tokens_per_s": 5769.0,
+      "median_kernel_launches": 13634.0,
+      "peak_pool_used_mib": 2685,
+      "peak_pool_reserved_mib": 2720,
+      "first_loss": 9.73606,
+      "last_loss": 6.86506,
+      "last_grad_norm": 64.5735,
+      "max_grad_norm": 64.5735,
+      "speedup_vs_bf16_dense": 0.829117562517965,
+      "pool_mib_saved_vs_bf16_dense": 1152
+    },
+    "fp8_fused": {
+      "command": [
+        "target/release/examples/rotary_decoder_probe",
+        "128",
+        "--model",
+        "126m",
+        "--streaming-swiglu",
+        "--steps",
+        "10",
+        "--accumulations",
+        "4",
+        "--native-fp8",
+        "--fused-packed-adamw"
+      ],
+      "parameters": 125854464,
+      "fp8": {
+        "forward": 81,
+        "input_gradient": 81,
+        "weight_gradient": 81,
+        "packs": 486,
+        "reused_packs": 0,
+        "calibrations": 243,
+        "reused_scales": 243,
+        "cached_weight_packs": 0,
+        "cached_weight_calibrations": 0,
+        "weight_cache_kernels": 0,
+        "weight_cache_bytes": 0,
+        "weight_cache_hits": 0,
+        "weight_cache_misses": 0
+      },
+      "steps": [
+        {
+          "loss": 9.73606,
+          "grad_norm": 23.2903,
+          "seconds": 0.08700149,
+          "tokens_per_s": 5885.0,
+          "step": 1,
+          "pool_used_high_mib": 2493,
+          "pool_reserved_high_mib": 2528,
+          "kernel_launches": 12950
+        },
+        {
+          "loss": 9.23286,
+          "grad_norm": 16.4476,
+          "seconds": 0.1065483,
+          "tokens_per_s": 4805.0,
+          "step": 2,
+          "pool_used_high_mib": 2493,
+          "pool_reserved_high_mib": 2528,
+          "kernel_launches": 12950
+        },
+        {
+          "loss": 8.87898,
+          "grad_norm": 13.5173,
+          "seconds": 0.07836327,
+          "tokens_per_s": 6534.0,
+          "step": 3,
+          "pool_used_high_mib": 2493,
+          "pool_reserved_high_mib": 2528,
+          "kernel_launches": 12950
+        },
+        {
+          "loss": 8.58607,
+          "grad_norm": 13.5221,
+          "seconds": 0.07872379,
+          "tokens_per_s": 6504.0,
+          "step": 4,
+          "pool_used_high_mib": 2493,
+          "pool_reserved_high_mib": 2528,
+          "kernel_launches": 12950
+        },
+        {
+          "loss": 8.2965,
+          "grad_norm": 14.2008,
+          "seconds": 0.07835345,
+          "tokens_per_s": 6534.0,
+          "step": 5,
+          "pool_used_high_mib": 2493,
+          "pool_reserved_high_mib": 2528,
+          "kernel_launches": 12950
+        },
+        {
+          "loss": 8.01054,
+          "grad_norm": 22.2942,
+          "seconds": 0.07860337,
+          "tokens_per_s": 6514.0,
+          "step": 6,
+          "pool_used_high_mib": 2493,
+          "pool_reserved_high_mib": 2528,
+          "kernel_launches": 12950
+        },
+        {
+          "loss": 7.73551,
+          "grad_norm": 32.4117,
+          "seconds": 0.07847665,
+          "tokens_per_s": 6524.0,
+          "step": 7,
+          "pool_used_high_mib": 2493,
+          "pool_reserved_high_mib": 2528,
+          "kernel_launches": 12950
+        },
+        {
+          "loss": 7.43766,
+          "grad_norm": 46.387,
+          "seconds": 0.07978513,
+          "tokens_per_s": 6417.0,
+          "step": 8,
+          "pool_used_high_mib": 2493,
+          "pool_reserved_high_mib": 2528,
+          "kernel_launches": 12950
+        },
+        {
+          "loss": 7.10602,
+          "grad_norm": 48.144,
+          "seconds": 0.0785973,
+          "tokens_per_s": 6514.0,
+          "step": 9,
+          "pool_used_high_mib": 2493,
+          "pool_reserved_high_mib": 2528,
+          "kernel_launches": 12950
+        },
+        {
+          "loss": 6.78018,
+          "grad_norm": 61.8487,
+          "seconds": 0.07863036,
+          "tokens_per_s": 6511.0,
+          "step": 10,
+          "pool_used_high_mib": 2493,
+          "pool_reserved_high_mib": 2528,
+          "kernel_launches": 12950
+        }
+      ],
+      "median_tokens_per_s": 6514.0,
+      "median_kernel_launches": 12950.0,
+      "peak_pool_used_mib": 2493,
+      "peak_pool_reserved_mib": 2528,
+      "first_loss": 9.73606,
+      "last_loss": 6.78018,
+      "last_grad_norm": 61.8487,
+      "max_grad_norm": 61.8487,
+      "speedup_vs_bf16_dense": 0.9361885599310147,
+      "pool_mib_saved_vs_bf16_dense": 1344,
+      "comparisons": {
+        "fp8_packed": {
+          "speedup": 1.1291384988732882,
+          "pool_used_mib_saved": 192,
+          "launches_removed": 684.0,
+          "max_loss_delta": 0.08488000000000007,
+          "max_norm_delta": 12.150400000000005
+        }
+      }
+    },
+    "fp8_cached_dense": {
+      "command": [
+        "target/release/examples/rotary_decoder_probe",
+        "128",
+        "--model",
+        "126m",
+        "--streaming-swiglu",
+        "--steps",
+        "10",
+        "--accumulations",
+        "4",
+        "--native-fp8",
+        "--fp8-weight-cache"
+      ],
+      "parameters": 125854464,
+      "fp8": {
+        "forward": 81,
+        "input_gradient": 81,
+        "weight_gradient": 81,
+        "packs": 486,
+        "reused_packs": 0,
+        "calibrations": 243,
+        "reused_scales": 243,
+        "cached_weight_packs": 162,
+        "cached_weight_calibrations": 81,
+        "weight_cache_kernels": 405,
+        "weight_cache_bytes": 253632324,
+        "weight_cache_hits": 0,
+        "weight_cache_misses": 0
+      },
+      "steps": [
+        {
+          "loss": 9.73606,
+          "grad_norm": 23.2903,
+          "seconds": 0.0933991,
+          "tokens_per_s": 5482.0,
+          "step": 1,
+          "pool_used_high_mib": 4093,
+          "pool_reserved_high_mib": 4128,
+          "kernel_launches": 11707,
+          "cache_hits": 3,
+          "cache_misses": 1
+        },
+        {
+          "loss": 9.23286,
+          "grad_norm": 16.4476,
+          "seconds": 0.11521549,
+          "tokens_per_s": 4444.0,
+          "step": 2,
+          "pool_used_high_mib": 4093,
+          "pool_reserved_high_mib": 4128,
+          "kernel_launches": 11707,
+          "cache_hits": 6,
+          "cache_misses": 2
+        },
+        {
+          "loss": 8.87553,
+          "grad_norm": 13.5443,
+          "seconds": 0.07438302,
+          "tokens_per_s": 6883.0,
+          "step": 3,
+          "pool_used_high_mib": 4093,
+          "pool_reserved_high_mib": 4128,
+          "kernel_launches": 11707,
+          "cache_hits": 9,
+          "cache_misses": 3
+        },
+        {
+          "loss": 8.58236,
+          "grad_norm": 13.6364,
+          "seconds": 0.07264591,
+          "tokens_per_s": 7048.0,
+          "step": 4,
+          "pool_used_high_mib": 4093,
+          "pool_reserved_high_mib": 4128,
+          "kernel_launches": 11707,
+          "cache_hits": 12,
+          "cache_misses": 4
+        },
+        {
+          "loss": 8.29109,
+          "grad_norm": 14.2895,
+          "seconds": 0.0724889,
+          "tokens_per_s": 7063.0,
+          "step": 5,
+          "pool_used_high_mib": 4093,
+          "pool_reserved_high_mib": 4128,
+          "kernel_launches": 11707,
+          "cache_hits": 15,
+          "cache_misses": 5
+        },
+        {
+          "loss": 8.00983,
+          "grad_norm": 24.5431,
+          "seconds": 0.07284248,
+          "tokens_per_s": 7029.0,
+          "step": 6,
+          "pool_used_high_mib": 4093,
+          "pool_reserved_high_mib": 4128,
+          "kernel_launches": 11707,
+          "cache_hits": 18,
+          "cache_misses": 6
+        },
+        {
+          "loss": 7.72394,
+          "grad_norm": 30.8188,
+          "seconds": 0.07317891,
+          "tokens_per_s": 6997.0,
+          "step": 7,
+          "pool_used_high_mib": 4093,
+          "pool_reserved_high_mib": 4128,
+          "kernel_launches": 11707,
+          "cache_hits": 21,
+          "cache_misses": 7
+        },
+        {
+          "loss": 7.40079,
+          "grad_norm": 40.4283,
+          "seconds": 0.07270266,
+          "tokens_per_s": 7042.0,
+          "step": 8,
+          "pool_used_high_mib": 4093,
+          "pool_reserved_high_mib": 4128,
+          "kernel_launches": 11707,
+          "cache_hits": 24,
+          "cache_misses": 8
+        },
+        {
+          "loss": 7.11378,
+          "grad_norm": 62.202,
+          "seconds": 0.0723237,
+          "tokens_per_s": 7079.0,
+          "step": 9,
+          "pool_used_high_mib": 4093,
+          "pool_reserved_high_mib": 4128,
+          "kernel_launches": 11707,
+          "cache_hits": 27,
+          "cache_misses": 9
+        },
+        {
+          "loss": 6.81507,
+          "grad_norm": 66.4309,
+          "seconds": 0.07254809,
+          "tokens_per_s": 7057.0,
+          "step": 10,
+          "pool_used_high_mib": 4093,
+          "pool_reserved_high_mib": 4128,
+          "kernel_launches": 11707,
+          "cache_hits": 30,
+          "cache_misses": 10
+        }
+      ],
+      "median_tokens_per_s": 7045.0,
+      "median_kernel_launches": 11707.0,
+      "peak_pool_used_mib": 4093,
+      "peak_pool_reserved_mib": 4128,
+      "first_loss": 9.73606,
+      "last_loss": 6.81507,
+      "last_grad_norm": 66.4309,
+      "max_grad_norm": 66.4309,
+      "speedup_vs_bf16_dense": 1.0125035929864903,
+      "pool_mib_saved_vs_bf16_dense": -256,
+      "comparisons": {
+        "fp8_dense": {
+          "speedup": 1.1162164303255961,
+          "pool_used_mib_saved": -168,
+          "launches_removed": 1215.0,
+          "max_loss_delta": 0.0,
+          "max_norm_delta": 0.0
+        }
+      }
+    },
+    "fp8_cached_packed": {
+      "command": [
+        "target/release/examples/rotary_decoder_probe",
+        "128",
+        "--model",
+        "126m",
+        "--streaming-swiglu",
+        "--steps",
+        "10",
+        "--accumulations",
+        "4",
+        "--native-fp8",
+        "--fp8-weight-cache",
+        "--packed-moments"
+      ],
+      "parameters": 125854464,
+      "fp8": {
+        "forward": 81,
+        "input_gradient": 81,
+        "weight_gradient": 81,
+        "packs": 486,
+        "reused_packs": 0,
+        "calibrations": 243,
+        "reused_scales": 243,
+        "cached_weight_packs": 162,
+        "cached_weight_calibrations": 81,
+        "weight_cache_kernels": 405,
+        "weight_cache_bytes": 253632324,
+        "weight_cache_hits": 0,
+        "weight_cache_misses": 0
+      },
+      "steps": [
+        {
+          "loss": 9.73606,
+          "grad_norm": 23.2903,
+          "seconds": 0.09026738,
+          "tokens_per_s": 5672.0,
+          "step": 1,
+          "pool_used_high_mib": 2852,
+          "pool_reserved_high_mib": 2880,
+          "kernel_launches": 12419,
+          "cache_hits": 3,
+          "cache_misses": 1
+        },
+        {
+          "loss": 9.23286,
+          "grad_norm": 16.4476,
+          "seconds": 0.12580186,
+          "tokens_per_s": 4070.0,
+          "step": 2,
+          "pool_used_high_mib": 2852,
+          "pool_reserved_high_mib": 2880,
+          "kernel_launches": 12419,
+          "cache_hits": 6,
+          "cache_misses": 2
+        },
+        {
+          "loss": 8.87937,
+          "grad_norm": 13.4608,
+          "seconds": 0.08068838,
+          "tokens_per_s": 6345.0,
+          "step": 3,
+          "pool_used_high_mib": 2852,
+          "pool_reserved_high_mib": 2880,
+          "kernel_launches": 12419,
+          "cache_hits": 9,
+          "cache_misses": 3
+        },
+        {
+          "loss": 8.58598,
+          "grad_norm": 13.6663,
+          "seconds": 0.08089685,
+          "tokens_per_s": 6329.0,
+          "step": 4,
+          "pool_used_high_mib": 2852,
+          "pool_reserved_high_mib": 2880,
+          "kernel_launches": 12419,
+          "cache_hits": 12,
+          "cache_misses": 4
+        },
+        {
+          "loss": 8.29762,
+          "grad_norm": 14.397,
+          "seconds": 0.08154633,
+          "tokens_per_s": 6279.0,
+          "step": 5,
+          "pool_used_high_mib": 2852,
+          "pool_reserved_high_mib": 2880,
+          "kernel_launches": 12419,
+          "cache_hits": 15,
+          "cache_misses": 5
+        },
+        {
+          "loss": 8.01537,
+          "grad_norm": 23.1038,
+          "seconds": 0.08060786,
+          "tokens_per_s": 6352.0,
+          "step": 6,
+          "pool_used_high_mib": 2852,
+          "pool_reserved_high_mib": 2880,
+          "kernel_launches": 12419,
+          "cache_hits": 18,
+          "cache_misses": 6
+        },
+        {
+          "loss": 7.73658,
+          "grad_norm": 30.7764,
+          "seconds": 0.0802916,
+          "tokens_per_s": 6377.0,
+          "step": 7,
+          "pool_used_high_mib": 2852,
+          "pool_reserved_high_mib": 2880,
+          "kernel_launches": 12419,
+          "cache_hits": 21,
+          "cache_misses": 7
+        },
+        {
+          "loss": 7.43411,
+          "grad_norm": 44.4733,
+          "seconds": 0.08046557,
+          "tokens_per_s": 6363.0,
+          "step": 8,
+          "pool_used_high_mib": 2852,
+          "pool_reserved_high_mib": 2880,
+          "kernel_launches": 12419,
+          "cache_hits": 24,
+          "cache_misses": 8
+        },
+        {
+          "loss": 7.13527,
+          "grad_norm": 60.2944,
+          "seconds": 0.08036715,
+          "tokens_per_s": 6371.0,
+          "step": 9,
+          "pool_used_high_mib": 2852,
+          "pool_reserved_high_mib": 2880,
+          "kernel_launches": 12419,
+          "cache_hits": 27,
+          "cache_misses": 9
+        },
+        {
+          "loss": 6.86506,
+          "grad_norm": 64.5735,
+          "seconds": 0.08086188,
+          "tokens_per_s": 6332.0,
+          "step": 10,
+          "pool_used_high_mib": 2852,
+          "pool_reserved_high_mib": 2880,
+          "kernel_launches": 12419,
+          "cache_hits": 30,
+          "cache_misses": 10
+        }
+      ],
+      "median_tokens_per_s": 6348.5,
+      "median_kernel_launches": 12419.0,
+      "peak_pool_used_mib": 2852,
+      "peak_pool_reserved_mib": 2880,
+      "first_loss": 9.73606,
+      "last_loss": 6.86506,
+      "last_grad_norm": 64.5735,
+      "max_grad_norm": 64.5735,
+      "speedup_vs_bf16_dense": 0.9124029893647599,
+      "pool_mib_saved_vs_bf16_dense": 985,
+      "comparisons": {
+        "fp8_packed": {
+          "speedup": 1.1004506846940545,
+          "pool_used_mib_saved": -167,
+          "launches_removed": 1215.0,
+          "max_loss_delta": 0.0,
+          "max_norm_delta": 0.0
+        }
+      }
+    },
+    "fp8_cached_fused": {
+      "command": [
+        "target/release/examples/rotary_decoder_probe",
+        "128",
+        "--model",
+        "126m",
+        "--streaming-swiglu",
+        "--steps",
+        "10",
+        "--accumulations",
+        "4",
+        "--native-fp8",
+        "--fp8-weight-cache",
+        "--fused-packed-adamw"
+      ],
+      "parameters": 125854464,
+      "fp8": {
+        "forward": 81,
+        "input_gradient": 81,
+        "weight_gradient": 81,
+        "packs": 486,
+        "reused_packs": 0,
+        "calibrations": 243,
+        "reused_scales": 243,
+        "cached_weight_packs": 162,
+        "cached_weight_calibrations": 81,
+        "weight_cache_kernels": 405,
+        "weight_cache_bytes": 253632324,
+        "weight_cache_hits": 0,
+        "weight_cache_misses": 0
+      },
+      "steps": [
+        {
+          "loss": 9.73606,
+          "grad_norm": 23.2903,
+          "seconds": 0.08190912,
+          "tokens_per_s": 6251.0,
+          "step": 1,
+          "pool_used_high_mib": 2660,
+          "pool_reserved_high_mib": 2688,
+          "kernel_launches": 11735,
+          "cache_hits": 3,
+          "cache_misses": 1
+        },
+        {
+          "loss": 9.23286,
+          "grad_norm": 16.4476,
+          "seconds": 0.12171736,
+          "tokens_per_s": 4206.0,
+          "step": 2,
+          "pool_used_high_mib": 2660,
+          "pool_reserved_high_mib": 2688,
+          "kernel_launches": 11735,
+          "cache_hits": 6,
+          "cache_misses": 2
+        },
+        {
+          "loss": 8.87898,
+          "grad_norm": 13.5173,
+          "seconds": 0.07055378,
+          "tokens_per_s": 7257.0,
+          "step": 3,
+          "pool_used_high_mib": 2660,
+          "pool_reserved_high_mib": 2688,
+          "kernel_launches": 11735,
+          "cache_hits": 9,
+          "cache_misses": 3
+        },
+        {
+          "loss": 8.58607,
+          "grad_norm": 13.5221,
+          "seconds": 0.0707488,
+          "tokens_per_s": 7237.0,
+          "step": 4,
+          "pool_used_high_mib": 2660,
+          "pool_reserved_high_mib": 2688,
+          "kernel_launches": 11735,
+          "cache_hits": 12,
+          "cache_misses": 4
+        },
+        {
+          "loss": 8.2965,
+          "grad_norm": 14.2008,
+          "seconds": 0.07038015,
+          "tokens_per_s": 7275.0,
+          "step": 5,
+          "pool_used_high_mib": 2660,
+          "pool_reserved_high_mib": 2688,
+          "kernel_launches": 11735,
+          "cache_hits": 15,
+          "cache_misses": 5
+        },
+        {
+          "loss": 8.01054,
+          "grad_norm": 22.2942,
+          "seconds": 0.07059961,
+          "tokens_per_s": 7252.0,
+          "step": 6,
+          "pool_used_high_mib": 2660,
+          "pool_reserved_high_mib": 2688,
+          "kernel_launches": 11735,
+          "cache_hits": 18,
+          "cache_misses": 6
+        },
+        {
+          "loss": 7.73551,
+          "grad_norm": 32.4117,
+          "seconds": 0.07034117,
+          "tokens_per_s": 7279.0,
+          "step": 7,
+          "pool_used_high_mib": 2660,
+          "pool_reserved_high_mib": 2688,
+          "kernel_launches": 11735,
+          "cache_hits": 21,
+          "cache_misses": 7
+        },
+        {
+          "loss": 7.43766,
+          "grad_norm": 46.387,
+          "seconds": 0.07070508,
+          "tokens_per_s": 7241.0,
+          "step": 8,
+          "pool_used_high_mib": 2660,
+          "pool_reserved_high_mib": 2688,
+          "kernel_launches": 11735,
+          "cache_hits": 24,
+          "cache_misses": 8
+        },
+        {
+          "loss": 7.10602,
+          "grad_norm": 48.144,
+          "seconds": 0.07030322,
+          "tokens_per_s": 7283.0,
+          "step": 9,
+          "pool_used_high_mib": 2660,
+          "pool_reserved_high_mib": 2688,
+          "kernel_launches": 11735,
+          "cache_hits": 27,
+          "cache_misses": 9
+        },
+        {
+          "loss": 6.78018,
+          "grad_norm": 61.8487,
+          "seconds": 0.07058077,
+          "tokens_per_s": 7254.0,
+          "step": 10,
+          "pool_used_high_mib": 2660,
+          "pool_reserved_high_mib": 2688,
+          "kernel_launches": 11735,
+          "cache_hits": 30,
+          "cache_misses": 10
+        }
+      ],
+      "median_tokens_per_s": 7255.5,
+      "median_kernel_launches": 11735.0,
+      "peak_pool_used_mib": 2660,
+      "peak_pool_reserved_mib": 2688,
+      "first_loss": 9.73606,
+      "last_loss": 6.78018,
+      "last_grad_norm": 61.8487,
+      "max_grad_norm": 61.8487,
+      "speedup_vs_bf16_dense": 1.0427565392354126,
+      "pool_mib_saved_vs_bf16_dense": 1177,
+      "comparisons": {
+        "fp8_cached_packed": {
+          "speedup": 1.1428683941088447,
+          "pool_used_mib_saved": 192,
+          "launches_removed": 684.0,
+          "max_loss_delta": 0.08488000000000007,
+          "max_norm_delta": 12.150400000000005
+        },
+        "fp8_fused": {
+          "speedup": 1.1138317470064476,
+          "pool_used_mib_saved": -167,
+          "launches_removed": 1215.0,
+          "max_loss_delta": 0.0,
+          "max_norm_delta": 0.0
+        }
+      }
+    }
+  }
+}

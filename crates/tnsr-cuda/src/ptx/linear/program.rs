@@ -409,6 +409,16 @@ impl<D: CudaDType> Program<D> {
                     crate::ptx::target::region_reduction_launch_config(region, len, &function)?
                 }
                 PtxPlanAction::Kernel
+                    if matches!(graph[step.node], TensorGraphNode::FakeQuantize { .. }) =>
+                {
+                    let input = values[&step.inputs[0]];
+                    ensure!(
+                        input.dtype == crate::tile::DType::F32,
+                        "fake quantization requires FP32 master storage"
+                    );
+                    crate::ptx::executor::fake_quantize_launch(&step.shape, input.len)?
+                }
+                PtxPlanAction::Kernel
                     if matches!(graph[step.node], TensorGraphNode::MatMul { .. }) =>
                 {
                     ensure!(

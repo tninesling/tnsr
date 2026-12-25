@@ -140,6 +140,16 @@ fn muon_tensor_core_projection_matches_cpu() -> Result<()> {
 #[test]
 #[ignore = "requires an exclusive CUDA turn"]
 fn packed_adamw_and_muon_restore_and_reject_invalid_updates() -> Result<()> {
+    check_packed_updates(false)
+}
+
+#[test]
+#[ignore = "requires an exclusive CUDA turn"]
+fn fused_packed_adamw_and_muon_restore_and_reject_invalid_updates() -> Result<()> {
+    check_packed_updates(true)
+}
+
+fn check_packed_updates(fused: bool) -> Result<()> {
     use tnsr_training::{quantized::QuantizedMoments, resident::AdamUpdate};
     for use_muon in [false, true] {
         let config = MuonConfig::default();
@@ -152,7 +162,12 @@ fn packed_adamw_and_muon_restore_and_reject_invalid_updates() -> Result<()> {
         let bias = Parameter::new(vec![0.5; 9], vec![9]);
         let ids = [matrix.id()];
         let create = || {
-            ResidentAdam::new_packed_with_graph_replay(
+            let make = if fused {
+                ResidentAdam::new_fused_packed_with_graph_replay
+            } else {
+                ResidentAdam::new_packed_with_graph_replay
+            };
+            make(
                 vec![(bias.clone(), 0), (matrix.clone(), 0), (matrix.clone(), 0)],
                 vec![group.clone()],
                 use_muon.then_some((config, ids.as_slice())),
@@ -160,8 +175,16 @@ fn packed_adamw_and_muon_restore_and_reject_invalid_updates() -> Result<()> {
         };
         let mut owner = create()?;
         assert!(owner.uses_packed_moments());
-        assert_eq!(owner.moment.len(), 297);
-        assert_eq!(owner.variance.len(), if use_muon { 9 } else { 297 });
+        let m = if fused && !use_muon { 1 } else { 297 };
+        let v = if fused {
+            1
+        } else if use_muon {
+            9
+        } else {
+            297
+        };
+        assert_eq!((owner.moment.len(), owner.staging.moment.len()), (m, m));
+        assert_eq!((owner.variance.len(), owner.staging.variance.len()), (v, v));
         let mut cpu = QuantizedMoments::encode(&AdamMoments {
             first: vec![0.; 297],
             second: if use_muon { vec![] } else { vec![0.; 297] },
@@ -179,6 +202,10 @@ fn packed_adamw_and_muon_restore_and_reject_invalid_updates() -> Result<()> {
             close(&matrix.values()?, &expected, 2e-4);
             let packed = owner.packed_moments()?;
             assert_eq!(packed[&matrix.id()].first().words(), cpu.first().words());
+            if fused && !use_muon {
+                assert_eq!(matrix.values()?, expected);
+                assert_eq!(packed[&matrix.id()], cpu);
+            }
             assert!(packed[&bias.id()].second().is_some());
             if step == 1 {
                 let mut restored = create()?;

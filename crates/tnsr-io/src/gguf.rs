@@ -10,6 +10,7 @@ pub use blocks::Encoding;
 use metadata::{Reader, write_metadata, write_string};
 use serde_json::Value;
 use std::{collections::BTreeMap, fs, ops::Range, path::Path, sync::Arc};
+use tnsr_core::quantization::{WeightFormat, WeightPolicy};
 
 pub type Metadata = BTreeMap<String, Value>;
 
@@ -207,28 +208,108 @@ pub fn encode(metadata: &Metadata, tensors: &TensorMap) -> Result<Vec<u8>> {
         metadata.get("general.file_type").is_none_or(|v| v == 0),
         "dense GGUF requires F32 file type"
     );
-    write_gguf(metadata, tensors, false)
+    write_gguf(metadata, tensors, WeightPolicy::F32)
 }
 
-fn eligible(shape: &[usize]) -> bool {
-    matches!(shape, [_, width] if width.is_multiple_of(32))
+/// Weight-only export policy. Only matrices with whole 32-value blocks in
+/// each row are eligible. The input tensors always contain logical FP32 data.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quantization {
+    F32,
+    Q8_0,
+    Q4_0,
+}
+
+impl From<Quantization> for WeightPolicy {
+    fn from(policy: Quantization) -> Self {
+        let format = match policy {
+            Quantization::F32 => WeightFormat::F32,
+            Quantization::Q8_0 => WeightFormat::Q8_0,
+            Quantization::Q4_0 => WeightFormat::Q4_0,
+        };
+        Self {
+            matrices: format,
+            embedding: format,
+        }
+    }
+}
+
+impl Quantization {
+    /// Physical encoding for a logical row-major shape.
+    pub fn encoding(self, shape: &[usize]) -> Encoding {
+        WeightPolicy::from(self).for_tensor("", shape).into()
+    }
+}
+
+impl From<WeightFormat> for Encoding {
+    fn from(format: WeightFormat) -> Self {
+        match format {
+            WeightFormat::F32 => Self::F32,
+            WeightFormat::Q8_0 => Self::Q8_0,
+            WeightFormat::Q4_0 => Self::Q4_0,
+        }
+    }
 }
 
 /// Explicitly quantize FP32 matrices with whole Q8_0 blocks in each row.
 /// Vectors, higher ranks and matrices with unaligned rows remain FP32.
 pub fn encode_q8(metadata: &Metadata, tensors: &TensorMap) -> Result<Vec<u8>> {
-    let mut metadata = metadata.clone();
-    if tensors.values().any(|view| eligible(view.shape())) {
-        metadata.insert("general.file_type".into(), 7.into());
-        metadata.insert("general.quantization_version".into(), 2.into());
-    } else {
-        metadata.insert("general.file_type".into(), 0.into());
-        metadata.remove("general.quantization_version");
-    }
-    write_gguf(&metadata, tensors, true)
+    encode_quantized(metadata, tensors, Quantization::Q8_0)
 }
 
-fn write_gguf(metadata: &Metadata, tensors: &TensorMap, quantize: bool) -> Result<Vec<u8>> {
+/// Write FP32 tensors under an explicit policy. Packed file metadata is
+/// emitted only if at least one matrix actually uses the requested format.
+pub fn encode_quantized(
+    metadata: &Metadata,
+    tensors: &TensorMap,
+    quantization: Quantization,
+) -> Result<Vec<u8>> {
+    encode_with_policy(metadata, tensors, quantization.into())
+}
+
+/// Apply the same per-tensor weight policy as training. The tied token
+/// embedding is a single physical matrix named `token.weight`.
+pub fn encode_with_policy(
+    metadata: &Metadata,
+    tensors: &TensorMap,
+    policy: WeightPolicy,
+) -> Result<Vec<u8>> {
+    if policy == WeightPolicy::F32 {
+        return encode(metadata, tensors);
+    }
+    let mut metadata = metadata.clone();
+    let mut q4 = false;
+    let mut q8 = false;
+    for (name, view) in tensors {
+        match policy.for_tensor(name, view.shape()) {
+            WeightFormat::F32 => (),
+            WeightFormat::Q4_0 => q4 = true,
+            WeightFormat::Q8_0 => q8 = true,
+        }
+    }
+    // No single GGUF file type describes both Q4_0 and Q8_0. Tensor
+    // descriptors always specify the physical encoding independently.
+    if q4 && q8 {
+        metadata.remove("general.file_type");
+    } else {
+        let file_type = if q4 {
+            2
+        } else if q8 {
+            7
+        } else {
+            0
+        };
+        metadata.insert("general.file_type".into(), file_type.into());
+    }
+    if q4 || q8 {
+        metadata.insert("general.quantization_version".into(), 2.into());
+    } else {
+        metadata.remove("general.quantization_version");
+    }
+    write_gguf(&metadata, tensors, policy)
+}
+
+fn write_gguf(metadata: &Metadata, tensors: &TensorMap, policy: WeightPolicy) -> Result<Vec<u8>> {
     ensure!(!tensors.is_empty(), "empty GGUF tensor set");
     let alignment = alignment(metadata)?;
     let mut output = b"GGUF".to_vec();
@@ -253,14 +334,19 @@ fn write_gguf(metadata: &Metadata, tensors: &TensorMap, quantize: bool) -> Resul
         for &dim in view.shape().iter().rev() {
             output.extend(u64::try_from(dim)?.to_le_bytes());
         }
-        let (tag, size) = if quantize && eligible(view.shape()) {
-            let bytes = Encoding::Q8_0
+        let format = policy.for_tensor(name, view.shape());
+        let tag = match format {
+            WeightFormat::F32 => 0_u32,
+            WeightFormat::Q4_0 => 2,
+            WeightFormat::Q8_0 => 8,
+        };
+        let size = if format == WeightFormat::F32 {
+            view.data().len()
+        } else {
+            Encoding::from(format)
                 .row_bytes(view.shape()[1])?
                 .checked_mul(view.shape()[0])
-                .context("GGUF Q8_0 size overflow")?;
-            (8_u32, bytes)
-        } else {
-            (0_u32, view.data().len())
+                .context("GGUF packed size overflow")?
         };
         output.extend(tag.to_le_bytes());
         output.extend(u64::try_from(offset)?.to_le_bytes());
@@ -272,11 +358,10 @@ fn write_gguf(metadata: &Metadata, tensors: &TensorMap, quantize: bool) -> Resul
     output.resize(align(output.len(), alignment)?, 0);
     output.try_reserve_exact(offset)?;
     for (name, view) in tensors {
-        if quantize && eligible(view.shape()) {
-            blocks::write_q8(&mut output, view.data())
-                .with_context(|| format!("quantize {name}"))?;
-        } else {
-            output.extend_from_slice(view.data());
+        match policy.for_tensor(name, view.shape()) {
+            WeightFormat::F32 => output.extend_from_slice(view.data()),
+            format => blocks::write_packed(&mut output, view.data(), format)
+                .with_context(|| format!("quantize {name}"))?,
         }
         output.resize(align(output.len(), alignment)?, 0);
     }

@@ -1,3 +1,4 @@
+mod bf16;
 use super::*;
 use crate::ptx::{PtxTarget, executor::decoder_ptx};
 use std::{
@@ -38,6 +39,27 @@ fn qwen_kernels_lower_offline() -> Result<()> {
             (18944, 3584, 0, false, true),
             (3584, 152064, 0, false, false),
         ] {
+            // The vocabulary projection always processes a single token.
+            if stride != 152064 {
+                let rows = match (stride, offset) {
+                    (4608, 0) => 3584,
+                    (4608, _) => 512,
+                    (37888, _) => 18944,
+                    _ => stride,
+                };
+                kernels.push(
+                    packed::Linear {
+                        format,
+                        rows,
+                        cols,
+                        stride,
+                        offset,
+                        bias,
+                        residual,
+                    }
+                    .bf16_ir()?,
+                );
+            }
             for tile in [1, projection::TILE] {
                 kernels.push(packed::projection_tile(
                     format, cols, stride, offset, bias, residual, tile,
@@ -52,6 +74,15 @@ fn qwen_kernels_lower_offline() -> Result<()> {
         assert!(src.contains(".entry") && src.contains(module.region_kernel_name(0).unwrap()));
         if name.starts_with("packed_") {
             assert!(src.contains("bfe.u32") && src.contains("cvt.f32.f16"));
+        }
+        if name == "packed_bf16_matmul" {
+            assert_eq!(
+                src.matches("wmma.mma.sync.aligned.m16n16k16.row.col")
+                    .count(),
+                16
+            );
+            assert!(src.contains("cvt.rn.bf16.f32"));
+            assert!(src.contains("wmma.store.d.sync"));
         }
         if let Some(ptxas) = std::env::var_os("TNSR_PTXAS") {
             let mut cmd = Command::new(ptxas)

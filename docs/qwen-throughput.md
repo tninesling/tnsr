@@ -151,3 +151,71 @@ Partitioned attention agreed with the full scan to within 0.00001 at
 prefill within 0.01 for every one of the 152,064 final logits and
 selected the same top token. The shorter CPU versus CUDA cache test
 also passed, including rewinds and resets.
+
+## Experimental BF16 prefill
+
+The timings above predate this experiment. FP32 remains the default.
+On SM 8.0 or newer, `PackedPrefill::Bf16` enables tensor cores for packed
+Q4_K and Q6_K layer projections on complete 32-token chunks. Each block
+produces a 32 × 32 output tile, unpacking weights and rounding both operands
+to BF16 in shared memory. Accumulation, bias, residuals and KV storage stay
+in FP32. Short chunks, decode and the final vocabulary projection retain
+FP32 dots. Changing prompt chunk boundaries can therefore change logits.
+
+A CPU test interprets the optimized staging loops and checks the result
+against independently decoded, BF16-rounded weights and inputs. For SM 8.9,
+ptxas 12.9 reported 56 registers per thread, 36 KiB of shared memory per
+block and no spills for each of the 14 new variants. The rounded
+projection test passed on the RTX 4080.
+
+The [paired runs](benchmarks/qwen/prefill) used the same pinned GGUF
+and traces as above. Every FP32 run reproduced the archived first-step
+logit hash. BF16 reproduced all 16 greedy tokens in every run. The
+logits changed as expected. Drift below compares the first measured
+prompt's final logits over 151,665 unpadded vocabulary entries.
+
+| Prompt tokens | Trials per mode | FP32 prompt tok/s | BF16 prompt tok/s | Speedup | Max abs | RMSE | KL (nats) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 32 | 3 | 153.7 | 463.7 | 3.02× | 0.04033 | 0.00636 | 5.82e-07 |
+| 512 | 3 | 150.6 | 438.5 | 2.91× | 0.02846 | 0.00576 | 6.55e-08 |
+| 8,192 | 1 | 109.2 | 208.3 | 1.91× | 0.03979 | 0.00623 | 4.49e-08 |
+
+The shorter traces report medians. At 512 tokens median time to first
+token fell from 3.40 s to 1.17 s and decode stayed near 56 tokens/s.
+The 8,192-token pair is a single long-context check. Each pair ran FP32
+first, so GPU clocks and trial order can affect these timings. The three
+prompts share a suffix and do not measure general generation quality.
+
+To reproduce, run the [device checks](local-model-qualification.md#device-checks)
+including the rounded projection test. Then use the same pinned
+`TNSR_QWEN_GGUF` and adjacent tokenizer from the workspace root.
+The commands below use three trials at every length to match the
+archived trial counts. For the single 8,192-token check above, both
+modes used `--trials 1` and we compared hashes and token IDs directly
+with the first archived trial.
+
+```sh
+cargo build --release --locked -p tnsr-hf --features cuda --example bench_qwen
+d=$(mktemp -d "$PWD/target/qwen-prefill.XXXXXX")
+python3 integrations/inference/trace_qwen.py "$(dirname "$TNSR_QWEN_GGUF")/tokenizer.json" "$d"
+bench=target/release/examples/bench_qwen
+for n in 32 512 8192; do
+    "$bench" "$TNSR_QWEN_GGUF" "$d/$n.json" \
+        --logits "$d/f32-$n.f32" >"$d/f32-$n.jsonl"
+    "$bench" "$TNSR_QWEN_GGUF" "$d/$n.json" --bf16-prefill \
+        --logits "$d/bf16-$n.f32" >"$d/bf16-$n.jsonl"
+    python3 integrations/inference/summarize_qwen.py \
+        "docs/benchmarks/qwen/optimized-$n.jsonl" "$d/f32-$n.jsonl"
+    python3 integrations/inference/summarize_qwen.py \
+        "$d/f32-$n.jsonl" "$d/bf16-$n.jsonl" \
+        --logits "$d/f32-$n.f32" "$d/bf16-$n.f32"
+done
+```
+
+First check FP32 against the archived results. The Tile IR address cost
+change affects generated Q6_K code, so check token and logit hashes as
+well as timings. Then compare FP32 and BF16 medians and greedy outputs.
+The optional dumps capture the first measured prompt's final logits outside
+the timer. The summary verifies their hashes and reports maximum absolute
+error, RMSE and KL divergence from FP32 to BF16 over the unpadded vocabulary.
+Repeat with the run order reversed to check sensitivity to GPU clocks.

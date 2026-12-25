@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use std::collections::BTreeMap;
 use tnsr_cuda::ptx::rotary::quantized::{Device, LayerWeights, Weights};
 pub use tnsr_cuda::ptx::rotary::quantized::{
-    MemoryPlan as CudaMemoryPlan, PackedFormat, PackedMatrix,
+    MemoryPlan as CudaMemoryPlan, PackedFormat, PackedMatrix, PackedPrefill,
 };
 use tnsr_nn::RotaryDecoderConfig;
 
@@ -110,9 +110,18 @@ impl<'a> CudaPlan<'a> {
     /// The session owns the device allocations. No host matrix references
     /// are retained after upload.
     pub fn upload(self, reserve_bytes: usize) -> Result<CudaSession> {
+        self.upload_with_prefill(reserve_bytes, PackedPrefill::F32)
+    }
+
+    /// Select prefill arithmetic once for the lifetime of the KV cache.
+    pub fn upload_with_prefill(
+        self,
+        reserve_bytes: usize,
+        prefill: PackedPrefill,
+    ) -> Result<CudaSession> {
         let Self { config, weights } = self;
         let capacity = weights.capacity;
-        let device = Device::new(weights, reserve_bytes, || {
+        let device = Device::new_with_prefill(weights, reserve_bytes, prefill, || {
             Ok(rotation_table(config, capacity)?
                 .into_iter()
                 .flat_map(|(sin, cos)| [sin, cos])

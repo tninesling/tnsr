@@ -439,6 +439,8 @@ pub fn run() -> Result<()> {
     let mixed_options = tnsr::ptx::mixed::MixedOptions {
         autotune_matmuls: args.autotune_matmuls,
         autotune_softmax: args.autotune_softmax,
+        native_fp8: false,
+        fp8_weight_cache: false,
         physical_order_casts: args.physical_order_casts,
         shared_memory_reuse: args.shared_memory_reuse,
         incremental_allocation_reuse: args.incremental_allocation_reuse,

@@ -1,6 +1,16 @@
-//! Preloaded BF16 matrix products used by attention training and prefill.
+//! Preloaded BF16 matrix products used by attention and packed linear kernels.
 //! The caller owns operand staging, alias lifetimes and barriers.
 use crate::tile::*;
+
+pub(crate) fn bf16_schedule(m: usize, n: usize, k: usize, warps: usize) -> MatMulSchedule {
+    schedule(
+        MatMulTile { m, n, k },
+        warps as u32,
+        (m / 16, n / 16),
+        (1, 1),
+        (SharedLayout::row_major(k), SharedLayout::row_major(n)),
+    )
+}
 
 pub fn schedule(
     tile: MatMulTile,

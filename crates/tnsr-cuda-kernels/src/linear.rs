@@ -1,4 +1,5 @@
 //! Linear buffer conversions and f32 accumulation.
+pub mod packed;
 use crate::tile::{DType, Dim, Expr, TileIR, TileIRBuilder, TileVar, ir::MatrixLayout};
 use anyhow::{Result, ensure};
 

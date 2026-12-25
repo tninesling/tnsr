@@ -23,6 +23,8 @@ pub struct U64;
 #[derive(Clone, Copy, Debug)]
 pub struct Pred;
 #[derive(Clone, Copy, Debug)]
+pub struct B16;
+#[derive(Clone, Copy, Debug)]
 pub struct B32;
 #[derive(Clone, Copy, Debug)]
 pub struct B64;
@@ -41,6 +43,7 @@ pub enum Type {
     I64,
     U32,
     U64,
+    B16,
     Bitmask,
     Pred,
 }
@@ -112,6 +115,12 @@ impl PtxType for U64 {
 impl PtxType for Pred {
     fn as_type() -> Type {
         Type::Pred
+    }
+}
+
+impl PtxType for B16 {
+    fn as_type() -> Type {
+        Type::B16
     }
 }
 

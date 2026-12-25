@@ -2243,6 +2243,7 @@ name = "tnsr-cuda-kernels"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "half",
  "tnsr-core",
  "tnsr-tile",
 ]

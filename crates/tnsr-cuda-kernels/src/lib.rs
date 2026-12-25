@@ -14,6 +14,7 @@ pub mod linear;
 mod mma;
 pub mod norm;
 pub mod optimizer;
+pub mod quantization;
 
 /// The tile expression language uses signed 64-bit element offsets.
 fn extent(dims: &[usize]) -> anyhow::Result<usize> {

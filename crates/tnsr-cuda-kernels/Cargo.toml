@@ -7,3 +7,6 @@ edition = "2024"
 tnsr-core = { path = "../tnsr-core", default-features = false }
 tnsr-tile = { path = "../tnsr-tile", default-features = false, features = ["cuda"] }
 anyhow = "1"
+
+[dev-dependencies]
+half = "2.4"

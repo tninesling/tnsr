@@ -161,7 +161,8 @@ mod tests {
     #[cfg(feature = "cuda")]
     #[test]
     fn batched_hybrid_attention_plan_is_recognized_on_host() -> Result<()> {
-        use tnsr::ptx::mixed::{MixedOptions, inspect_training_patterns};
+        use crate::optimizer::ExecutionOptions;
+        use tnsr::ptx::mixed::{estimate_fp8_training_with_cache, inspect_training_patterns};
         let config = tnsr_lm::ModelConfig {
             base: RotaryDecoderConfig {
                 vocab: 320,
@@ -194,18 +195,29 @@ mod tests {
                 compact_softmax: true,
             },
         );
-        let mut planned = inspect_training_patterns(
-            &graph,
-            MixedOptions {
-                streaming_attention_layers: 2,
-                swiglu_pair_fusion: true,
-                incremental_allocation_reuse: true,
-                direct_master_bindings: true,
-                ..Default::default()
-            },
-        )?;
+        let layers = model.config().effective_layers()?;
+        let options = ExecutionOptions {
+            native_fp8: true,
+            fp8_weight_cache: true,
+            autotune_matmuls: true,
+            ..Default::default()
+        };
+        let mixed = options.mixed(layers);
+        assert!(mixed.autotune_matmuls && mixed.native_fp8 && mixed.fp8_weight_cache);
+        assert!(!mixed.autotune_softmax);
+        let mut planned = inspect_training_patterns(&graph, mixed)?;
         planned.windows.sort_unstable();
         assert_eq!(planned.windows, [64, 128]);
+        // QKV and output, three MLP projections per layer, then tied vocabulary.
+        let count = 5 * layers + 1;
+        for validation in [false, true] {
+            let (fp8, bytes) =
+                estimate_fp8_training_with_cache(&graph, validation, mixed.fp8_weight_cache)?;
+            assert_eq!(fp8.forward, count);
+            assert_eq!(fp8.input_gradient, count);
+            assert_eq!(fp8.weight_gradient, count);
+            assert!(fp8.weight_cache_bytes > 0 && bytes > fp8.weight_cache_bytes);
+        }
         Ok(())
     }
 

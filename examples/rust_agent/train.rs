@@ -371,6 +371,9 @@ pub fn run(args: Options) -> Result<()> {
         );
         if let Some(out) = &mut report {
             let mut record = metrics.record("train", state.step, elapsed);
+            if let Some(plans) = plans.startup.take() {
+                record["execution_plans"] = plans;
+            }
             record["learning_rate"] = json!(lr);
             record["gradient_norm"] = json!(update.gradient_norm);
             record["valid_tokens"] = json!(state.valid_tokens);

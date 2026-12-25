@@ -9,6 +9,9 @@ struct Args {
     rows: usize,
     #[arg(long, default_value_t = 683)]
     width: usize,
+    /// Digest the generated module offline, without opening a CUDA context.
+    #[arg(long)]
+    ptx: bool,
     #[arg(long)]
     gpu: bool,
     /// Matched captured primitive-versus-fused samples; no full-model claim.
@@ -25,9 +28,52 @@ fn main() -> Result<()> {
         "at least two samples and positive repeats required"
     );
     let training = SwiGluTraining::new(vec![args.rows, args.width])?;
+    let forward = training.lower_forward()?;
+    let backward = training.lower_backward()?;
+    for kernel in [&forward, &backward] {
+        ensure!(
+            matches!(kernel.body.stmts.first(), Some(tnsr::tile::Stmt::BoundsCheck { extent }) if *extent == training.extent()),
+            "expected leading extent check for {}",
+            kernel.kernel_name
+        );
+    }
+    let abi = [&forward, &backward].map(|kernel| {
+        kernel
+            .params
+            .iter()
+            .map(|p| {
+                let direction = if p.is_input { "in" } else { "out" };
+                format!("{direction}:{:?}", p.dtype)
+            })
+            .collect::<Vec<_>>()
+    });
+    let ptx_sha256 = if args.ptx {
+        #[cfg(feature = "cuda")]
+        {
+            use ring::digest::{SHA256, digest};
+            let source = tnsr::ptx::swiglu::module_source(&training)?;
+            Some(
+                digest(&SHA256, source.as_bytes())
+                    .as_ref()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+            )
+        }
+        #[cfg(not(feature = "cuda"))]
+        anyhow::bail!("--ptx requires --features cuda");
+    } else {
+        None::<String>
+    };
     println!(
         "{}",
-        serde_json::json!({"shape":training.shape(), "elements":training.extent(), "forward_scalar_values":training.forward_scalar_operations(), "backward_scalar_values":training.backward_scalar_operations(), "forward_parameters":training.lower_forward()?.params.len(), "backward_parameters":training.lower_backward()?.params.len(), "automatic_selection":false})
+        serde_json::json!({
+            "shape":training.shape(), "elements":training.extent(),
+            "forward_scalar_values":training.forward_scalar_operations(),
+            "backward_scalar_values":training.backward_scalar_operations(),
+            "forward_parameters":forward.params.len(), "backward_parameters":backward.params.len(),
+            "abi":abi, "ptx_sha256":ptx_sha256, "automatic_selection":false
+        })
     );
     if args.gpu {
         #[cfg(feature = "cuda")]

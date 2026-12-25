@@ -349,21 +349,25 @@ usage and latency for the full forward and backward pair.
 [MatMulSearch::discover](../crates/tnsr-compiler/src/matmul.rs) takes a planned
 matrix region, explicit target limits and a scoring function. Each result
 contains a standalone region-zero kernel and its features. Compile the
-candidates separately. Neither search nor its ranking runs during training
-or inference.
+candidates separately. The opt-in training tuner uses the same enumeration
+and selects by measurement. This offline ranking only orders the sweep.
 
 1. [Enumerate schedules](../crates/tnsr-tile/src/tile/matmul_search.rs) for
    the existing arithmetic plan. Ordinary full-tile accumulator exchange
    supports contiguous, padded and swizzled shared layouts. Each input must
    independently prove its physical copy groups for asynchronous staging.
    The search keeps existing split-K and broadcast maps.
-2. Try BF16 block tiles of 32×32×32, 32×32×64 and 64×64×32, including
-   eight computing warps where supported. Output tails are predicated.
-   Changing the K tile must preserve the number and order of 16-wide
-   instructions, including padding. Scalar F32 can also try register tiling.
-   Other arithmetic plans keep their original geometry.
+2. Try square BF16 output tiles of 32×32×32, 32×32×64 and 64×64×32
+   (M×N×K). Also try eight-warp rectangles of 32×64×64, 64×32×64,
+   64×128×32 and 128×64×32. The smaller rectangles use one accumulator
+   fragment per warp and the larger ones use four. Each stage needs 12 KiB
+   of operand storage before padding. The search preserves the original
+   shared-memory reuse policy and predicates output tails. Changing the K
+   tile must preserve the number and order of 16-wide instructions,
+   including padding. Scalar F32 can also try register tiling. Other
+   arithmetic plans keep their original geometry.
 3. Keep distinct schedules that fit the existing conservative two-block
-   budget. This leaves at most 30 candidates per region. Lower and validate
+   budget. This leaves at most 54 candidates per region. Lower and validate
    each one, then score once. Lower scores come first. Ties preserve
    enumeration order with the incumbent first when admitted.
 
@@ -383,17 +387,23 @@ cargo test --locked -p tnsr-cuda --features cuda,decoder-test-support --lib -- \
   gemm_discovery_sweep --nocapture --test-threads=1 | sed -n 's/^.*GEMM,//p' > gemm-search.csv
 ```
 
-The eight projection cases yielded 162 schedules, including 75 using
-asynchronous copies. All six tile, warp, padding and staging combinations
-selected in the [earlier sweep](benchmarks/training-parity/bf16-gemm-idle-acceptance.json)
-were present. That sweep stored F32 outputs and varied index sharing.
-The host sweep keeps BF16 outputs and the compiler's index policy.
+The eight projection cases now produce 300 schedules, including 117 using
+asynchronous copies. Host preflight retained all 162 schedules from the
+[first device sweeps](benchmarks/training-parity/schedule-qualification.md)
+and added 138 rectangular schedules. The new schedules still need device
+qualification. Compare schedules by their fields across plans as ranks change.
 
-Sorting by global bytes, shared traffic and then live words placed the
-previous weight-gradient choices 11th of 18 in all three cases. A top-five
-cut would miss them. For the first device pass, measure the full set with
-matched output precision, validate results and collect timing, register
-and spill data before deciding how to prune.
+For example, the lowest estimated global traffic for QKV forward drops
+from 54 MiB to 42 MiB with a rectangular tile. Larger tiles can reuse more
+of each loaded operand. The estimate excludes cache behavior and occupancy.
+Use measured times to judge throughput.
+
+The host sweep keeps BF16 outputs and the compiler's index policy. All six
+tile, warp, padding and staging combinations selected in the
+[earlier F32-output sweep](benchmarks/training-parity/bf16-gemm-idle-acceptance.json)
+are present. Sorting by global bytes, shared traffic and then live words
+places those weight-gradient choices 29th of 36 in all three cases. A
+top-five cut would miss them.
 
 ### Benchmarking the discovered GEMMs
 
@@ -429,7 +439,7 @@ time in the same round as its incumbent.
 raw per-launch microseconds, medians, percentiles, median paired speedups,
 static estimates, compiled register counts, local and shared bytes,
 occupancy limits and rejection reasons. Local bytes alone cannot establish
-spill counts. The worker returns an error unless all 162 pass. Inspect
+spill counts. The worker returns an error unless every trial passes. Inspect
 the individual PTX files and `results/summary.csv` before considering a
 dispatch change. To summarize a partial report, run the following command.
 

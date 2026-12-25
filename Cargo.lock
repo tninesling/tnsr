@@ -2263,6 +2263,7 @@ dependencies = [
  "tnsr-io",
  "tnsr-lm",
  "tnsr-nn",
+ "tnsr-training",
  "tokenizers",
 ]
 

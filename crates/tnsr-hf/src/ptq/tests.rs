@@ -44,7 +44,8 @@ fn fixture(root: &Path) -> Result<Quantize> {
         source,
         tokenizer,
         to: root.join("model.gguf"),
-        format: Quantization::Q8_0,
+        format: None,
+        embedding_format: None,
         max_rmse: None,
     })
 }
@@ -64,11 +65,11 @@ fn standalone_quantization_preserves_native_execution() -> Result<()> {
     let ids = [102, 110, 11, 0, 268, 7, 8, 9];
     let expected = dense.prefill(&ids)?;
     for (format, tolerance) in [
-        (Quantization::F32, 0.),
-        (Quantization::Q8_0, 0.1),
-        (Quantization::Q4_0, 1.5),
+        (WeightFormat::F32, 0.),
+        (WeightFormat::Q8_0, 0.1),
+        (WeightFormat::Q4_0, 1.5),
     ] {
-        args.format = format;
+        args.format = Some(format);
         args.to = temp.path().join(format!("{format:?}.gguf"));
         let report = quantize(&args)?;
         assert_eq!(report["source"], serde_json::to_value(&identity)?);
@@ -81,7 +82,7 @@ fn standalone_quantization_preserves_native_execution() -> Result<()> {
         assert_eq!(model.revision(), report["sha256"]);
         assert_eq!(model.encode("fn")?, [268]);
         let scores = model.session().prefill(&ids)?;
-        if format == Quantization::F32 {
+        if format == WeightFormat::F32 {
             assert_eq!(scores, expected);
         } else {
             assert_eq!(report["weights"]["packed_matrices"], 9);
@@ -162,5 +163,164 @@ fn failed_export_never_publishes_or_changes_source() -> Result<()> {
     let mut file = Gguf::open(&args.to)?;
     file.metadata.insert("tnsr.tokenizer".into(), "{}".into());
     assert!(load(file, String::new()).is_err());
+    Ok(())
+}
+
+#[test]
+fn mixed_export_tracks_effective_bytes_and_rejects_inconsistent_metadata() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut args = fixture(temp.path())?;
+    args.format = Some(WeightFormat::Q4_0);
+    args.embedding_format = Some(WeightFormat::Q8_0);
+    let result = quantize(&args)?;
+    let info = super::super::inspect(&args.to)?;
+    assert_eq!(
+        result["policy"],
+        json!({"matrices":"q4_0", "embedding":"q8_0"})
+    );
+    assert_eq!(result["policy"], info["policy"]);
+    let weights = &result["weights"];
+    assert_eq!(weights["fp32_fallback_bytes"], 2 * 32 * 48 * 4);
+    assert_eq!(
+        weights["fallback_bytes_by_format"],
+        json!({"q4_0": 2 * 32 * 48 * 4})
+    );
+    let formats = &weights["by_format"];
+    assert_eq!(formats["q8_0"]["payload_bytes"], 269 * 34);
+    assert_eq!(
+        formats["q8_0"]["rmse"],
+        weights["per_matrix"]["token.weight"]["rmse"]
+    );
+    assert_eq!(formats["q4_0"]["tensors"], 8);
+    assert_eq!(formats["f32"]["tensors"], 7);
+    assert_eq!(formats["f32"]["rmse"], 0.);
+    let bytes: u64 = ["q4_0", "q8_0", "f32"]
+        .iter()
+        .map(|key| formats[key]["payload_bytes"].as_u64().unwrap())
+        .sum();
+    assert_eq!(weights["payload_bytes"], bytes);
+    let file = Gguf::open(&args.to)?;
+    assert_eq!(file.metadata["tnsr.version"], 2);
+    assert_eq!(file.metadata["tnsr.embedding_format"], "q8_0");
+    assert_eq!(file.tensors["token.weight"].encoding(), Encoding::Q8_0);
+    assert_eq!(
+        file.tensors["layer.0.qkv.weight"].encoding(),
+        Encoding::Q4_0
+    );
+    for kind in [None, Some("f32"), Some("unknown")] {
+        let mut bad = Gguf::open(&args.to)?;
+        bad.metadata.remove("tnsr.embedding_format");
+        if let Some(kind) = kind {
+            bad.metadata
+                .insert("tnsr.embedding_format".into(), kind.into());
+        }
+        assert!(load(bad, String::new()).is_err());
+    }
+    let mut bad = file;
+    bad.metadata.insert("tnsr.version".into(), 1.into());
+    assert!(load(bad, String::new()).is_err());
+    Ok(())
+}
+
+#[test]
+fn qat_inherits_checkpoint_policy_unless_overridden() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut args = fixture(temp.path())?;
+    let mut bundle = Bundle::open(&args.source)?;
+    bundle.application = "rust-qat".into();
+    let policy = json!({"matrices":"q4_0", "embedding":"f32"});
+    bundle.state = Some(json!({
+        "tokenizer_sha256":sha(TOK), "step":2,
+        "qat":{"policy":policy, "start_step":5}
+    }));
+    args.source = temp.path().join("qat");
+    bundle.publish(&args.source)?;
+    let result = quantize(&args)?;
+    assert_eq!(result["policy"], policy);
+    assert_eq!(result["weights"]["packed_matrices"], 8);
+    assert_eq!(result["weights"]["fp32_fallback_bytes"], 2 * 32 * 48 * 4);
+    assert_eq!(
+        Gguf::open(&args.to)?.tensors["token.weight"].encoding(),
+        Encoding::F32
+    );
+
+    args.embedding_format = Some(WeightFormat::Q8_0);
+    args.to = temp.path().join("embedding.gguf");
+    let result = quantize(&args)?;
+    assert_eq!(result["format"], "q4_0");
+    assert_eq!(result["embedding_format"], "q8_0");
+
+    args.embedding_format = None;
+    args.format = Some(WeightFormat::Q8_0);
+    args.to = temp.path().join("uniform.gguf");
+    let result = quantize(&args)?;
+    assert_eq!(
+        result["policy"],
+        json!({"embedding":"q8_0", "matrices":"q8_0"})
+    );
+    let mut uniform = Gguf::open(&args.to)?;
+    assert_eq!(uniform.metadata["tnsr.version"], 1);
+    assert!(!uniform.metadata.contains_key("tnsr.embedding_format"));
+    uniform.metadata.insert("tnsr.version".into(), 2.into());
+    uniform
+        .metadata
+        .insert("tnsr.embedding_format".into(), "q8_0".into());
+    assert!(load(uniform, String::new()).is_err());
+
+    args.source = temp.path().join("bad");
+    args.to = temp.path().join("bad.gguf");
+    bundle.state = Some(json!({"tokenizer_sha256":sha(TOK),"qat":{"policy":policy}}));
+    bundle.publish(&args.source)?;
+    assert!(quantize(&args).is_err());
+    assert!(!args.to.exists());
+    Ok(())
+}
+
+#[test]
+fn train_export_and_score_share_one_rounding_policy() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mut export = fixture(root)?;
+    let train = root.join("training.json");
+    let held_out = root.join("eval.json");
+    fs::write(&train, "[[1,2,3,4],[3,2,4,1]]")?;
+    fs::write(&held_out, "[[102,110,268,0,9,8],[23,5,3]]")?;
+    let args = crate::qat::Args {
+        init_from: Some(export.source.clone()),
+        resume: None,
+        data: train,
+        output: root.join("qat"),
+        steps: 2,
+        lr: None,
+        precision: None,
+        start_step: Some(1),
+        matrices: Some(WeightFormat::Q4_0),
+        embedding: Some(WeightFormat::Q8_0),
+    };
+    let metrics = crate::qat::run(&args)?;
+    export.source = args.output.clone();
+    let report = quantize(&export)?;
+    assert_eq!(report["source"], metrics["identity"]);
+    assert_eq!(report["policy"], metrics["qat"]["policy"]);
+    let mut scoring = Score {
+        model: export.to,
+        data: held_out,
+        check_against: Some(args.output),
+        max_logit_error: Some(0.0001),
+    };
+    let result = score(&scoring)?;
+    assert_eq!(result["targets"], 7);
+    assert_eq!(result["revision"], report["sha256"]);
+    assert_eq!(result["policy"], report["policy"]);
+    assert!(result["perplexity"].as_f64().unwrap() > 1.);
+    scoring.check_against = args.init_from;
+    assert!(score(&scoring).is_err());
+    scoring.check_against = None;
+    scoring.max_logit_error = None;
+    assert_eq!(score(&scoring)?["loss_nats"], result["loss_nats"]);
+    for bad in ["[]", "[[1]]", "[[1,269]]"] {
+        fs::write(&scoring.data, bad)?;
+        assert!(score(&scoring).is_err());
+    }
     Ok(())
 }

@@ -34,6 +34,10 @@ enum Action {
     },
     /// Export a native Rust LM checkpoint as a standalone CPU inference GGUF.
     Quantize(tnsr_hf::Quantize),
+    /// Fine-tune a native Rust LM with simulated weight quantization on CPU.
+    Qat(tnsr_hf::qat::Args),
+    /// Evaluate native GGUF perplexity and check fake-quantized training logits.
+    Score(tnsr_hf::Score),
     ExportHf {
         source: PathBuf,
         tokenizer: PathBuf,
@@ -69,6 +73,17 @@ fn main() -> Result<()> {
                     "context":context, "weights_bytes":plan.weights, "kv_bytes":plan.kv,
                     "workspace_bytes":plan.workspace, "total_bytes":plan.required(0)?,
                 })
+            );
+            Ok(())
+        }
+        Action::Score(args) => {
+            println!("{}", serde_json::to_string_pretty(&tnsr_hf::score(&args)?)?);
+            Ok(())
+        }
+        Action::Qat(args) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&tnsr_hf::qat::run(&args)?)?
             );
             Ok(())
         }

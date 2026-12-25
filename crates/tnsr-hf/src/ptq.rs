@@ -1,42 +1,68 @@
 //! Weight-only post-training export. GGUF supplies the physical tensor
 //! encodings. The tnsr architecture keeps native names and logical depth.
 mod report;
+mod score;
+pub use score::{Score, score};
 #[cfg(test)]
 mod tests;
 
 use super::*;
 use serde_json::json;
 use std::{io::Write, sync::Arc};
+use tnsr_core::quantization::{QatSchedule, WeightFormat, WeightPolicy};
 use tnsr_inference::Matrix;
 use tnsr_io::{
     Bundle,
-    gguf::{Encoding, Gguf, GgufTensor, Header, Metadata, encode_quantized},
+    gguf::{Encoding, Gguf, GgufTensor, Header, Metadata, encode_with_policy},
 };
 use tnsr_lm::ModelConfig;
 
 #[derive(clap::Args)]
 pub struct Quantize {
-    /// Verified rust-lm or rust-grpo Safetensors bundle.
+    /// Verified rust-lm, rust-grpo or rust-qat Safetensors bundle.
     pub source: std::path::PathBuf,
     /// Native v1 tokenizer.json or its directory.
     pub tokenizer: std::path::PathBuf,
     /// New GGUF file outside the checkpoint.
     pub to: std::path::PathBuf,
-    /// Weight format for aligned matrices. Use f32 for the reference.
-    #[arg(long, default_value = "q8_0", value_parser = parse_format)]
-    pub format: Quantization,
+    /// Set all aligned matrices to f32, q8_0 or q4_0. Defaults to the
+    /// checkpoint policy for rust-qat, otherwise q8_0.
+    #[arg(long)]
+    pub format: Option<WeightFormat>,
+    /// Override the tied token embedding and output projection only.
+    #[arg(long)]
+    pub embedding_format: Option<WeightFormat>,
     /// Reject the export if any packed matrix exceeds this weight RMSE.
     #[arg(long)]
     pub max_rmse: Option<f64>,
 }
 
-fn parse_format(name: &str) -> Result<Quantization> {
-    Ok(match name {
-        "q8_0" => Quantization::Q8_0,
-        "q4_0" => Quantization::Q4_0,
-        "f32" => Quantization::F32,
-        _ => anyhow::bail!("expected q8_0, q4_0 or f32"),
-    })
+fn export_policy(
+    args: &Quantize,
+    application: &str,
+    state: Option<&Value>,
+) -> Result<WeightPolicy> {
+    let mut policy = if application == "rust-qat" {
+        let qat = &state.context("missing rust-qat state")?["qat"];
+        serde_json::from_value::<QatSchedule>(qat.clone())
+            .context("invalid QAT schedule")?
+            .policy
+    } else {
+        WeightPolicy {
+            matrices: WeightFormat::Q8_0,
+            embedding: WeightFormat::Q8_0,
+        }
+    };
+    if let Some(format) = args.format {
+        policy = WeightPolicy {
+            matrices: format,
+            embedding: format,
+        };
+    }
+    if let Some(embedding) = args.embedding_format {
+        policy.embedding = embedding;
+    }
+    Ok(policy)
 }
 
 pub(super) fn is_native(meta: &Metadata) -> bool {
@@ -49,7 +75,7 @@ fn field<'a>(meta: &'a Metadata, name: &str) -> Result<&'a str> {
         .with_context(|| format!("missing {name}"))
 }
 
-fn config(bytes: &[u8]) -> Result<ModelConfig> {
+pub(super) fn config(bytes: &[u8]) -> Result<ModelConfig> {
     let value = tnsr_io::parse_json(bytes)?;
     let c: ModelConfig = serde_json::from_value(value.clone())?;
     ensure!(
@@ -71,22 +97,34 @@ fn config(bytes: &[u8]) -> Result<ModelConfig> {
 fn layout<'a>(
     meta: &Metadata,
     tensors: impl Iterator<Item = (&'a str, &'a [usize], Encoding)>,
-) -> Result<ModelConfig> {
-    ensure!(
-        meta.get("tnsr.version") == Some(&json!(1)),
-        "unknown native GGUF version"
-    );
+) -> Result<(ModelConfig, WeightPolicy)> {
+    let matrices: WeightFormat = field(meta, "tnsr.format")?.parse()?;
+    let embedding = match meta.get("tnsr.version").and_then(Value::as_u64) {
+        Some(1) if !meta.contains_key("tnsr.embedding_format") => matrices,
+        Some(2) => {
+            let format = field(meta, "tnsr.embedding_format")?.parse()?;
+            ensure!(
+                format != matrices,
+                "expected a mixed policy in native GGUF v2"
+            );
+            format
+        }
+        _ => anyhow::bail!("unknown or ambiguous native GGUF version"),
+    };
+    let policy = WeightPolicy {
+        matrices,
+        embedding,
+    };
     let c = config(field(meta, "tnsr.config")?.as_bytes())?;
-    let policy = parse_format(field(meta, "tnsr.format")?)?;
     let mut expected: BTreeMap<_, _> = c.parameter_shapes(c.kv_heads())?.into_iter().collect();
     for (name, shape, encoding) in tensors {
         let wanted = expected
             .remove(name)
             .with_context(|| format!("unexpected weight {name}"))?;
+        let kind = Encoding::from(policy.for_tensor(name, &wanted));
         ensure!(
-            shape == wanted && encoding == policy.encoding(shape),
-            "{name}: expected {wanted:?} {:?}, got {shape:?} {encoding:?}",
-            policy.encoding(&wanted)
+            shape == wanted && encoding == kind,
+            "{name}: expected {wanted:?} {kind:?}, got {shape:?} {encoding:?}"
         );
     }
     ensure!(
@@ -94,11 +132,11 @@ fn layout<'a>(
         "missing native weights {:?}",
         expected.keys()
     );
-    Ok(c)
+    Ok((c, policy))
 }
 
 pub(super) fn inspect(header: &Header, len: usize) -> Result<Value> {
-    let c = layout(
+    let (c, policy) = layout(
         &header.metadata,
         header
             .tensors
@@ -111,7 +149,7 @@ pub(super) fn inspect(header: &Header, len: usize) -> Result<Value> {
     }
     Ok(json!({
         "container":"gguf","architecture":"tnsr","config":c,"weight_file_bytes":len,
-        "encodings": counts,"context":c.max_sequence,"layers":c.layers,
+        "policy":policy,"encodings": counts,"context":c.max_sequence,"layers":c.layers,
         "logical_layers":c.effective_layers()?,"tied_output":true,"kv_heads":c.kv_heads(),
         "cpu_kv_bytes_at_capacity":c.kv_elements(c.max_sequence)?.checked_mul(4).context("KV overflow")?,
         "source_model_sha256":field(&header.metadata,"tnsr.source_model_sha256")?,
@@ -132,7 +170,7 @@ impl Matrix for NativeMatrix {
 }
 
 pub(super) fn load(file: Gguf, revision: String) -> Result<Model> {
-    let c = layout(
+    let (c, _) = layout(
         &file.metadata,
         file.tensors
             .iter()
@@ -217,10 +255,13 @@ pub fn quantize(args: &Quantize) -> Result<Value> {
     let (bundle, identity) = Bundle::open_with_identity(&args.source)?;
     drop(bundle.optimizer);
     ensure!(
-        matches!(bundle.application.as_str(), "rust-lm" | "rust-grpo")
-            && bundle.model.layout.aliases.is_empty(),
+        matches!(
+            bundle.application.as_str(),
+            "rust-lm" | "rust-grpo" | "rust-qat"
+        ) && bundle.model.layout.aliases.is_empty(),
         "unsupported native model or aliases"
     );
+    let policy = export_policy(args, &bundle.application, bundle.state.as_ref())?;
     let config_json = serde_json::to_string(&bundle.config)?;
     config(config_json.as_bytes())?;
     let path = if args.tokenizer.is_dir() {
@@ -236,16 +277,14 @@ pub fn quantize(args: &Quantize) -> Result<Value> {
             "native tokenizer checksum mismatch"
         );
     }
-    let format = match args.format {
-        Quantization::F32 => "f32",
-        Quantization::Q8_0 => "q8_0",
-        Quantization::Q4_0 => "q4_0",
-    };
-    let meta = Metadata::from([
+    // Keep uniform exports byte-compatible with v1. Readers of v2 must
+    // validate both roles against the physical tensor descriptors.
+    let mixed = policy.embedding != policy.matrices;
+    let mut meta = Metadata::from([
         ("general.architecture".into(), "tnsr".into()),
-        ("tnsr.version".into(), 1.into()),
+        ("tnsr.version".into(), json!(if mixed { 2 } else { 1 })),
         ("tnsr.config".into(), config_json.into()),
-        ("tnsr.format".into(), format.into()),
+        ("tnsr.format".into(), serde_json::to_value(policy.matrices)?),
         (
             "tnsr.source_model_sha256".into(),
             identity.model_sha256.clone().into(),
@@ -253,9 +292,15 @@ pub fn quantize(args: &Quantize) -> Result<Value> {
         ("tnsr.tokenizer_sha256".into(), hash.into()),
         ("tnsr.tokenizer".into(), tok.into()),
     ]);
+    if mixed {
+        meta.insert(
+            "tnsr.embedding_format".into(),
+            serde_json::to_value(policy.embedding)?,
+        );
+    }
     let tensors = &bundle.model.tensors;
     let mut staged = tempfile::NamedTempFile::new_in(&parent)?;
-    let bytes = encode_quantized(&meta, tensors, args.format)?;
+    let bytes = encode_with_policy(&meta, tensors, policy)?;
     let revision = sha(&bytes);
     let len = bytes.len();
     staged.write_all(&bytes)?;
@@ -264,11 +309,11 @@ pub fn quantize(args: &Quantize) -> Result<Value> {
     let bytes = fs::read(staged.path())?;
     ensure!(revision == sha(&bytes), "staged GGUF hash mismatch");
     let file = Gguf::decode(bytes)?;
-    let report = report::check(tensors, &file, args.format, args.max_rmse)?;
+    let report = report::check(tensors, &file, policy, args.max_rmse)?;
     drop(bundle.model);
     load(file, revision.clone()).context("bind staged native GGUF")?;
     staged.persist_noclobber(&args.to)?;
     Ok(
-        json!({"format":format,"source":identity,"file_bytes":len,"sha256":revision,"weights":report}),
+        json!({"format":policy.matrices,"embedding_format":policy.embedding,"policy":policy,"source":identity,"file_bytes":len,"sha256":revision,"weights":report}),
     )
 }

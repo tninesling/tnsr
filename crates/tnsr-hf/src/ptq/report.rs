@@ -1,42 +1,67 @@
 //! Compare the decoded export to the source one row at a time.
 use super::*;
+use std::collections::HashMap;
+
+#[derive(Default)]
+struct Stats {
+    tensors: usize,
+    elements: usize,
+    bytes: usize,
+    squared: f64,
+    max_abs: f64,
+}
+
+impl Stats {
+    fn record(&mut self, elements: usize, bytes: usize, squared: f64, max_abs: f64) {
+        self.tensors += 1;
+        self.elements += elements;
+        self.bytes += bytes;
+        self.squared += squared;
+        self.max_abs = self.max_abs.max(max_abs);
+    }
+
+    fn rmse(&self) -> f64 {
+        (self.squared / self.elements.max(1) as f64).sqrt()
+    }
+}
 
 pub(super) fn check(
     source: &TensorMap,
     file: &Gguf,
-    policy: Quantization,
+    policy: WeightPolicy,
     limit: Option<f64>,
 ) -> Result<Value> {
     ensure!(
         source.len() == file.tensors.len(),
         "wrong GGUF tensor count"
     );
-    let mut dense = 0usize;
-    let mut stored = 0usize;
-    let mut packed = 0usize;
-    let mut squared = 0.;
-    let mut max_abs = 0_f64;
+    let mut by_format = HashMap::<WeightFormat, Stats>::new();
+    let mut packed = Stats::default();
     let mut errors = BTreeMap::new();
     let mut fallback = Vec::new();
+    let mut fallback_bytes = HashMap::<WeightFormat, usize>::new();
     for (name, view) in source {
         let tensor = file
             .tensors
             .get(name)
             .with_context(|| format!("missing {name}"))?;
-        let encoding = policy.encoding(view.shape());
+        let format = policy.for_tensor(name, view.shape());
         ensure!(
-            tensor.shape() == view.shape() && tensor.encoding() == encoding,
+            tensor.shape() == view.shape() && tensor.encoding() == Encoding::from(format),
             "{name}: unexpected export layout"
         );
-        dense += view.data().len();
-        stored += tensor.data().len();
-        if encoding == Encoding::F32 {
+        let stats = by_format.entry(format).or_default();
+        let bytes = tensor.data().len();
+        if format == WeightFormat::F32 {
             ensure!(
                 tensor.data() == view.data(),
                 "{name}: dense weight mismatch"
             );
-            if policy != Quantization::F32 && view.shape().len() == 2 {
+            stats.record(bytes / 4, bytes, 0., 0.);
+            let requested = policy.requested(name);
+            if requested != WeightFormat::F32 && view.shape().len() == 2 {
                 fallback.push(name);
+                *fallback_bytes.entry(requested).or_default() += bytes;
             }
             continue;
         }
@@ -61,20 +86,32 @@ pub(super) fn check(
         }
         errors.insert(
             name,
-            json!({"rmse":rmse,"max_abs":peak,"bytes":tensor.data().len()}),
+            json!({"format":format,"rmse":rmse,"max_abs":peak,"bytes":bytes}),
         );
-        squared += error;
-        max_abs = max_abs.max(peak);
-        packed += count;
+        stats.record(count, bytes, error, peak);
+        packed.record(count, bytes, error, peak);
     }
     ensure!(
-        policy == Quantization::F32 || packed > 0,
+        policy == WeightPolicy::F32 || packed.elements > 0,
         "no matrices eligible for {policy:?}"
     );
+    let dense: usize = by_format.values().map(|s| s.elements * 4).sum();
+    let stored: usize = by_format.values().map(|s| s.bytes).sum();
+    let breakdown: HashMap<_, _> = by_format
+        .iter()
+        .map(|(format, s)| {
+            (
+                format,
+                json!({"tensors":s.tensors,"elements":s.elements,"payload_bytes":s.bytes,
+                        "rmse":s.rmse(),"max_abs":s.max_abs}),
+            )
+        })
+        .collect();
     Ok(json!({
-        "fp32_bytes":dense,"payload_bytes":stored,"packed_elements":packed,
-        "packed_matrices":errors.len(),"fp32_fallback_matrices":fallback,
-        "rmse":if packed == 0 { 0. } else { (squared / packed as f64).sqrt() },
-        "max_abs":max_abs,"per_matrix":errors
+        "fp32_bytes":dense,"payload_bytes":stored,"packed_elements":packed.elements,
+        "packed_matrices":packed.tensors,"fp32_fallback_matrices":fallback,
+        "fp32_fallback_bytes":fallback_bytes.values().sum::<usize>(),
+        "fallback_bytes_by_format":fallback_bytes,"by_format":breakdown,
+        "rmse":packed.rmse(),"max_abs":packed.max_abs,"per_matrix":errors
     }))
 }

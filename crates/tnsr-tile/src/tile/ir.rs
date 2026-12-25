@@ -607,14 +607,7 @@ pub enum MatMulLayout {
     TT, // A^T @ B^T
 }
 
-/// Reduction operations
-#[derive(Debug, Clone, Copy)]
-#[allow(dead_code)]
-pub enum ReduceOp {
-    Sum,
-    Max,
-    Mean,
-}
+pub use crate::tensor::ReduceOp;
 
 /// Simple expressions for indices and loop bounds
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]

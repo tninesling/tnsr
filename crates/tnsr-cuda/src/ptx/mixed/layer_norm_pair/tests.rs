@@ -493,3 +493,21 @@ fn row_discovery_layer_norm_preserves_checkpoints_and_tree() -> anyhow::Result<(
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires exclusive CUDA device"]
+fn qualify_gpu_rows_norm() -> Result<()> {
+    for (width, heads) in [(512, 8), (1024, 16)] {
+        let (graph, _) = decoder_with_shape(2, width, heads, 128, 31).training_graph()?;
+        let pair = recognize(&graph)?.remove(0);
+        for pass in [
+            None,
+            Some((kernel::TailBoundary::SeparateMeanTerm, DType::BF16)),
+        ] {
+            kernel::with_kernel(&pair, pass, |k| {
+                crate::ptx::row_tuning::compare(k, tnsr_compiler::row::RowMode::Ordered, 256)
+            })?;
+        }
+    }
+    Ok(())
+}

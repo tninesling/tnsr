@@ -466,3 +466,5 @@ candidate in each predicted shortlist with both the incumbent and the
 best measured schedule for the held-out workload. Eight workloads on
 one device are a pilot for this procedure. Collect more shapes and
 hardware profiles before enabling a learned dispatch policy.
+
+See the [SM 8.9 qualification results](benchmarks/training-parity/schedule-qualification.md) for the first two device sweeps.

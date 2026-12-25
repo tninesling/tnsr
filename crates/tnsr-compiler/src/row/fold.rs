@@ -219,8 +219,11 @@ pub fn indexed_cross_entropy(
             b.when(lt(lane(), 1), |b| {
                 b.when(lt(target.clone(), width), |b| {
                     let selected = read(b, target);
+                    // Match the original loss epilogue. The log2-to-ln
+                    // scale can contract with the final addition on CUDA.
+                    // The exponential accumulation above stays ordered.
                     let loss = b.value(F::binary(
-                        Op::AddRn,
+                        Op::Arithmetic(BinaryOp::Add),
                         F::binary(Op::SubRn, max, selected),
                         F::unary(UnaryOp::Log, sum),
                     ));

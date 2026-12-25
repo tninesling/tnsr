@@ -485,3 +485,17 @@ fn backward_mixed_training_replay_and_incremental_lifetimes() {
         }
     }
 }
+
+#[test]
+#[ignore = "requires exclusive CUDA device"]
+fn qualify_gpu_rows_softmax_backward() -> Result<()> {
+    let (graph, _, _) = fixture(COLUMNS, 1, 1, true);
+    let region = recognize(&graph).into_iter().next().unwrap();
+    with_kernel(&region.program, |k| {
+        crate::ptx::row_tuning::compare(
+            k,
+            tnsr_compiler::row::RowMode::Streamed(&[DType::BF16]),
+            4096,
+        )
+    })
+}

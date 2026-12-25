@@ -410,6 +410,10 @@ fn counted_fold_ptx_keeps_the_ordered_sum_bounded() {
                     );
                     assert!(source.contains("bar.sync"));
                     assert!(source.contains("add.rn.f32"));
+                    if pass == LossPass::Forward {
+                        // The log conversion may contract with this add.
+                        assert!(source.contains("add.f32"));
+                    }
                     assert_eq!(source.contains("selp.f32"), pass == LossPass::Backward);
                 }
             }

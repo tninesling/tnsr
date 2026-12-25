@@ -861,3 +861,20 @@ fn softmax_pre_refactor_ptx() {
     assert_eq!(forward, [0xd1fcf3f3f43ac226, 0x5a5e4a7bb004580f]);
     assert_eq!(backward, [0x6ad4bba9e10a0c82, 0x0a395a6cf8f1bff2]);
 }
+
+#[test]
+#[ignore = "requires exclusive CUDA device"]
+fn qualify_gpu_rows_softmax() -> Result<()> {
+    let (graph, _, _) = fixture(COLUMNS, 64, true, true);
+    let region = recognize(&graph)
+        .into_iter()
+        .find(|r| r.scale.to_bits() == 0.125f32.to_bits())
+        .unwrap();
+    with_kernel(&region.program, |k| {
+        crate::ptx::row_tuning::compare(
+            k,
+            tnsr_compiler::row::RowMode::Streamed(&[DType::F32, DType::BF16]),
+            4096,
+        )
+    })
+}

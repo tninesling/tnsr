@@ -11,6 +11,8 @@ pub mod plan;
 mod readback;
 pub mod resident;
 pub mod rotary;
+#[cfg(test)]
+mod row_machine;
 mod sources;
 pub mod target;
 pub mod types;

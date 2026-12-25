@@ -1,5 +1,6 @@
-//! Emit one block per complete row. All lanes participate in each tree.
+//! Emit one block or one warp per row. All lanes participate in each tree.
 //! A uniform barrier must separate a broadcast from reuse of its storage.
+pub(crate) mod warp;
 use super::{RowLayout, RowMode, RowOp, RowStage, Scratch, schedule};
 use crate::tensor::{BinaryOp, ReduceOp};
 use crate::tile::{
@@ -8,6 +9,7 @@ use crate::tile::{
 };
 use anyhow::{Context, Result, ensure};
 use std::collections::HashMap;
+use warp::Warp;
 
 /// Numerical policy attached by the caller after checking the original plan.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -53,6 +55,8 @@ struct Emitter<'a> {
     mode: RowMode<'a>,
     storage: Scratch,
     reductions: usize,
+    warp: Option<Warp>,
+    packs: HashMap<usize, [TileVar; 4]>,
     builder: ScalarBuilder,
     scratch: Vec<TileVar>,
     checkpoint: Option<TileVar>,
@@ -74,6 +78,15 @@ impl RowKernel<'_> {
     }
 
     pub(super) fn lower_scheduled(&self, mode: RowMode<'_>, storage: Scratch) -> Result<TileIR> {
+        self.lower_impl(mode, storage, None)
+    }
+
+    fn lower_impl(
+        &self,
+        mode: RowMode<'_>,
+        storage: Scratch,
+        warp: Option<Warp>,
+    ) -> Result<TileIR> {
         let ordered_types;
         let output_types = match mode {
             RowMode::Ordered => {
@@ -91,7 +104,9 @@ impl RowKernel<'_> {
         );
         let tree = RowTree::new(self.lanes)?;
         ensure!(
-            self.width > 0 && self.width.is_multiple_of(self.lanes) && self.width <= (1 << 24),
+            self.width > 0
+                && (warp.is_some() || self.width.is_multiple_of(self.lanes))
+                && self.width <= (1 << 24),
             "row width must be a positive whole number of lane groups and exactly representable"
         );
         ensure!(
@@ -129,16 +144,23 @@ impl RowKernel<'_> {
         }
         let mut builder = ScalarBuilder::default();
         let reductions = stages.len() - 1;
-        let buffers = match (storage, mode) {
-            (Scratch::Original, RowMode::Ordered) => reductions,
-            (Scratch::Alternate, _) => reductions.min(2),
-            _ => reductions.min(1),
+        let buffers = if warp.is_some() {
+            0
+        } else {
+            match (storage, mode) {
+                (Scratch::Original, RowMode::Ordered) => reductions,
+                (Scratch::Alternate, _) => reductions.min(2),
+                _ => reductions.min(1),
+            }
         };
         let scratch: Vec<_> = (0..buffers).map(|_| tree.scratch(&mut builder)).collect();
-        let checkpoint = needs_checkpoint.then(|| tree.scratch(&mut builder));
-        let shared_mem_bytes =
-            (scratch.len() + usize::from(checkpoint.is_some())) * tree.scratch_bytes();
+        let slots = warp.map_or(self.lanes, |w| w.rows_per_block * 32);
+        let checkpoint = needs_checkpoint.then(|| builder.shared(1, slots, DType::F32));
+        let shared_mem_bytes = scratch.len() * tree.scratch_bytes()
+            + usize::from(needs_checkpoint) * slots * size_of::<f32>();
         let mut emitter = Emitter {
+            warp,
+            packs: HashMap::new(),
             kernel: self,
             tree,
             mode,
@@ -251,6 +273,9 @@ impl Emitter<'_> {
     }
 
     fn index(&self, layout: RowLayout, k: usize, share_column: bool) -> Expr {
+        if let Some(w) = self.warp {
+            return w.index(layout, k, self.kernel.width);
+        }
         let lane = Expr::ThreadIdx(Dim::X);
         let offset = Expr::Const((k * self.kernel.lanes) as i64);
         let row = Expr::BlockIdx(Dim::X);
@@ -291,7 +316,14 @@ impl Emitter<'_> {
     fn save(&mut self, i: usize, mut v: TileVar) -> Result<()> {
         if self.kernel.precision[i] == Precision::Checkpoint {
             let scratch = self.checkpoint.context("missing row checkpoint storage")?;
-            v = self.tree.checkpoint(&mut self.builder, scratch, v);
+            if self.warp.is_some() {
+                let lane = Expr::ThreadIdx(Dim::Y) * 32usize + Expr::ThreadIdx(Dim::X);
+                self.builder
+                    .store(ScalarMemory::Shared(scratch), lane.clone(), v);
+                v = self.builder.load(ScalarMemory::Shared(scratch), lane);
+            } else {
+                v = self.tree.checkpoint(&mut self.builder, scratch, v);
+            }
         }
         self.values[i].push(v.into());
         Ok(())
@@ -306,10 +338,13 @@ impl Emitter<'_> {
                     matches!(dtype, DType::F32 | DType::BF16),
                     "unsupported row input storage"
                 );
-                let v = self.builder.load(
-                    ScalarMemory::Global(name.into()),
-                    self.index(layout, k, share_column),
-                );
+                let index = self.index(layout, k, share_column);
+                let v = match self.warp {
+                    Some(w) if layout != RowLayout::Row => {
+                        self.warp_load(w, i, k, name, layout, index)?
+                    }
+                    _ => self.builder.load(ScalarMemory::Global(name.into()), index),
+                };
                 return self.save(i, v);
             }
             RowOp::Constant(f) if policy == Precision::Inline => ScalarExpr::Constant(f),
@@ -346,19 +381,22 @@ impl Emitter<'_> {
             }
             None => None,
         };
-        let partial = match reduction {
-            Some((_, ReduceOp::Max, src)) => Some((
-                src,
-                ScalarBinaryOp::Max,
-                self.builder.value(ScalarExpr::Constant(f32::NEG_INFINITY)),
-            )),
-            Some((_, _, src)) if matches!(self.mode, RowMode::Streamed(_)) => Some((
-                src,
-                ScalarBinaryOp::Arithmetic(BinaryOp::Add),
-                self.builder.value(ScalarExpr::Constant(0.0)),
-            )),
-            _ => None,
-        };
+        // The ordered block sum consumes its inputs afterwards. All other
+        // reductions update one partial per logical group as values arrive.
+        let mut groups = vec![];
+        let partial = reduction.and_then(|(_, kind, src)| {
+            let (init, op) = match (kind, self.mode) {
+                (ReduceOp::Max, _) => (f32::NEG_INFINITY, ScalarBinaryOp::Max),
+                (_, RowMode::Streamed(_)) => (0., ScalarBinaryOp::Arithmetic(BinaryOp::Add)),
+                (_, RowMode::Ordered) if self.warp.is_some() => (0., ScalarBinaryOp::AddRn),
+                _ => return None,
+            };
+            let n = self.warp.map_or(1, |_| self.kernel.lanes / 32);
+            groups = (0..n)
+                .map(|_| self.builder.value(ScalarExpr::Constant(init)))
+                .collect();
+            Some((src, op))
+        });
         let mut stores = Vec::new();
         if stage.reduction.is_none() {
             for &(name, id, layout) in self.kernel.outputs {
@@ -377,44 +415,64 @@ impl Emitter<'_> {
                 }
             )
         });
+        let count = self.warp.map_or(count, |w| w.items);
         for k in 0..count {
             for &i in &stage.varying {
                 self.emit(i, k, share_column)?;
             }
-            if let Some((src, op, acc)) = partial {
-                self.builder
-                    .set(acc, ScalarExpr::binary(op, acc, self.register(src, k)?));
+            let guard = self.warp.and_then(|w| w.guard(k, self.kernel.width));
+            if let Some((src, op)) = partial {
+                let acc = groups[k % groups.len()];
+                let update = ScalarExpr::binary(op, acc, self.register(src, k)?);
+                if let Some(cond) = guard.clone() {
+                    self.builder.when(cond, |b| {
+                        b.set(acc, update);
+                        Ok(())
+                    })?;
+                } else {
+                    self.builder.set(acc, update)
+                }
             }
             for &(id, name) in &stores {
-                self.builder.store(
-                    ScalarMemory::Global(name.into()),
-                    self.index(RowLayout::Matrix, k, false),
-                    self.register(id, k)?,
-                );
+                let addr = self.index(RowLayout::Matrix, k, false);
+                let value = self.register(id, k)?;
+                let write = |b: &mut ScalarBuilder| {
+                    b.store(ScalarMemory::Global(name.into()), addr, value);
+                    Ok(())
+                };
+                if let Some(cond) = guard.clone() {
+                    self.builder.when(cond, write)?
+                } else {
+                    write(&mut self.builder)?
+                }
             }
         }
         if let Some((id, op, src)) = reduction {
-            let scratch = self.scratch[index % self.scratch.len()];
-            let mut v = if let Some((_, _, acc)) = partial {
-                let tree_op = if op == ReduceOp::Mean {
-                    ReduceOp::Sum
-                } else {
-                    op
-                };
-                if self.storage == Scratch::Original {
-                    self.tree
-                        .reduce_partial(&mut self.builder, scratch, acc, tree_op)?
-                } else {
-                    self.tree
-                        .reduce_to_shared(&mut self.builder, scratch, acc, tree_op)?;
-                    self.builder
-                        .load(ScalarMemory::Shared(scratch), Expr::Const(0))
-                }
+            let tree_op = if op == ReduceOp::Mean {
+                ReduceOp::Sum
             } else {
-                let inputs = (0..count)
-                    .map(|k| self.register(src, k))
-                    .collect::<Result<Vec<_>>>()?;
-                self.tree.sum(&mut self.builder, scratch, &inputs)?
+                op
+            };
+            let mut v = if self.warp.is_some() {
+                self.builder.warp_merge(&mut groups, tree_op)?
+            } else {
+                let scratch = self.scratch[index % self.scratch.len()];
+                if let Some(&acc) = groups.first() {
+                    if self.storage == Scratch::Original {
+                        self.tree
+                            .reduce_partial(&mut self.builder, scratch, acc, tree_op)?
+                    } else {
+                        self.tree
+                            .reduce_to_shared(&mut self.builder, scratch, acc, tree_op)?;
+                        self.builder
+                            .load(ScalarMemory::Shared(scratch), Expr::Const(0))
+                    }
+                } else {
+                    let inputs = (0..count)
+                        .map(|k| self.register(src, k))
+                        .collect::<Result<Vec<_>>>()?;
+                    self.tree.sum(&mut self.builder, scratch, &inputs)?
+                }
             };
             // All lanes must finish reading slot zero before it can be
             // overwritten. With alternating slots the next tree provides
@@ -443,6 +501,7 @@ impl Emitter<'_> {
             }
         }
         if !stores.is_empty() {
+            let row = self.index(RowLayout::Row, 0, false);
             self.builder.when(
                 ScalarPredicate::IndexLt {
                     lhs: Expr::ThreadIdx(Dim::X),
@@ -450,7 +509,7 @@ impl Emitter<'_> {
                 },
                 |b| {
                     for (name, v) in stores {
-                        b.store(ScalarMemory::Global(name.into()), Expr::BlockIdx(Dim::X), v);
+                        b.store(ScalarMemory::Global(name.into()), row.clone(), v);
                     }
                     Ok(())
                 },

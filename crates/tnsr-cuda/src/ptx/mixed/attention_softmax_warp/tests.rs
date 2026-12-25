@@ -418,7 +418,8 @@ fn warp_row_physical_abi_and_inplace_score_read_before_write() -> Result<()> {
                 Expr::ThreadIdx(Dim::Y),
             )),
         },
-    );
+    )
+    .unwrap();
     let reads = b
         .stmts
         .iter()

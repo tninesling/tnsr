@@ -77,18 +77,6 @@ fn row() -> Expr {
 fn column(group: usize, part: usize) -> Expr {
     Expr::ThreadIdx(Dim::X) + Expr::Const((32 * group + 128 * part) as i64)
 }
-fn merge_and_broadcast(b: &mut ScalarBuilder, partial: [TileVar; 4], op: ReduceOp) -> TileVar {
-    let combine = if op == ReduceOp::Max {
-        ScalarBinaryOp::Max
-    } else {
-        ScalarBinaryOp::Arithmetic(BinaryOp::Add)
-    };
-    let a02 = b.value(ScalarExpr::binary(combine, partial[0], partial[2]));
-    let a13 = b.value(ScalarExpr::binary(combine, partial[1], partial[3]));
-    let combined = b.value(ScalarExpr::binary(combine, a02, a13));
-    let leader = b.warp_reduce(combined, op); // canonical descending shuffle, NOT butterfly
-    b.warp_broadcast_leader(leader) // explicit bitwise lane0/fullmask primitive
-}
 
 /// Each memory uses its declared physical dtype. Row expressions are row
 /// indices, not byte offsets. The caller must provide BF16 scores, an F32 mask,
@@ -110,8 +98,12 @@ pub(super) struct ForwardRowBindings {
 /// Emit one D64/S512 row per whole active warp, with canonical virtual128
 /// arithmetic. The caller owns shared publication/reuse barriers outside this
 /// function; every lane must execute each shuffle under the same warp control.
-pub(super) fn forward_row(b: &mut ScalarBuilder, bindings: ForwardRowBindings) {
-    let maximum = std::array::from_fn(|_| b.value(ScalarExpr::Constant(f32::NEG_INFINITY)));
+pub(super) fn forward_row(
+    b: &mut ScalarBuilder,
+    bindings: ForwardRowBindings,
+) -> anyhow::Result<()> {
+    let mut maximum: [TileVar; 4] =
+        std::array::from_fn(|_| b.value(ScalarExpr::Constant(f32::NEG_INFINITY)));
     let mut scores = Vec::with_capacity(16);
     for (group, &maximum_var) in maximum.iter().enumerate() {
         for part in 0..4 {
@@ -133,8 +125,8 @@ pub(super) fn forward_row(b: &mut ScalarBuilder, bindings: ForwardRowBindings) {
             scores.push(score);
         }
     }
-    let maximum = merge_and_broadcast(b, maximum, ReduceOp::Max);
-    let denominator = std::array::from_fn(|_| b.value(ScalarExpr::Constant(0.)));
+    let maximum = b.warp_merge(&mut maximum, ReduceOp::Max)?;
+    let mut denominator: [TileVar; 4] = std::array::from_fn(|_| b.value(ScalarExpr::Constant(0.)));
     let mut exponentials = Vec::with_capacity(16);
     for (index, score) in scores.into_iter().enumerate() {
         let shifted = b.value(arithmetic(BinaryOp::Sub, score, maximum));
@@ -146,7 +138,7 @@ pub(super) fn forward_row(b: &mut ScalarBuilder, bindings: ForwardRowBindings) {
         );
         exponentials.push(exp);
     }
-    let denominator = merge_and_broadcast(b, denominator, ReduceOp::Sum);
+    let denominator = b.warp_merge(&mut denominator, ReduceOp::Sum)?;
     for (index, exp) in exponentials.into_iter().enumerate() {
         let p = b.value(arithmetic(BinaryOp::Div, exp, denominator));
         let col = column(index / 4, index % 4);
@@ -164,6 +156,7 @@ pub(super) fn forward_row(b: &mut ScalarBuilder, bindings: ForwardRowBindings) {
             b.store(memory.clone(), row.clone() * COLUMNS + col, p);
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -187,7 +180,7 @@ pub(super) fn forward_ir(scale: f32) -> Result<TileIR> {
             narrowed_row: row,
             narrowed_checkpoint: None,
         },
-    );
+    )?;
     Ok(TileIR {
         kernel_name: "attention_softmax_warp512".into(),
         params: vec![
@@ -221,7 +214,7 @@ pub(super) fn forward_ir(scale: f32) -> Result<TileIR> {
 pub(super) fn backward_ir() -> Result<TileIR> {
     let mut b = ScalarBuilder::default();
     let row = row();
-    let dot = std::array::from_fn(|_| b.value(ScalarExpr::Constant(0.)));
+    let mut dot: [TileVar; 4] = std::array::from_fn(|_| b.value(ScalarExpr::Constant(0.)));
     let mut pairs = Vec::with_capacity(16);
     for (group, &dot_var) in dot.iter().enumerate() {
         for part in 0..4 {
@@ -235,7 +228,7 @@ pub(super) fn backward_ir() -> Result<TileIR> {
             pairs.push((p, g));
         }
     }
-    let dot = merge_and_broadcast(&mut b, dot, ReduceOp::Sum);
+    let dot = b.warp_merge(&mut dot, ReduceOp::Sum)?;
     for (index, (p, g)) in pairs.into_iter().enumerate() {
         let centered = b.value(arithmetic(BinaryOp::Sub, g, dot));
         let derivative = b.value(arithmetic(BinaryOp::Mul, p, centered));

@@ -8,11 +8,9 @@
 //! gradient/weight qualification gates still apply to this opt-in experiment.
 use super::*;
 use crate::tensor::{BinaryOp, ReduceOp, UnaryOp};
-use crate::tile::TileIR;
 #[cfg(test)]
-use crate::tile::{
-    Block, Dim, Expr, ScalarBinaryOp, ScalarExpr, ScalarMemory, ScalarPredicate, Stmt, TileVar,
-};
+use crate::tile::Stmt;
+use crate::tile::TileIR;
 use petgraph::Direction;
 use std::collections::HashSet;
 use tnsr_compiler::row::{

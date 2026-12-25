@@ -281,8 +281,7 @@ pub(super) fn ir_with_input_layout(
                 narrowed_row: row,
                 narrowed_checkpoint: Some((global("narrowed"), global_row)),
             },
-        );
-        Ok(())
+        )
     })?;
     // Each warp loaded all16 old scores before its inplace writes. Rows are
     // independent; this final CTA barrier publishes all P16 before PV readers.

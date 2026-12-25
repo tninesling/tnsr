@@ -6,6 +6,7 @@ mod extract;
 pub use extract::RowProgram;
 mod lower;
 mod search;
+pub use lower::warp::{WarpCandidate, WarpFeatures, WarpLoads};
 pub use lower::{Precision, RowKernel};
 pub use search::{RowCandidate, RowFeatures, RowMode, RowSearch, Scratch};
 

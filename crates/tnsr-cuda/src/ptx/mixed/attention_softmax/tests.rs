@@ -252,137 +252,7 @@ fn fused_probability_matches_baseline_nonfinites_replay_and_changed_feeds() {
     }
 }
 
-// A lockstep interpreter of the emitted IR; shared stores publish only at a
-// barrier. This exercises the actual schedule without a GPU or approximate exp.
-struct RowMachine {
-    row: usize,
-    registers: Vec<HashMap<TileVar, f32>>,
-    global: HashMap<String, Vec<f32>>,
-    shared: HashMap<(TileVar, usize), f32>,
-    pending: HashMap<(TileVar, usize), f32>,
-    reads: HashSet<(TileVar, usize)>,
-}
-impl RowMachine {
-    fn index(&self, e: &Expr, lane: usize) -> usize {
-        match e {
-            Expr::Const(n) => usize::try_from(*n).unwrap(),
-            Expr::ThreadIdx(Dim::X) => lane,
-            Expr::BlockIdx(Dim::X) => self.row,
-            Expr::Add(a, b) => self.index(a, lane) + self.index(b, lane),
-            Expr::Mul(a, b) => self.index(a, lane) * self.index(b, lane),
-            Expr::Mod(a, n) => self.index(a, lane) % n,
-            _ => panic!("unexpected index {e:?}"),
-        }
-    }
-    fn value(&self, e: &ScalarExpr, lane: usize) -> f32 {
-        match e {
-            ScalarExpr::Constant(v) => *v,
-            ScalarExpr::Var(v) => self.registers[lane][v],
-            ScalarExpr::Unary {
-                op: UnaryOp::Exp,
-                value,
-            } => self.value(value, lane).exp(),
-            ScalarExpr::Binary { op, lhs, rhs } => {
-                let (a, b) = (self.value(lhs, lane), self.value(rhs, lane));
-                match op {
-                    ScalarBinaryOp::Max => a.max(b),
-                    ScalarBinaryOp::AddRn => a + b,
-                    ScalarBinaryOp::SubRn => a - b,
-                    ScalarBinaryOp::DivRn => a / b,
-                    ScalarBinaryOp::MulRn => a * b,
-                    ScalarBinaryOp::Arithmetic(op) => match op {
-                        BinaryOp::Add => a + b,
-                        BinaryOp::Sub => a - b,
-                        BinaryOp::Mul => a * b,
-                        BinaryOp::Div => a / b,
-                    },
-                }
-            }
-            _ => panic!("unexpected expression {e:?}"),
-        }
-    }
-    fn block(&mut self, block: &Block, active: &[bool]) {
-        for stmt in &block.stmts {
-            if matches!(stmt, Stmt::AllocTile { .. }) {
-                continue;
-            }
-            if matches!(stmt, Stmt::Barrier) {
-                assert!(active.iter().all(|x| *x));
-                self.shared.extend(self.pending.drain());
-                self.reads.clear();
-                continue;
-            }
-            if let Stmt::If {
-                condition: ScalarPredicate::IndexLt { lhs, rhs },
-                body,
-            } = stmt
-            {
-                let enabled: Vec<_> = (0..active.len())
-                    .map(|l| active[l] && self.index(lhs, l) < self.index(rhs, l))
-                    .collect();
-                self.block(body, &enabled);
-                continue;
-            }
-            for (lane, &enabled) in active.iter().enumerate() {
-                if !enabled {
-                    continue;
-                }
-                match stmt {
-                    Stmt::SetScalar { dest, value } => {
-                        let v = self.value(value, lane);
-                        self.registers[lane].insert(*dest, v);
-                    }
-                    Stmt::LoadScalar {
-                        dest,
-                        source,
-                        index,
-                    } => {
-                        let i = self.index(index, lane);
-                        let v = match source {
-                            ScalarMemory::Global(name) => self.global[name][i],
-                            ScalarMemory::Shared(tile) => {
-                                let key = (*tile, i);
-                                assert!(
-                                    !self.pending.contains_key(&key),
-                                    "unpublished shared read"
-                                );
-                                self.reads.insert(key);
-                                self.shared[&key]
-                            }
-                        };
-                        self.registers[lane].insert(*dest, v);
-                    }
-                    Stmt::StoreScalar {
-                        target,
-                        index,
-                        value,
-                    } => {
-                        let i = self.index(index, lane);
-                        let mut v = self.registers[lane][value];
-                        match target {
-                            ScalarMemory::Shared(tile) => {
-                                let key = (*tile, i);
-                                assert!(i < active.len());
-                                assert!(
-                                    !self.reads.contains(&key),
-                                    "overwrite before all lanes retire"
-                                );
-                                assert!(self.pending.insert(key, v).is_none());
-                            }
-                            ScalarMemory::Global(name) => {
-                                if name == "narrowed" {
-                                    v = half::bf16::from_f32(v).to_f32();
-                                }
-                                self.global.get_mut(name).unwrap()[i] = v;
-                            }
-                        }
-                    }
-                    _ => panic!("unexpected statement {:?}", std::mem::discriminant(stmt)),
-                }
-            }
-        }
-    }
-}
+use crate::ptx::row_machine::RowMachine;
 fn reference_row(qk: &[f32], mask: &[f32], lanes: usize) -> Vec<f32> {
     let reduce = |values: &[f32], max: bool| -> f32 {
         let mut partials = vec![if max { f32::NEG_INFINITY } else { 0. }; lanes];
@@ -415,7 +285,7 @@ fn reference_row(qk: &[f32], mask: &[f32], lanes: usize) -> Vec<f32> {
 }
 #[test]
 fn emitted_row_ir_preserves_full_tree_and_nonfinite_ieee_arithmetic() {
-    check_rows(&row_ir(0.125).unwrap(), THREADS);
+    check_rows(&row_ir(0.125).unwrap(), THREADS, 0);
 }
 
 #[test]
@@ -439,7 +309,7 @@ fn row_discovery_softmax_candidates_match_each_tree_and_emit_ptx() -> Result<()>
     assert_eq!(candidates.len(), 15);
     for c in candidates {
         let f = c.features;
-        check_rows(&c.ir, f.lanes);
+        check_rows(&c.ir, f.lanes, 0);
         let mut tiles = TileGraph::from_kernels([c.ir])?;
         tiles.optimize_indices()?;
         let src = PtxGraph::from(tiles)
@@ -451,7 +321,41 @@ fn row_discovery_softmax_candidates_match_each_tree_and_emit_ptx() -> Result<()>
     Ok(())
 }
 
-fn check_rows(ir: &TileIR, lanes: usize) {
+#[test]
+fn row_discovery_warp_softmax_is_bit_exact() -> Result<()> {
+    use tnsr_compiler::row::{RowMode, RowSearch, WarpLoads};
+    let (graph, _, _) = fixture(COLUMNS, 64, true, true);
+    let region = recognize(&graph)
+        .into_iter()
+        .find(|r| r.scale.to_bits() == 0.125f32.to_bits())
+        .unwrap();
+    let candidates = with_kernel(&region.program, |kernel| {
+        kernel.discover_warps(
+            512,
+            RowMode::Streamed(&[DType::F32, DType::BF16]),
+            RowSearch::default(),
+            WarpLoads::Scalar,
+            |f| f.rows_per_block,
+        )
+    })?;
+    assert_eq!(candidates.len(), 4);
+    for c in candidates {
+        assert_eq!(c.ir.shared_mem_bytes, 0);
+        assert_eq!(c.grid.0 * c.block.1, 512);
+        check_rows(&c.ir, THREADS, c.features.rows_per_block);
+        let mut tiles = TileGraph::from_kernels([c.ir])?;
+        tiles.optimize_indices()?;
+        let source = PtxGraph::from(tiles)
+            .with_target(PtxTarget::sm80())
+            .to_ptx();
+        assert_eq!(source.matches("shfl.sync.idx").count(), 2);
+        assert_eq!(source.matches("shfl.sync.down").count(), 10);
+        assert!(!source.contains("bar.sync"));
+    }
+    Ok(())
+}
+
+fn check_rows(ir: &TileIR, lanes: usize, warps: usize) {
     for (row, case) in [
         (0, 0),
         (127, 0),
@@ -481,20 +385,14 @@ fn check_rows(ir: &TileIR, lanes: usize) {
             &mask[row * COLUMNS..(row + 1) * COLUMNS],
             lanes,
         );
-        let mut machine = RowMachine {
-            row,
-            registers: vec![HashMap::new(); lanes],
-            global: HashMap::from([
-                ("qk".into(), qk),
-                ("mask".into(), mask),
-                ("probability".into(), vec![f32::NAN; len]),
-                ("narrowed".into(), vec![f32::NAN; len]),
-            ]),
-            shared: HashMap::new(),
-            reads: HashSet::new(),
-            pending: HashMap::new(),
-        };
-        machine.block(&ir.body, &vec![true; lanes]);
+        let mut machine = RowMachine::new(row, lanes, warps);
+        machine.global = HashMap::from([
+            ("qk".into(), qk),
+            ("mask".into(), mask),
+            ("probability".into(), vec![f32::NAN; len]),
+            ("narrowed".into(), vec![f32::NAN; len]),
+        ]);
+        machine.run(ir);
         for (name, narrowed) in [("probability", false), ("narrowed", true)] {
             for (i, &v) in expected.iter().enumerate() {
                 let actual = machine.global[name][row * COLUMNS + i];

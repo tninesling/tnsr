@@ -143,7 +143,7 @@ impl ScalarBuilder {
         self.set(var, value);
         var
     }
-    // These two operations share Tile statements with the register builder
+    // These operations share Tile statements with the register builder
     // and require a declared destination, unlike SetScalar.
     fn register(&mut self) -> TileVar {
         let var = self.var();
@@ -156,6 +156,18 @@ impl ScalarBuilder {
             cols: 1,
         });
         var
+    }
+
+    /// Caller proves 16-byte base alignment and a complete F32 group.
+    pub fn load_f32x4(&mut self, param: &str, group_index: Expr, extent: usize) -> [TileVar; 4] {
+        let dests = std::array::from_fn(|_| self.register());
+        self.stmts.push(Stmt::LoadGlobalF32x4 {
+            dests,
+            param: param.into(),
+            group_index,
+            extent,
+        });
+        dests
     }
 
     pub fn gt(&mut self, a: TileVar, b: TileVar) -> TileVar {
@@ -294,6 +306,27 @@ impl ScalarBuilder {
             .push(super::Stmt::WarpBroadcastLeader { dest, src });
         dest
     }
+    /// Fold a power of two logical groups onto one full physical warp.
+    /// Each lane owns partials for logical lanes x + 32*g in group order.
+    /// Preserve the descending tree and broadcast only the leader's bits.
+    pub fn warp_merge(&mut self, groups: &mut [TileVar], op: ReduceOp) -> anyhow::Result<TileVar> {
+        anyhow::ensure!(groups.len().is_power_of_two(), "invalid warp group count");
+        let combine = match op {
+            ReduceOp::Sum => ScalarBinaryOp::Arithmetic(BinaryOp::Add),
+            ReduceOp::Max => ScalarBinaryOp::Max,
+            ReduceOp::Mean => anyhow::bail!("divide after merging warp sums"),
+        };
+        let mut active = groups.len();
+        while active > 1 {
+            active /= 2;
+            for i in 0..active {
+                groups[i] = self.value(ScalarExpr::binary(combine, groups[i], groups[i + active]));
+            }
+        }
+        let leader = self.warp_reduce(groups[0], op);
+        Ok(self.warp_broadcast_leader(leader))
+    }
+
     pub fn warp_reduce(&mut self, src: TileVar, op: ReduceOp) -> TileVar {
         let dest = self.var();
         self.stmts.push(super::Stmt::WarpReduce {

@@ -165,12 +165,34 @@ FP32 dots. Changing prompt chunk boundaries can therefore change logits.
 A CPU test interprets the optimized staging loops and checks the result
 against independently decoded, BF16-rounded weights and inputs. For SM 8.9,
 ptxas 12.9 reported 56 registers per thread, 36 KiB of shared memory per
-block and no spills for each of the 14 new variants. Device execution,
-numerical drift on Qwen and throughput still need verification.
+block and no spills for each of the 14 new variants. The rounded
+projection test passed on the RTX 4080.
 
-Once the GPU is idle, run the [device checks](local-model-qualification.md#device-checks)
+The [paired runs](benchmarks/qwen/prefill) used the same pinned GGUF
+and traces as above. Every FP32 run reproduced the archived first-step
+logit hash. BF16 reproduced all 16 greedy tokens in every run. The
+logits changed as expected. Drift below compares the first measured
+prompt's final logits over 151,665 unpadded vocabulary entries.
+
+| Prompt tokens | Trials per mode | FP32 prompt tok/s | BF16 prompt tok/s | Speedup | Max abs | RMSE | KL (nats) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 32 | 3 | 153.7 | 463.7 | 3.02× | 0.04033 | 0.00636 | 5.82e-07 |
+| 512 | 3 | 150.6 | 438.5 | 2.91× | 0.02846 | 0.00576 | 6.55e-08 |
+| 8,192 | 1 | 109.2 | 208.3 | 1.91× | 0.03979 | 0.00623 | 4.49e-08 |
+
+The shorter traces report medians. At 512 tokens median time to first
+token fell from 3.40 s to 1.17 s and decode stayed near 56 tokens/s.
+The 8,192-token pair is a single long-context check. Each pair ran FP32
+first, so GPU clocks and trial order can affect these timings. The three
+prompts share a suffix and do not measure general generation quality.
+
+To reproduce, run the [device checks](local-model-qualification.md#device-checks)
 including the rounded projection test. Then use the same pinned
 `TNSR_QWEN_GGUF` and adjacent tokenizer from the workspace root.
+The commands below use three trials at every length to match the
+archived trial counts. For the single 8,192-token check above, both
+modes used `--trials 1` and we compared hashes and token IDs directly
+with the first archived trial.
 
 ```sh
 cargo build --release --locked -p tnsr-hf --features cuda --example bench_qwen

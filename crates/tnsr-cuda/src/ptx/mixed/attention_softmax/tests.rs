@@ -858,3 +858,55 @@ fn fused_batch_head_mask_replication_matches_baseline() {
         }
     }
 }
+
+/// Complete sm80 PTX for the S512 block kernels at 10c9a1c. Reproduce by
+/// applying this test to that revision and running it with --nocapture.
+#[test]
+fn softmax_pre_refactor_ptx() {
+    use crate::tile::graph::TileRegionKernel;
+    use DType::{BF16, F32};
+
+    fn check(ir: crate::tile::TileIR, params: &[(&str, DType)]) -> [u64; 2] {
+        assert_eq!(ir.shared_mem_bytes, 512);
+        assert_eq!(ir.params.len(), params.len());
+        for (i, (actual, &(name, dtype))) in ir.params.iter().zip(params).enumerate() {
+            assert_eq!(actual.name, name);
+            assert_eq!(actual.dtype, dtype);
+            assert_eq!(actual.is_input, i < 2);
+        }
+        [false, true].map(|optimize| {
+            let mut tiles = TileGraph::from_graph(&TensorGraph::<f32>::new());
+            tiles.region_kernels.push(TileRegionKernel {
+                region_id: 0,
+                ir: ir.clone(),
+            });
+            if optimize {
+                tiles.optimize_indices().unwrap();
+            }
+            let ptx = PtxGraph::from(tiles)
+                .with_target(PtxTarget::sm80())
+                .to_ptx();
+            // FNV-1a over all bytes, independent of Rust's default hasher.
+            ptx.bytes().fold(0xcbf29ce484222325, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+            })
+        })
+    }
+
+    let forward = check(
+        row_ir(0.125).unwrap(),
+        &[
+            ("qk", BF16),
+            ("mask", F32),
+            ("probability", F32),
+            ("narrowed", BF16),
+        ],
+    );
+    let backward = check(
+        super::super::attention_softmax_backward::row_ir().unwrap(),
+        &[("probability", F32), ("incoming", BF16), ("narrowed", BF16)],
+    );
+    println!("Raw and optimized PTX: forward {forward:#018x?}, backward {backward:#018x?}");
+    assert_eq!(forward, [0xd1fcf3f3f43ac226, 0x5a5e4a7bb004580f]);
+    assert_eq!(backward, [0x6ad4bba9e10a0c82, 0x0a395a6cf8f1bff2]);
+}

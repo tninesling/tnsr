@@ -4,7 +4,7 @@ use anyhow::anyhow;
 use super::builder::TileIRBuilder;
 use super::ir::{
     Conv2dGeometry, DType, Dim, Expr, MatMulLayout, MatMulPlan, MatrixLayout, MaxPool2dGeometry,
-    ReduceOp, TileDType, TileIR, TileVar,
+    TileDType, TileIR, TileVar,
 };
 use super::matmul_schedule::{MatMulCapabilities, MatMulPrecision, MatMulSchedule};
 use super::region::input_coordinate_index;
@@ -1482,15 +1482,10 @@ impl TileGraph {
         // Don't load here - ReduceAxis will load directly from global memory
         // Each thread handles one output element
 
-        let tile_op = match op {
-            tensor::ReduceOp::Sum => ReduceOp::Sum,
-            tensor::ReduceOp::Max => ReduceOp::Max,
-            tensor::ReduceOp::Mean => ReduceOp::Mean,
-        };
         builder.reduce_axis(
             tile_out,
             tile_in,
-            tile_op,
+            op,
             axis,
             input_shape,
             output_shape.to_vec(),

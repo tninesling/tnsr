@@ -1730,128 +1730,14 @@ fn lower_stmt<'a>(func: &mut Function<'a>, ctx: &mut LoweringContext<'a>, stmt: 
         }
         Stmt::ReduceAxis {
             dest,
-            src: _,
             op,
             axis,
             input_shape,
             output_shape,
+            ..
         } => {
-            // Each thread computes one output element by reducing along the specified axis
-            // Example: input shape [2, 3], axis=1, output shape [2, 1]
-            //   Thread 0 computes output[0] = reduce(input[0, :])
-            //   Thread 1 computes output[1] = reduce(input[1, :])
-
-            let dest_reg = ctx.get_or_alloc_reg(func, *dest);
-
-            // Get parameter pointers for direct access
-            let src_ptr = ctx
-                .param_ptrs
-                .get("input")
-                .expect("Input parameter not found")
-                .clone();
-            let dtype = *ctx
-                .param_dtypes
-                .get("input")
-                .expect("Input parameter dtype not found");
-            let input_strides = contiguous_strides(input_shape);
-            let output_strides = contiguous_strides(output_shape);
-            let tid = global_linear_tid(func);
-            let base_offset = func.add_u64_register();
-            func.add_inst(Inst::mov_u64(base_offset.clone(), Operand::imm_u64(0)));
-            for dimension in 0..output_shape.len() {
-                if dimension == *axis {
-                    continue;
-                }
-                let coordinate = decode_coordinate(
-                    func,
-                    tid.clone(),
-                    output_strides[dimension],
-                    output_shape[dimension],
-                );
-                let contribution = func.add_u64_register();
-                func.add_inst(Inst::mul_u64(
-                    contribution.clone(),
-                    coordinate,
-                    Operand::imm_u64(input_strides[dimension] as u64),
-                ));
-                func.add_inst(Inst::add_u64(
-                    base_offset.clone(),
-                    base_offset.clone(),
-                    contribution,
-                ));
-            }
-
-            // Initialize accumulator based on reduce operation
-            let accumulator = func.add_f32_register();
-            match op {
-                crate::tile::ReduceOp::Sum | crate::tile::ReduceOp::Mean => {
-                    func.add_inst(Inst::mov_f32(accumulator.clone(), Operand::imm_f32(0.0)));
-                }
-                crate::tile::ReduceOp::Max => {
-                    func.add_inst(Inst::mov_f32(
-                        accumulator.clone(),
-                        Operand::imm_f32(f32::NEG_INFINITY),
-                    ));
-                }
-            }
-
-            // Calculate the size of the reduction axis
-            let reduce_size = input_shape[*axis];
-
-            // Loop over the reduction axis
-            for k in 0..reduce_size {
-                let input_offset = func.add_u64_register();
-                let k_contribution = func.add_u64_register();
-                func.add_inst(Inst::mul_u64(
-                    k_contribution.clone(),
-                    Operand::imm_u64(k as u64),
-                    Operand::imm_u64(input_strides[*axis] as u64),
-                ));
-                func.add_inst(Inst::add_u64(
-                    input_offset.clone(),
-                    base_offset.clone(),
-                    k_contribution,
-                ));
-
-                // Convert element offset to byte offset
-                let byte_offset = func.add_u64_register();
-                func.add_inst(Inst::mul_u64(
-                    byte_offset.clone(),
-                    input_offset,
-                    Operand::imm_u64(dtype.size_bytes() as u64),
-                ));
-
-                // Load input element
-                let addr = func.add_u64_register();
-                func.add_inst(Inst::add_u64(addr.clone(), src_ptr.clone(), byte_offset));
-
-                let value = func.add_f32_register();
-                load_global_as_f32(func, dtype, value.clone(), addr);
-
-                // Accumulate based on operation
-                match op {
-                    crate::tile::ReduceOp::Sum | crate::tile::ReduceOp::Mean => {
-                        let new_acc = func.add_f32_register();
-                        func.add_inst(Inst::add_f32(new_acc.clone(), accumulator.clone(), value));
-                        func.add_inst(Inst::mov_f32(accumulator.clone(), new_acc));
-                    }
-                    crate::tile::ReduceOp::Max => {
-                        let new_acc = func.add_f32_register();
-                        func.add_inst(Inst::max_f32(new_acc.clone(), accumulator.clone(), value));
-                        func.add_inst(Inst::mov_f32(accumulator.clone(), new_acc));
-                    }
-                }
-            }
-
-            // For Mean operation, divide by the reduction size
-            if matches!(op, crate::tile::ReduceOp::Mean) {
-                let divisor = Operand::imm_f32(reduce_size as f32);
-                let result = func.add_f32_register();
-                func.add_inst(Inst::div_f32(result.clone(), accumulator, divisor));
-                func.add_inst(Inst::mov_f32(dest_reg, result));
-            } else {
-                func.add_inst(Inst::mov_f32(dest_reg, accumulator));
-            }
+            let dest = ctx.get_or_alloc_reg(func, *dest);
+            reduction::lower_axis(func, ctx, dest, *op, *axis, input_shape, output_shape);
         }
         Stmt::LoadByte { .. }
         | Stmt::LoadBits { .. }

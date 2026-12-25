@@ -92,7 +92,9 @@ impl RotaryDecoderConfig {
         Ok(order)
     }
 
-    fn specs(self, kv_heads: usize) -> Result<Vec<(String, Shape)>> {
+    /// Native physical tensor names and shapes. Repeated logical layers share
+    /// one parameter set and the output head shares the token embedding.
+    pub fn parameter_shapes(self, kv_heads: usize) -> Result<Vec<(String, Shape)>> {
         self.effective_layers()?;
         let w = self.width;
         ensure!(
@@ -149,7 +151,7 @@ impl RotaryDecoderConfig {
 
     /// Parameter count with a compact packed key/value projection.
     pub fn parameter_count_with_kv_heads(self, kv_heads: usize) -> Result<usize> {
-        self.specs(kv_heads)?
+        self.parameter_shapes(kv_heads)?
             .iter()
             .try_fold(0usize, |sum, (_, shape)| {
                 let size = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d))?;
@@ -179,7 +181,7 @@ impl RotaryDecoder {
             .context("parameter byte count overflow")?;
         let mut rng = StdRng::seed_from_u64(seed);
         let mut parameters = NamedParameters::default();
-        for (name, shape) in config.specs(kv_heads)? {
+        for (name, shape) in config.parameter_shapes(kv_heads)? {
             let values = if shape.len() == 1 {
                 vec![1.; shape[0]]
             } else {
@@ -212,7 +214,7 @@ impl RotaryDecoder {
         kv_heads: usize,
         parameters: NamedParameters,
     ) -> Result<Self> {
-        let specs = config.specs(kv_heads)?;
+        let specs = config.parameter_shapes(kv_heads)?;
         ensure!(
             specs.len() == parameters.iter().count(),
             "unexpected number of decoder tensors"

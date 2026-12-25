@@ -5,6 +5,8 @@
 //! [Decoder::new] retains the full causal history. [Decoder::with_windows]
 //! selects a recent suffix per logical depth. [Decoder::from_grouped_parameters]
 //! supports compact key/value projections for grouped-query checkpoints.
+//! [Decoder::from_matrices_with_windows] applies the same attention policy
+//! to externally encoded matrices.
 //!
 //! Use [TokenSession] when code only needs last-position logits for one
 //! request. [GptSession] adapts a learned-position GPT, and [Decoder]
@@ -124,14 +126,47 @@ impl Layer {
     }
 }
 
+fn global_windows(config: RotaryDecoderConfig) -> Result<Vec<Option<usize>>> {
+    let depth = config.effective_layers()?;
+    let mut windows = Vec::new();
+    windows.try_reserve_exact(depth)?;
+    windows.resize(depth, None);
+    Ok(windows)
+}
+
+struct AttentionPlan {
+    kv_width: usize,
+    steps: Vec<(usize, KvCache)>,
+}
+
+impl AttentionPlan {
+    fn new(
+        config: RotaryDecoderConfig,
+        kv_heads: usize,
+        windows: &[Option<usize>],
+    ) -> Result<Self> {
+        config.parameter_count_with_kv_heads(kv_heads)?;
+        ensure!(
+            windows.len() == config.effective_layers()? && !windows.contains(&Some(0)),
+            "expected one nonzero window or None per logical layer"
+        );
+        let kv_width = (config.width / config.heads) * kv_heads;
+        let mut steps = Vec::new();
+        steps.try_reserve_exact(windows.len())?;
+        for (index, &window) in config.layer_order()?.into_iter().zip(windows) {
+            let limit = window
+                .unwrap_or(config.max_sequence)
+                .min(config.max_sequence);
+            steps.push((index, KvCache::new(kv_width, limit)));
+        }
+        Ok(Self { kv_width, steps })
+    }
+}
+
 impl Decoder {
     /// Pack a full causal decoder for cached CPU inference.
     pub fn new(model: &RotaryDecoder) -> Result<Self> {
-        let depth = model.config().effective_layers()?;
-        let mut windows = Vec::new();
-        windows.try_reserve_exact(depth)?;
-        windows.resize(depth, None);
-        Self::with_windows(model, &windows)
+        Self::with_windows(model, &global_windows(model.config())?)
     }
 
     /// One window per logical layer, including repeated passes. None attends
@@ -165,17 +200,12 @@ impl Decoder {
         output: Option<&[f32]>,
         biases: Option<&[Vec<f32>]>,
     ) -> Result<Self> {
-        config.parameter_count_with_kv_heads(kv_heads)?;
-        ensure!(
-            windows.len() == config.effective_layers()? && !windows.contains(&Some(0)),
-            "expected one nonzero window or None per logical layer"
-        );
+        let AttentionPlan { kv_width, steps } = AttentionPlan::new(config, kv_heads, windows)?;
         ensure!(
             params.iter().count() == 2 + 7 * config.layers,
             "unexpected decoder parameters"
         );
         let w = config.width;
-        let kv_width = (w / config.heads) * kv_heads;
         if let Some(biases) = biases {
             ensure!(
                 biases.len() == config.layers
@@ -190,14 +220,6 @@ impl Decoder {
                 output.len() == config.vocab * w && output.iter().all(|x| x.is_finite()),
                 "invalid output projection"
             );
-        }
-        let mut steps = Vec::new();
-        steps.try_reserve_exact(windows.len())?;
-        for (index, &window) in config.layer_order()?.into_iter().zip(windows) {
-            let limit = window
-                .unwrap_or(config.max_sequence)
-                .min(config.max_sequence);
-            steps.push((index, KvCache::new(kv_width, limit)));
         }
         let hidden = config.hidden;
         let embeddings = params.get("token.weight", &[config.vocab, w])?.values()?;

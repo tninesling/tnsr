@@ -168,7 +168,7 @@ cargo build --release --example rotary_decoder_probe --features cuda,fusion
 python3 integrations/transformer_bench/compare_rotary.py --plan-only --model 32m
 ```
 
-Run the ignored tests when the GPU is free. They check native conversion,
+Run the ignored tests on an SM89 or newer GPU. They check native conversion,
 calibration, projection numerics, training gradients, CUDA graph replay,
 forward-only validation and cold restart with dense and packed Adam moments.
 
@@ -178,7 +178,7 @@ cargo test -p tnsr-cuda --features cuda,fusion --lib -- \
 tool=integrations/transformer_bench/compare_rotary.py
 python3 "$tool" --gpu --model 32m > target/adamw-32m.json
 python3 "$tool" --gpu --model 32m --accumulations 4 --fp8-weight-cache > target/cache-32m.json
-python3 "$tool" --gpu --model 126m > target/adamw-126m.json
+python3 "$tool" --gpu --model 126m --accumulations 4 --fp8-weight-cache > target/cache-126m.json
 ```
 
 The driver discards two warmup steps from timing medians by default.
@@ -192,3 +192,42 @@ gradient norms with the same shape, seed and optimizer settings. For a
 real-data pilot, add `--native-fp8` to `rust_agent train` and use separate
 fresh output directories for the BF16 and FP8 runs. Compare validation
 loss at equal supervised-token counts before changing defaults.
+
+### RTX 4080 results
+
+The device checks passed for dense, packed and cached fused cold restarts.
+Direct CUDA and graph replay gave equal losses and gradients with both
+versions of the weights. A few BF16 gradients differed from the serial
+CPU reference by one BF16 step. The test checks each value and limits
+relative L2 error per gradient tensor to 0.0005 for BF16 and 0.0001 for FP32.
+
+The [32M](benchmarks/rotary-adamw-32m.json) and
+[126M](benchmarks/rotary-adamw-126m.json) runs used four accumulations
+of 128 positions per update on synthetic data. The table shows median
+tokens/s over the last eight of ten steps and peak used pool memory in MiB.
+The pool excludes memory outside the allocator. CPU build and test work
+overlapped some runs, so small timing differences are inconclusive.
+
+| Projection | AdamW | 32M tok/s | 32M MiB | 126M tok/s | 126M MiB |
+|---|---|---:|---:|---:|---:|
+| BF16 | Dense | 20,727 | 1,060 | 6,958 | 3,837 |
+| BF16 | Packed | 19,545 | 818 | 6,278 | 2,597 |
+| BF16 | Fused packed | 21,945 | 690 | 7,260 | 2,405 |
+| FP8 | Dense | 18,415 | 1,081 | 6,312 | 3,925 |
+| FP8 | Packed | 18,753 | 839 | 5,769 | 2,685 |
+| FP8 | Fused packed | 20,112 | 711 | 6,514 | 2,493 |
+| Cached FP8 | Dense | 19,677 | 1,126 | 7,045 | 4,093 |
+| Cached FP8 | Packed | 18,472 | 883 | 6,349 | 2,852 |
+| Cached FP8 | Fused packed | 20,212 | 755 | 7,256 | 2,660 |
+
+Caching preserved all printed losses and gradient norms and removed
+615 launches per update at 32M and 1,215 at 126M. At 126M it raised
+fused throughput by 11.4% at a cost of 167 MiB. BF16 with fused packed
+AdamW had the smallest peak pool use at both sizes.
+
+Fused and staged updates use [different division modes](resident-training.md#fused-packed-adamw-on-cuda).
+At 126M, the largest absolute loss difference between those modes was
+0.00269 with BF16 and 0.08488 with FP8. The largest FP8 gradient norm
+difference was 12.1504. All runs reduced training loss. These short runs
+do not establish validation quality or justify switching optimizer modes
+during a restart.

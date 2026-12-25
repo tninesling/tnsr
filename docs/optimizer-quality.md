@@ -82,6 +82,6 @@ lower mean validation loss here.
 
 These are short synthetic runs with two initialization seeds and a shared
 evaluation set. They exercise convergence and numerical stability on CPU.
-Training on a real corpus with independent validation data, execution of the
-fused CUDA update, throughput and peak device memory each require separate
-verification.
+The [RTX 4080 comparison](fp8-training.md#rtx-4080-results) measures fused
+CUDA updates, throughput and peak allocator use. A real corpus with
+independent validation data is still needed to assess model quality.

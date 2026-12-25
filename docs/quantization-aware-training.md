@@ -96,8 +96,9 @@ The CPU reference materializes rounded FP32 weights and uses FP32 Adam
 state by default. Packed Adam expands 256 moment pairs at a time for FP32
 arithmetic. It stages new weights and packed state for the entire update,
 so peak memory also includes these buffers, gradients and activations.
-The `tnsr-hf qat` command runs on CPU. CUDA graph execution is experimental
-and awaits device verification.
+The `tnsr-hf qat` command runs on CPU. CUDA graph execution remains experimental.
+On an RTX 4080, the CUDA fake-quantization tests passed for changed
+master weights, straight-through gradients and decoder loss and gradients.
 
 ## Step-149 CPU smoke test
 
@@ -209,8 +210,7 @@ cargo test --locked -p tnsr-cuda-kernels --lib quantization
 cargo test --locked -p tnsr-cuda --features cuda --lib -- fake_quantize_offline scalar_rounding
 ```
 
-Once a CUDA device is available, run the two explicitly ignored device
-tests. They compare both formats against CPU output, exercise BF16 casts,
+Run the two ignored tests on a CUDA device. They compare both formats against CPU output, exercise BF16 casts,
 change master weights across replay, and compare decoder loss and parameter
 gradients to the CPU reference.
 

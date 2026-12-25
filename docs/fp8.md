@@ -105,7 +105,7 @@ tests also check the generated instructions without an assembler.
 TNSR_PTXAS=/usr/local/cuda/bin/ptxas cargo test -p tnsr-cuda --features cuda,fusion --lib fp8
 ```
 
-When an SM89+ GPU is free, run the hardware parity tests first.
+Run the hardware parity tests on an SM89 or newer GPU.
 They cover partial words, repeated calibration, forward and backward
 graph execution, mixed-format matrix products with partial tiles, and
 resident training restart parity.
@@ -120,5 +120,4 @@ the median CUDA event duration per call for nine batches of 50 calls.
 The three columns cover resident packed inputs, fixed-scale activation
 packing plus projection, and dynamic calibration plus packing plus
 projection. Allocation, compilation, transfers and validation are excluded.
-These are isolated projection timings. End-to-end throughput and training
-quality require separate measurements.
+For end-to-end throughput see the [RTX 4080 training results](fp8-training.md#rtx-4080-results).

@@ -5,6 +5,10 @@ JSON, and small audit/provenance manifests. The current training comparison is
 summarized in [transformer-training-scorecard.json](transformer-training-scorecard.json)
 and explained in [the parity report](../transformer-training-parity.md).
 
+The [FP8 and 8-bit AdamW comparison](../fp8-training.md#rtx-4080-results)
+includes [32M](rotary-adamw-32m.json) and [126M](rotary-adamw-126m.json)
+step traces with and without FP8 weight caching.
+
 For inference, see the [Qwen CUDA and llama.cpp trials](../qwen-throughput.md),
 [native Rust LM quantization](../native-quantization.md),
 [CPU quantization-aware training and restart checks](../quantization-aware-training.md),

@@ -221,6 +221,8 @@ fn native_fp8_graph_forward_gradients_and_replay_match_cpu() -> Result<()> {
     for bf16 in [false, true] {
         let (x, w) = matrices();
         let (graph, loss) = train(&x, &w, bf16);
+        let original = w.values()?;
+        let mut direct = Vec::new();
         for replay in [false, true] {
             let mut gpu = MixedExecutor::new_with_options(
                 &graph,
@@ -231,8 +233,8 @@ fn native_fp8_graph_forward_gradients_and_replay_match_cpu() -> Result<()> {
                     ..Default::default()
                 },
             )?;
-            for factor in [1., -0.5] {
-                w.set_values(w.values()?.into_iter().map(|v| v * factor).collect())?;
+            for (pass, factor) in [1., -0.5].into_iter().enumerate() {
+                w.set_values(original.iter().map(|v| v * factor).collect())?;
                 let mut cpu = SimpleExecutor::new();
                 tnsr_compiler::fp8::execute(&mut cpu, &graph, HashMap::new())?;
                 gpu.upload(HashMap::new())?;
@@ -241,11 +243,35 @@ fn native_fp8_graph_forward_gradients_and_replay_match_cpu() -> Result<()> {
                 let expected = cpu.get_value(loss).unwrap()[0];
                 assert!((actual - expected).abs() < 1e-5 * (1. + expected.abs()));
                 let grad = gpu.gradients(&graph)?;
+                // Compare the same two parameter versions with and without graph capture.
+                let observed = (actual.to_bits(), grad.clone());
+                if replay {
+                    assert!(direct[pass] == observed, "CUDA replay changed pass {pass}");
+                } else {
+                    direct.push(observed);
+                }
                 for (id, values) in cpu.get_gradients(&graph) {
                     assert_eq!(grad[&id].len(), values.len());
+                    let mut error = 0.;
+                    let mut reference = 0.;
                     for (&a, b) in grad[&id].iter().zip(values) {
-                        assert!((a - b).abs() <= 1e-6 + 1e-4 * b.abs(), "{a} vs {b}");
+                        assert!(a.is_finite() && b.is_finite());
+                        // MMA and serial accumulation can straddle a BF16 rounding midpoint.
+                        let adjacent = bf16
+                            && (a.to_bits() | b.to_bits()) & 0xffff == 0
+                            && a.to_bits().abs_diff(b.to_bits()) == 1 << 16;
+                        assert!(
+                            adjacent || (a - b).abs() <= 1e-6 + 1e-4 * b.abs(),
+                            "{a} vs {b}"
+                        );
+                        error += f64::from(a - b).powi(2);
+                        reference += f64::from(b).powi(2);
                     }
+                    let bound = if bf16 { 5e-4 } else { 1e-4 };
+                    assert!(
+                        error.sqrt() <= bound * reference.sqrt(),
+                        "excess gradient error for {id:?}"
+                    );
                 }
             }
         }

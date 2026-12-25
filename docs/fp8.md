@@ -3,8 +3,9 @@
 Use `tnsr::fp8` for a packed CPU tensor, a reference linear operation and
 per-tensor calibration. Use `TensorExpr::fake_quantize_fp8` to train with
 FP8 rounding. For a device-resident projection, opt into
-`tnsr::ptx::fp8` with the `cuda` feature. Ordinary matmuls, decoder training,
-GGUF export and checkpoint formats keep their existing behavior.
+`tnsr::ptx::fp8` with the `cuda` feature. See [native FP8 training](fp8-training.md) to opt into FP8 forward and
+backward products in the mixed trainer. Ordinary matmuls, GGUF export
+and default decoder training keep their existing behavior.
 
 ## Rounding and training
 
@@ -104,9 +105,10 @@ tests also check the generated instructions without an assembler.
 TNSR_PTXAS=/usr/local/cuda/bin/ptxas cargo test -p tnsr-cuda --features cuda,fusion --lib fp8
 ```
 
-When an SM89+ GPU is free, run the four hardware parity tests first.
+When an SM89+ GPU is free, run the hardware parity tests first.
 They cover partial words, repeated calibration, forward and backward
-graph execution, and mixed-format matrix products with partial tiles.
+graph execution, mixed-format matrix products with partial tiles, and
+resident training restart parity.
 
 ```sh
 cargo test -p tnsr-cuda --features cuda,fusion --lib fp8 -- --ignored --test-threads=1

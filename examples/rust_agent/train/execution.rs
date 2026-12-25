@@ -78,6 +78,7 @@ impl Plans {
                 );
             }
             let mixed = MixedOptions {
+                native_fp8: options.native_fp8,
                 streaming_attention_layers: model.config().effective_layers()?,
                 swiglu_pair_fusion: true,
                 incremental_allocation_reuse: true,
@@ -89,6 +90,9 @@ impl Plans {
             } else {
                 adam.mixed_executor_with_options(&graph, MatMulPrecision::Tf32x3, mixed)?
             };
+            if options.native_fp8 {
+                eprintln!("sequence={s} native_fp8={:?}", exec.info().fp8);
+            }
             plans.insert(
                 s,
                 Plan {

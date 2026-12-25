@@ -36,6 +36,9 @@ struct Args {
     /// Store both current and staged optimizer moments in 8-bit blocks.
     #[arg(long)]
     packed_moments: bool,
+    /// Opt into dynamic FP8 matrix products in the forward and backward passes.
+    #[arg(long)]
+    native_fp8: bool,
     /// Check graph patterns on CPU. Never acquire a CUDA context.
     #[arg(long)]
     plan_only: bool,
@@ -119,6 +122,7 @@ fn main() -> Result<()> {
         );
     }
     let options = MixedOptions {
+        native_fp8: args.native_fp8,
         swiglu_pair_fusion: fused,
         streaming_attention_layers: if streaming { depth } else { 0 },
         incremental_allocation_reuse: true,
@@ -180,8 +184,19 @@ fn main() -> Result<()> {
         } else {
             Vec::new()
         };
-        let estimate =
+        let mut estimate =
             TrainingFootprint::estimate(&graph, parameters, &groups, &ids, args.packed_moments)?;
+        if args.native_fp8 {
+            let (info, bytes) = tnsr::ptx::mixed::estimate_fp8_training(&graph, false)?;
+            estimate.scratch_bytes = estimate
+                .scratch_bytes
+                .checked_add(bytes)
+                .context("FP8 training scratch overflow")?;
+            println!(
+                "native_fp8={} fp8_scratch_bytes={bytes}",
+                serde_json::to_string(&info)?
+            );
+        }
         println!(
             "microbatch_rows={batch} estimated_bytes={} logical_plan={}",
             estimate.total_bytes()?,
@@ -218,6 +233,9 @@ fn main() -> Result<()> {
     let mut executor =
         adam.mixed_executor_with_options(&graph, MatMulPrecision::Tf32x3, options)?;
     executor.synchronize()?;
+    if args.native_fp8 {
+        println!("native_fp8={:?}", executor.info().fp8);
+    }
     ensure!(
         !fused
             || (executor.info().swiglu_pair_backward_regions == depth

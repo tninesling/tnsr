@@ -13,6 +13,9 @@ enum Optimizer {
 
 #[derive(clap::Args, Clone, Copy, Default)]
 pub(super) struct ExecutionOptions {
+    /// Use dynamic E4M3 projections and E5M2 adjoints on SM89+.
+    #[arg(long)]
+    pub(super) native_fp8: bool,
     /// Collect scalar losses on device until the end of an update or validation group.
     #[arg(long)]
     pub(super) defer_loss_readback: bool,
@@ -121,6 +124,9 @@ impl Settings {
         // A different grouping can change floating-point reduction order.
         // Forward-only validation can split a mixed F32 fusion region during lowering.
         // Lock the lowering policy on resume. Readback timing alone is interchangeable.
+        if self.execution.native_fp8 {
+            meta["native_fp8"] = json!("dynamic_e4m3_e5m2_v1");
+        }
         if self.execution.forward_only_validation {
             meta["forward_only_validation"] = json!(true);
         }
@@ -225,6 +231,18 @@ mod tests {
     fn parse(args: &[&str]) -> Result<Settings> {
         let cli = Command::try_parse_from(["train"].into_iter().chain(args.iter().copied()))?;
         cli.args.settings(cli.activation)
+    }
+
+    #[test]
+    fn native_fp8_is_an_explicit_restart_contract() -> Result<()> {
+        let enabled = parse(&["--native-fp8", "--forward-only-validation"])?;
+        let same = parse(&["--forward-only-validation"])?;
+        assert!(same.metadata().get("native_fp8").is_none());
+        assert_eq!(enabled.metadata()["native_fp8"], "dynamic_e4m3_e5m2_v1");
+        enabled.check_resume(&mut enabled.metadata())?;
+        assert!(same.check_resume(&mut enabled.metadata()).is_err());
+        assert!(enabled.check_resume(&mut same.metadata()).is_err());
+        Ok(())
     }
 
     #[test]

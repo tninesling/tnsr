@@ -308,3 +308,47 @@ fn q4_rejects_invalid_scales_and_partial_blocks() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn mixed_policy_matches_training_and_respects_embedding_override() -> Result<()> {
+    use tnsr_core::quantization::fake_quantize;
+    let values = (0_i16..64)
+        .map(|i| f32::from(i - 28) / 31.)
+        .collect::<Vec<_>>();
+    let matrix = TensorView::from_f32(vec![2, 32], &values)?;
+    let tensors = TensorMap::from([
+        ("token.weight".into(), matrix.clone()),
+        ("layer.0.out.weight".into(), matrix),
+        (
+            "layer.0.down.weight".into(),
+            TensorView::from_f32(vec![4, 16], &values)?,
+        ),
+    ]);
+    let meta = Metadata::from([("general.file_type".into(), json!(0))]);
+    for (matrices, embedding) in [
+        (WeightFormat::Q4_0, WeightFormat::Q8_0),
+        (WeightFormat::Q8_0, WeightFormat::Q4_0),
+        (WeightFormat::F32, WeightFormat::Q8_0),
+        (WeightFormat::Q4_0, WeightFormat::F32),
+    ] {
+        let policy = WeightPolicy {
+            matrices,
+            embedding,
+        };
+        let file = Gguf::decode(encode_with_policy(&meta, &tensors, policy)?)?;
+        assert_eq!(file.metadata["general.quantization_version"], 2);
+        if ![matrices, embedding].contains(&WeightFormat::F32) {
+            assert!(!file.metadata.contains_key("general.file_type"));
+        }
+        for (name, expected) in [
+            ("token.weight", embedding),
+            ("layer.0.out.weight", matrices),
+            ("layer.0.down.weight", WeightFormat::F32),
+        ] {
+            let t = &file.tensors[name];
+            assert_eq!(t.encoding(), Encoding::from(expected));
+            assert_eq!(t.to_f32()?, fake_quantize(&values, t.shape()[1], expected)?);
+        }
+    }
+    Ok(())
+}

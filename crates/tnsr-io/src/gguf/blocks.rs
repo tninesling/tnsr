@@ -3,6 +3,7 @@
 //! See <https://github.com/ggml-org/llama.cpp/blob/master/ggml/src/ggml-quants.c>.
 use anyhow::{Context, Result, bail, ensure};
 use half::{bf16, f16};
+use tnsr_core::quantization::{WeightFormat, quantize_block};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Encoding {
@@ -161,65 +162,27 @@ fn symmetric(block: &[u8], out: &mut Vec<f32>) {
     }
 }
 
-pub(super) fn write_packed(output: &mut Vec<u8>, bytes: &[u8], encoding: Encoding) -> Result<()> {
+pub(super) fn write_packed(output: &mut Vec<u8>, bytes: &[u8], format: WeightFormat) -> Result<()> {
     let (words, tail) = bytes.as_chunks::<4>();
     let (blocks, rest) = words.as_chunks::<32>();
     ensure!(
         tail.is_empty() && rest.is_empty(),
-        "incomplete {encoding:?} input block"
+        "incomplete {format:?} input block"
     );
     for block in blocks {
-        let values = block.map(f32::from_le_bytes);
-        match encoding {
-            Encoding::Q8_0 => write_q8(output, values)?,
-            Encoding::Q4_0 => write_q4(output, values)?,
-            _ => bail!("unsupported export encoding {encoding:?}"),
+        let (scale, codes) = quantize_block(&block.map(f32::from_le_bytes), format)?;
+        output.extend(scale.to_le_bytes());
+        match format {
+            WeightFormat::Q8_0 => output.extend(codes.map(i8::cast_unsigned)),
+            WeightFormat::Q4_0 => {
+                // GGML biases signed [-8, 7] codes and pairs columns 16 apart.
+                let biased = codes.map(|code| (code + 8).cast_unsigned());
+                for i in 0..16 {
+                    output.push(biased[i] | (biased[i + 16] << 4));
+                }
+            }
+            WeightFormat::F32 => bail!("expected a packed GGUF format"),
         }
-    }
-    Ok(())
-}
-
-// Follow GGML quantize_row_q8_0_ref: use the original FP32 reciprocal for
-// rounding (ties away from zero), even though the stored scale is FP16.
-fn write_q8(output: &mut Vec<u8>, values: [f32; 32]) -> Result<()> {
-    let peak = values.iter().map(|x| x.abs()).fold(0., f32::max);
-    let d = peak / 127.;
-    let scale = f16::from_f32(d);
-    ensure!(
-        scale.is_finite() && (peak == 0. || scale > f16::ZERO),
-        "Q8_0 scale out of FP16 range"
-    );
-    output.extend(scale.to_le_bytes());
-    let inverse = if peak == 0. { 0. } else { d.recip() };
-    for x in values {
-        let code = (x * inverse).round();
-        ensure!((-127.0..=127.0).contains(&code), "invalid Q8_0 code");
-        output.extend((code as i8).to_le_bytes());
-    }
-    Ok(())
-}
-
-// GGML Q4_0 chooses the first signed extremum, mapping it to code zero.
-// Opposite-sign ties saturate at 15. Byte i pairs columns i and i + 16.
-fn write_q4(output: &mut Vec<u8>, values: [f32; 32]) -> Result<()> {
-    let mut peak = values[0];
-    for &x in &values[1..] {
-        if x.abs() > peak.abs() {
-            peak = x;
-        }
-    }
-    let d = peak / -8.;
-    let scale = f16::from_f32(d);
-    ensure!(
-        scale.is_finite() && (peak == 0. || scale != f16::ZERO),
-        "Q4_0 scale out of FP16 range"
-    );
-    output.extend(scale.to_le_bytes());
-    let inverse = if peak == 0. { 0. } else { d.recip() };
-    // Truncation after adding 8.5 implements GGML's asymmetric tie rule.
-    let code = |x: f32| (x * inverse + 8.5).clamp(0., 15.) as u8;
-    for i in 0..16 {
-        output.push(code(values[i]) | (code(values[i + 16]) << 4));
     }
     Ok(())
 }

@@ -8,12 +8,18 @@
 //! gradient/weight qualification gates still apply to this opt-in experiment.
 use super::*;
 use crate::tensor::{BinaryOp, ReduceOp, UnaryOp};
+use crate::tile::TileIR;
+#[cfg(test)]
 use crate::tile::{
-    Block, Dim, Expr, KernelParam, MemorySpace, ScalarBinaryOp, ScalarBuilder, ScalarExpr,
-    ScalarMemory, ScalarPredicate, SharedLayout, Stmt, TileIR, TileLayout, TileVar,
+    Block, Dim, Expr, ScalarBinaryOp, ScalarExpr, ScalarMemory, ScalarPredicate, Stmt, TileVar,
 };
 use petgraph::Direction;
 use std::collections::HashSet;
+use tnsr_compiler::row::{
+    Precision, RowKernel,
+    RowLayout::{Matrix, PeriodicRows},
+    RowOp,
+};
 
 const COLUMNS: usize = 512;
 const THREADS: usize = 128;
@@ -429,129 +435,42 @@ fn recognize_one<G>(
         members,
     })
 }
-fn arithmetic(op: BinaryOp, a: impl Into<ScalarExpr>, b: impl Into<ScalarExpr>) -> ScalarExpr {
-    ScalarExpr::binary(ScalarBinaryOp::Arithmetic(op), a, b)
-}
-fn tree(
-    b: &mut ScalarBuilder,
-    shared: TileVar,
-    mut accumulator: TileVar,
-    max: bool,
-) -> Result<TileVar> {
-    let lane = Expr::ThreadIdx(Dim::X);
-    b.store(ScalarMemory::Shared(shared), lane.clone(), accumulator);
-    b.barrier();
-    for stride in [64, 32, 16, 8, 4, 2, 1] {
-        b.when(
-            ScalarPredicate::IndexLt {
-                lhs: lane.clone(),
-                rhs: Expr::Const(stride),
-            },
-            |b| {
-                let peer = b.load(
-                    ScalarMemory::Shared(shared),
-                    lane.clone() + Expr::Const(stride),
-                );
-                b.set(
-                    accumulator,
-                    ScalarExpr::binary(
-                        if max {
-                            ScalarBinaryOp::Max
-                        } else {
-                            ScalarBinaryOp::Arithmetic(BinaryOp::Add)
-                        },
-                        accumulator,
-                        peer,
-                    ),
-                );
-                b.store(ScalarMemory::Shared(shared), lane.clone(), accumulator);
-                Ok(())
-            },
-        )?;
-        b.barrier();
-    }
-    accumulator = b.load(ScalarMemory::Shared(shared), Expr::Const(0));
-    // Every lane must finish reading before the next reduction overwrites scratch.
-    b.barrier();
-    Ok(accumulator)
-}
+
+/// Both stores consume the same FP32 probability. Only the second store rounds.
 pub(super) fn row_ir(scale: f32) -> Result<TileIR> {
-    let mut b = ScalarBuilder::default();
-    let shared = b.var();
-    b.stmts.push(Stmt::AllocTile {
-        var: shared,
-        space: MemorySpace::Shared,
-        layout: TileLayout::Shared(SharedLayout::row_major(THREADS)),
-        dtype: DType::F32,
-        rows: 1,
-        cols: THREADS,
-    });
-    let lane = Expr::ThreadIdx(Dim::X);
-    let row = Expr::BlockIdx(Dim::X);
-    let mut scores = Vec::new();
-    let maximum = b.value(ScalarExpr::Constant(f32::NEG_INFINITY));
-    for part in 0..4 {
-        let col = lane.clone() + Expr::Const((part * THREADS) as i64);
-        let qk = b.load(
-            ScalarMemory::Global("qk".into()),
-            row.clone() * COLUMNS + col.clone(),
-        );
-        let mask = b.load(
-            ScalarMemory::Global("mask".into()),
-            Expr::Mod(Box::new(row.clone()), COLUMNS) * COLUMNS + col,
-        );
-        let scaled = b.value(arithmetic(BinaryOp::Mul, qk, ScalarExpr::Constant(scale)));
-        let score = b.value(arithmetic(BinaryOp::Add, scaled, mask));
-        b.set(
-            maximum,
-            ScalarExpr::binary(ScalarBinaryOp::Max, maximum, score),
-        );
-        scores.push(score);
+    const SCALE: usize = 2;
+    let ops = [
+        RowOp::Input {
+            slot: 0,
+            layout: Matrix,
+        },
+        RowOp::Input {
+            slot: 1,
+            layout: PeriodicRows(COLUMNS),
+        },
+        RowOp::Constant(scale),
+        RowOp::Binary(BinaryOp::Mul, 0, SCALE),
+        RowOp::Binary(BinaryOp::Add, 3, 1),
+        RowOp::Reduce(ReduceOp::Max, 4),
+        RowOp::Binary(BinaryOp::Sub, 4, 5),
+        RowOp::Unary(UnaryOp::Exp, 6),
+        RowOp::Reduce(ReduceOp::Sum, 7),
+        RowOp::Binary(BinaryOp::Div, 7, 8),
+    ];
+    let mut precision = [Precision::Ordinary; 10];
+    precision[SCALE] = Precision::Inline;
+    RowKernel {
+        name: "attention_softmax_512",
+        width: COLUMNS,
+        lanes: THREADS,
+        ops: &ops,
+        precision: &precision,
+        inputs: &[("qk", DType::BF16), ("mask", DType::F32)],
+        outputs: &[("probability", 9, Matrix), ("narrowed", 9, Matrix)],
     }
-    let maximum = tree(&mut b, shared, maximum, true)?;
-    let denominator = b.value(ScalarExpr::Constant(0.));
-    let mut exponentials = Vec::new();
-    for score in scores {
-        let shifted = b.value(arithmetic(BinaryOp::Sub, score, maximum));
-        let exp = b.value(ScalarExpr::unary(UnaryOp::Exp, shifted));
-        b.set(denominator, arithmetic(BinaryOp::Add, denominator, exp));
-        exponentials.push(exp);
-    }
-    let denominator = tree(&mut b, shared, denominator, false)?;
-    for (part, exp) in exponentials.into_iter().enumerate() {
-        let index = row.clone() * COLUMNS + lane.clone() + Expr::Const((part * THREADS) as i64);
-        let p = b.value(arithmetic(BinaryOp::Div, exp, denominator));
-        b.store(ScalarMemory::Global("probability".into()), index.clone(), p);
-        b.store(ScalarMemory::Global("narrowed".into()), index, p);
-    }
-    Ok(TileIR {
-        kernel_name: "attention_softmax_512".into(),
-        params: vec![
-            KernelParam {
-                name: "qk".into(),
-                dtype: DType::BF16,
-                is_input: true,
-            },
-            KernelParam {
-                name: "mask".into(),
-                dtype: DType::F32,
-                is_input: true,
-            },
-            KernelParam {
-                name: "probability".into(),
-                dtype: DType::F32,
-                is_input: false,
-            },
-            KernelParam {
-                name: "narrowed".into(),
-                dtype: DType::BF16,
-                is_input: false,
-            },
-        ],
-        body: Block { stmts: b.stmts },
-        shared_mem_bytes: THREADS * 4,
-    })
+    .lower_streamed(&[DType::F32, DType::BF16])
 }
+
 impl MixedExecutor {
     pub(super) fn attention_softmax(&mut self, region: &AttentionSoftmax) -> Result<()> {
         let qk = self

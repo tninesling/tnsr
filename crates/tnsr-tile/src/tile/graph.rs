@@ -4,7 +4,7 @@ use anyhow::anyhow;
 use super::builder::TileIRBuilder;
 use super::ir::{
     Conv2dGeometry, DType, Dim, Expr, MatMulLayout, MatMulPlan, MatrixLayout, MaxPool2dGeometry,
-    ReduceOp, TileDType, TileIR, TileVar,
+    ReduceOp, Stmt, TileDType, TileIR, TileVar,
 };
 use super::matmul_schedule::{MatMulCapabilities, MatMulPrecision, MatMulSchedule};
 use super::region::input_coordinate_index;
@@ -1423,9 +1423,9 @@ impl TileGraph {
         output_shape: &[usize],
         axes: Vec<usize>,
     ) -> TileIR {
-        let input_strides = layout_strides(&input_shape);
-        let strides = axes.into_iter().map(|axis| input_strides[axis]);
-        Self::lower_layout("reindex", dtype, output_shape, strides)
+        Self::lower_layout("reindex", dtype, output_shape, |dest| {
+            permutation_load(dest, &input_shape, output_shape, &axes)
+        })
     }
 
     fn lower_broadcast_axis(
@@ -1434,9 +1434,9 @@ impl TileGraph {
         input_shape: Vec<usize>,
         output_shape: &[usize],
     ) -> TileIR {
-        let mut strides = layout_strides(&input_shape);
-        strides[axis] = 0;
-        Self::lower_layout("broadcast_axis", dtype, output_shape, strides)
+        Self::lower_layout("broadcast_axis", dtype, output_shape, |dest| {
+            broadcast_load(dest, &input_shape, output_shape, axis)
+        })
     }
 
     // Express standalone copies as ordinary indexed loads. This exposes the
@@ -1445,7 +1445,7 @@ impl TileGraph {
         name: &str,
         dtype: DType,
         shape: &[usize],
-        strides: impl IntoIterator<Item = usize>,
+        load: impl FnOnce(TileVar) -> Stmt,
     ) -> TileIR {
         let mut builder = TileIRBuilder::new();
         builder.start_kernel(name);
@@ -1454,8 +1454,7 @@ impl TileGraph {
         builder.bounds_check(shape.iter().product());
         let value = builder.alloc_register(dtype, 1, 1);
         let linear = Self::global_tid();
-        let offset = layout_offset(shape, strides, &linear);
-        builder.load_global_to_shared(value, "input", offset, Expr::Const(0));
+        builder.extend_body([load(value)]);
         builder.store("output", value, linear, Expr::Const(0));
         builder.finish()
     }
@@ -1563,6 +1562,28 @@ impl TileGraph {
             )),
             Box::new(Expr::ThreadIdx(Dim::X)),
         )
+    }
+}
+
+/// Canonical load for a permuted contiguous input, indexed by global thread ID.
+pub fn permutation_load(dest: TileVar, input: &[usize], output: &[usize], axes: &[usize]) -> Stmt {
+    let strides = layout_strides(input);
+    layout_load(dest, output, axes.iter().map(|&axis| strides[axis]))
+}
+
+/// A broadcast is an indexed load with a zero stride on the repeated axis.
+pub fn broadcast_load(dest: TileVar, input: &[usize], output: &[usize], axis: usize) -> Stmt {
+    let mut strides = layout_strides(input);
+    strides[axis] = 0;
+    layout_load(dest, output, strides)
+}
+
+fn layout_load(dest: TileVar, shape: &[usize], strides: impl IntoIterator<Item = usize>) -> Stmt {
+    Stmt::Load {
+        dest,
+        src_param: "input".into(),
+        row_offset: layout_offset(shape, strides, &TileGraph::global_tid()),
+        col_offset: Expr::Const(0),
     }
 }
 

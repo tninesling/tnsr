@@ -492,36 +492,34 @@ impl TileIRBuilder {
     pub fn reindex(
         &mut self,
         dest: TileVar,
-        src: TileVar,
+        _src: TileVar,
         input_shape: Vec<usize>,
         output_shape: Vec<usize>,
         axes: Vec<usize>,
     ) {
-        self.stmts.push(Stmt::Reindex {
+        self.stmts.push(super::graph::permutation_load(
             dest,
-            src,
-            input_shape,
-            output_shape,
-            axes,
-        });
+            &input_shape,
+            &output_shape,
+            &axes,
+        ));
     }
 
     #[allow(dead_code)]
     pub fn broadcast_axis(
         &mut self,
         dest: TileVar,
-        src: TileVar,
+        _src: TileVar,
         axis: usize,
         input_shape: Vec<usize>,
         output_shape: Vec<usize>,
     ) {
-        self.stmts.push(Stmt::BroadcastAxis {
+        self.stmts.push(super::graph::broadcast_load(
             dest,
-            src,
+            &input_shape,
+            &output_shape,
             axis,
-            input_shape,
-            output_shape,
-        });
+        ));
     }
 
     #[allow(dead_code)]

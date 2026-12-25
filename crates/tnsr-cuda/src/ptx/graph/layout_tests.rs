@@ -91,3 +91,42 @@ fn standalone_layout_cuda_matches_source_offsets() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn legacy_layout_statements_match_canonical_loads() -> anyhow::Result<()> {
+    for (expr, _, _) in cases() {
+        let graph: TensorGraph<f32> = expr.into();
+        let mut tiles = TileGraph::from_graph(&graph);
+        let expected = PtxGraph::from(tiles.clone()).to_ptx();
+        let node = graph.toposort().pop().unwrap();
+        let input_shape = graph[graph.inputs(node)[0]].shape().clone();
+        let load = tiles.graph[node]
+            .body
+            .stmts
+            .iter_mut()
+            .find(|s| matches!(s, Stmt::Load { .. }))
+            .unwrap();
+        let Stmt::Load { dest, .. } = *load else {
+            unreachable!()
+        };
+        *load = match &graph[node] {
+            crate::graph::TensorGraphNode::Permute { axes, shape } => Stmt::Reindex {
+                dest,
+                src: dest,
+                input_shape,
+                output_shape: shape.clone(),
+                axes: axes.clone(),
+            },
+            crate::graph::TensorGraphNode::BroadcastAxis { axis, shape } => Stmt::BroadcastAxis {
+                dest,
+                src: dest,
+                input_shape,
+                output_shape: shape.clone(),
+                axis: *axis,
+            },
+            _ => unreachable!(),
+        };
+        assert_eq!(expected, PtxGraph::from(tiles).to_ptx());
+    }
+    Ok(())
+}

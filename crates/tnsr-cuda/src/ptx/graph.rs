@@ -1645,96 +1645,30 @@ fn lower_stmt<'a>(func: &mut Function<'a>, ctx: &mut LoweringContext<'a>, stmt: 
             let src = ctx.get_or_alloc_reg(func, *src);
             func.add_inst(Inst::SqrtF32(super::instructions::UnaryInst::new(dst, src)));
         }
+        // Direct users can still construct the old statements. Graph and
+        // builder paths already expose these addresses to index optimization.
         Stmt::Reindex {
             dest,
-            src: _,
             input_shape,
             output_shape,
             axes,
-        } => {
-            let dest_reg = ctx.get_or_alloc_reg(func, *dest);
-            let src_ptr = ctx
-                .param_ptrs
-                .get("input")
-                .expect("Input parameter not found")
-                .clone();
-            let dtype = *ctx
-                .param_dtypes
-                .get("input")
-                .expect("Input parameter dtype not found");
-            let tid = global_linear_tid(func);
-            let input_strides = contiguous_strides(input_shape);
-            let output_strides = contiguous_strides(output_shape);
-            let input_offset = func.add_u64_register();
-            func.add_inst(Inst::mov_u64(input_offset.clone(), Operand::imm_u64(0)));
-            for output_axis in 0..output_shape.len() {
-                let coordinate = decode_coordinate(
-                    func,
-                    tid.clone(),
-                    output_strides[output_axis],
-                    output_shape[output_axis],
-                );
-                let contribution = func.add_u64_register();
-                func.add_inst(Inst::mul_u64(
-                    contribution.clone(),
-                    coordinate,
-                    Operand::imm_u64(input_strides[axes[output_axis]] as u64),
-                ));
-                func.add_inst(Inst::add_u64(
-                    input_offset.clone(),
-                    input_offset.clone(),
-                    contribution,
-                ));
-            }
-            load_at(func, dtype, dest_reg, src_ptr, input_offset);
-        }
+            ..
+        } => lower_stmt(
+            func,
+            ctx,
+            &crate::tile::graph::permutation_load(*dest, input_shape, output_shape, axes),
+        ),
         Stmt::BroadcastAxis {
             dest,
-            src: _,
-            axis,
             input_shape,
             output_shape,
-        } => {
-            let dest_reg = ctx.get_or_alloc_reg(func, *dest);
-            let src_ptr = ctx
-                .param_ptrs
-                .get("input")
-                .expect("Input parameter not found")
-                .clone();
-            let dtype = *ctx
-                .param_dtypes
-                .get("input")
-                .expect("Input parameter dtype not found");
-
-            let tid = global_linear_tid(func);
-            let input_strides = contiguous_strides(input_shape);
-            let output_strides = contiguous_strides(output_shape);
-            let input_offset = func.add_u64_register();
-            func.add_inst(Inst::mov_u64(input_offset.clone(), Operand::imm_u64(0)));
-            for dimension in 0..output_shape.len() {
-                if dimension == *axis {
-                    continue;
-                }
-                let coordinate = decode_coordinate(
-                    func,
-                    tid.clone(),
-                    output_strides[dimension],
-                    output_shape[dimension],
-                );
-                let contribution = func.add_u64_register();
-                func.add_inst(Inst::mul_u64(
-                    contribution.clone(),
-                    coordinate,
-                    Operand::imm_u64(input_strides[dimension] as u64),
-                ));
-                func.add_inst(Inst::add_u64(
-                    input_offset.clone(),
-                    input_offset.clone(),
-                    contribution,
-                ));
-            }
-            load_at(func, dtype, dest_reg, src_ptr, input_offset);
-        }
+            axis,
+            ..
+        } => lower_stmt(
+            func,
+            ctx,
+            &crate::tile::graph::broadcast_load(*dest, input_shape, output_shape, *axis),
+        ),
         Stmt::ReduceAxis {
             dest,
             src: _,
@@ -3483,24 +3417,6 @@ fn decode_coordinate<'a>(
     let coordinate = func.add_u64_register();
     func.add_inst(Inst::sub_u64(coordinate.clone(), quotient, consumed));
     coordinate
-}
-
-fn load_at<'a>(
-    func: &mut Function<'a>,
-    dtype: crate::tile::DType,
-    destination: Operand<'a, F32>,
-    base: Operand<'a, U64>,
-    element_offset: Operand<'a, U64>,
-) {
-    let byte_offset = func.add_u64_register();
-    func.add_inst(Inst::mul_u64(
-        byte_offset.clone(),
-        element_offset,
-        Operand::imm_u64(dtype.size_bytes() as u64),
-    ));
-    let address = func.add_u64_register();
-    func.add_inst(Inst::add_u64(address.clone(), base, byte_offset));
-    load_global_as_f32(func, dtype, destination, address);
 }
 
 /// Lower an expression to a U64 operand (for address calculations)

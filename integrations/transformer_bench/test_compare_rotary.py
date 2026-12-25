@@ -32,7 +32,8 @@ def log(cmd):
             lines.append(f"native_fp8=Fp8Info {{ {fields} }}")
     if plan:
         size = (256 if packed else 512) * 2**20
-        lines.append(f'microbatch_rows={rows} estimated_bytes={size} logical_plan={{"moments_bytes":{size}}}')
+        lines.append(f'microbatch_rows={rows} estimated_bytes={size} logical_plan={{"moments_bytes":{size-4096},"graph_bytes":4096}}')
+        lines.append(f"streaming_estimated_bytes={size-1024} streaming_graph_bytes=3072")
         return "\n".join(lines)
     lines.append("setup_s=0.8")
     if "--autotune-matmuls" in cmd:
@@ -67,6 +68,10 @@ class Comparison(unittest.TestCase):
         fused = report["results"]["fp8_fused"]
         self.assertEqual(fused["estimated_mib_saved_vs_bf16_dense"], 256)
         self.assertNotIn("median_tokens_per_s", fused)
+        self.assertEqual(fused["streaming_estimated_mib"], 256 - 1/1024)
+        broken = log(fused["command"]).replace("streaming_graph_bytes=3072", "streaming_graph_bytes=1")
+        with self.assertRaises(ValueError):
+            bench.summarize(bench.options(["--plan-only"]), "fp8_fused", broken)
 
     def test_steady_state_controls_and_cache(self, run):
         run.side_effect = lambda cmd, **kw: bench.subprocess.CompletedProcess(cmd, 0, log(cmd))

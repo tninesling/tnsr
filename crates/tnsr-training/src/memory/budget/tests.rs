@@ -7,6 +7,21 @@ fn graph_peak_observes_last_uses_and_casts() -> Result<()> {
     let graph: TensorGraph<f32> = input.cast(ValueDType::BF16).exp().exp().into();
     // At the cast, input and result coexist. Each subsequent exp needs two BF16 rows.
     assert_eq!(logical_peak_bytes(&graph)?, 7 * (4 + 2));
+    // Retaining the input for the first exp adds a second BF16 row at peak.
+    let held = scheduled_peak_bytes(&graph, |_, mut a| {
+        if a.first == 0 {
+            a.last = 2;
+        }
+        a
+    })?;
+    assert_eq!(held, 7 * (4 + 2 + 2));
+    assert!(
+        scheduled_peak_bytes(&graph, |_, a| LiveTensor {
+            last: usize::MAX,
+            ..a
+        })
+        .is_err()
+    );
     let mut huge = TensorGraph::<f32>::new();
     huge.graph.add_node(TensorGraphNode::Input {
         name: "x",

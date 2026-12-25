@@ -20,6 +20,9 @@ pub enum Preset {
     M250,
     #[value(name = "350m")]
     M350,
+    /// Capacity experiment with 64-wide heads and FP8-aligned projections.
+    #[value(name = "500m")]
+    M500,
 }
 
 impl Preset {
@@ -31,6 +34,7 @@ impl Preset {
             Self::M126 => return RotaryDecoderConfig::RUST_126M,
             Self::M250 => (1024, 2816, 18),
             Self::M350 => (1152, 3072, 21),
+            Self::M500 => (1280, 3456, 24),
         };
         let passes = match self {
             Self::M32Loop2 => Some(2),
@@ -54,7 +58,7 @@ impl Preset {
 
 #[test]
 fn grid_has_shared_head_dim_and_vocabulary() -> anyhow::Result<()> {
-    let targets = [32, 32, 32, 45, 64, 126, 250, 350];
+    let targets = [32, 32, 32, 45, 64, 126, 250, 350, 500];
     assert_eq!(Preset::value_variants().len(), targets.len());
     for (preset, target) in Preset::value_variants().iter().zip(targets) {
         let config = preset.config();

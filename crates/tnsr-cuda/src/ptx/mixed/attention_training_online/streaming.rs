@@ -89,6 +89,59 @@ impl Plan {
         Ok(Self { pairs, emit, skip })
     }
 
+    /// Mirror early publication and retained inputs in lower(). Reserve a V
+    /// layout copy even when the final runtime layout can alias the input.
+    pub(in crate::ptx::mixed) fn graph_peak<G>(
+        &self,
+        g: &TensorGraph<f32, G>,
+        last: &HashMap<NodeIndex, usize>,
+    ) -> Result<usize> {
+        use tnsr_cuda_kernels::attention::HEAD_WIDTH;
+        use tnsr_training::memory::{LiveTensor, scheduled_peak_bytes};
+        let mut workspace = HashMap::new();
+        let mut published = HashMap::new();
+        for p in &self.pairs {
+            let rows = p.shape[..3]
+                .iter()
+                .try_fold(1usize, |n, &d| n.checked_mul(d))
+                .context("streaming row count overflow")?;
+            let [stats, copy, ..] = p.quadratic;
+            for (id, stride) in [
+                (stats, 3 * size_of::<f32>()),
+                (copy, HEAD_WIDTH * DType::BF16.size_bytes()),
+            ] {
+                workspace.insert(
+                    id,
+                    LiveTensor {
+                        first: p.forward_position,
+                        last: p.backward_position,
+                        bytes: rows
+                            .checked_mul(stride)
+                            .context("streaming workspace overflow")?,
+                    },
+                );
+            }
+            published.insert(p.outputs[0], p.forward_position);
+            for &grad in &p.outputs[1..] {
+                published.insert(grad, p.backward_position);
+            }
+        }
+        scheduled_peak_bytes(g, |n, mut value| {
+            if let Some(&private) = workspace.get(&n) {
+                return private;
+            }
+            if let Some(&first) = published.get(&n) {
+                value.first = first;
+            } else if self.skip.contains(&n) {
+                value.bytes = 0;
+            }
+            if let Some(&end) = last.get(&n) {
+                value.last = value.last.max(end);
+            }
+            value
+        })
+    }
+
     pub(in crate::ptx::mixed) fn windows(&self) -> Vec<usize> {
         self.pairs.iter().map(|p| p.window).collect()
     }

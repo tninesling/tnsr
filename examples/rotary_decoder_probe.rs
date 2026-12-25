@@ -256,6 +256,16 @@ fn main() -> Result<()> {
             estimate.total_bytes()?,
             serde_json::to_string(&estimate)?
         );
+        if let Some(graph_bytes) = planned.streaming_graph_bytes {
+            let streaming = TrainingFootprint {
+                graph_bytes,
+                ..estimate
+            };
+            println!(
+                "streaming_estimated_bytes={} streaming_graph_bytes={graph_bytes}",
+                streaming.total_bytes()?
+            );
+        }
         if let Some(budget) = budget {
             println!(
                 "estimated_within_budget={}",

@@ -40,6 +40,11 @@ fn suppress_all_square_allocations_including_shared_mask() -> Result<()> {
     let g = rotary(1024, true)?;
     let mut last = HashMap::new();
     let plan = Plan::new(&g, 2, &mut last)?;
+    let scheduled = plan.graph_peak(&g, &last)?;
+    let original = tnsr_training::memory::logical_peak_bytes(&g)?;
+    assert!(scheduled < original);
+    assert!(scheduled >= 2 * 12 * 1024 * (12 + 128));
+    assert_eq!(Plan::default().graph_peak(&g, &HashMap::new())?, original);
     for n in g.graph.node_indices() {
         if g[n].shape().ends_with(&[1024, 1024]) {
             assert!(!matches!(g[n], TensorGraphNode::Constant { .. }));

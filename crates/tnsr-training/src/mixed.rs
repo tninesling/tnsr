@@ -9,6 +9,9 @@ pub struct TrainingPatterns {
     /// report their complete sequence length.
     pub windows: Vec<usize>,
     pub swiglu_pairs: usize,
+    /// Graph peak after streaming attention lowering, before other fusions.
+    /// Includes row statistics and a possible V copy for every pair.
+    pub streaming_graph_bytes: Option<usize>,
 }
 
 /// Opt-in mixed execution experiments. Existing constructors retain defaults.

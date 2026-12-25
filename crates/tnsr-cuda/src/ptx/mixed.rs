@@ -58,10 +58,11 @@ pub fn inspect_training_patterns(
     graph: &TensorGraph<f32, WithGrad>,
     options: MixedOptions,
 ) -> Result<TrainingPatterns> {
+    let mut last = HashMap::new();
     let plan = attention_training_online::streaming::Plan::new(
         graph,
         options.streaming_attention_layers,
-        &mut HashMap::new(),
+        &mut last,
     )?;
     let swiglu_pairs = if options.swiglu_pair_fusion {
         let dtypes = value_dtypes(graph);
@@ -74,6 +75,9 @@ pub fn inspect_training_patterns(
     };
     Ok(TrainingPatterns {
         windows: plan.windows(),
+        streaming_graph_bytes: (options.streaming_attention_layers > 0)
+            .then(|| plan.graph_peak(graph, &last))
+            .transpose()?,
         swiglu_pairs,
     })
 }

@@ -19,7 +19,7 @@ def options(argv):
     mode.add_argument("--plan-only", action="store_true", help="run just the CPU memory planner")
     p.add_argument("--dry-run", action="store_true", help="preview commands without launching the probe")
     p.add_argument("--probe", default="target/release/examples/rotary_decoder_probe")
-    p.add_argument("--model", default="32m", choices=["32m", "126m", "250m", "350m"])
+    p.add_argument("--model", default="32m", choices=["32m", "126m", "250m", "350m", "500m"])
     p.add_argument("--sequence", type=int, default=128,
                    choices=[128, 256, 512, 1024, 1536, 2048, 3072, 4096, 8192])
     p.add_argument("--steps", type=int, default=10, help="total steps including warmup")
@@ -118,6 +118,14 @@ def summarize(args, name, output):
         total = int(plan["estimated_bytes"])
         if int(plan["microbatch_rows"]) != args.microbatch_rows or total <= 0 or sum(payload.values()) != total:
             raise ValueError("inconsistent memory estimate")
+        stream = [fields(line) for line in lines if line.startswith("streaming_estimated_bytes=")]
+        if stream:
+            streaming, = stream
+            adjusted = int(streaming["streaming_estimated_bytes"])
+            graph = int(streaming["streaming_graph_bytes"])
+            if graph <= 0 or adjusted != total - payload["graph_bytes"] + graph:
+                raise ValueError("inconsistent streaming estimate")
+            result.update(streaming_graph_bytes=graph, streaming_estimated_mib=adjusted / 2**20)
         return dict(result, logical_plan=payload, estimated_mib=total / 2**20)
 
     if [int(s["step"]) for s in steps] != list(range(1, args.steps + 1)):

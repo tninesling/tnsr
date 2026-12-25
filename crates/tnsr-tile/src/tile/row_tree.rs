@@ -1,14 +1,14 @@
-//! Ordered FP32 sums for fused row programs.
+//! Ordered FP32 reductions for fused row programs.
 
 use super::{
     DType, Dim, Expr, MemorySpace, ScalarBinaryOp, ScalarBuilder, ScalarExpr, ScalarMemory,
     ScalarPredicate, SharedLayout, Stmt, TileLayout, TileVar,
 };
-use crate::tensor::BinaryOp;
+use crate::tensor::{BinaryOp, ReduceOp};
 use anyhow::{Result, ensure};
 
 /// One block per row, with exactly `lanes` threads in X and no other thread
-/// dimensions. Every lane must reach every sum, including all its barriers.
+/// dimensions. Every lane must reach every reduction, including all its barriers.
 #[derive(Debug, Clone, Copy)]
 pub struct RowTree {
     lanes: usize,
@@ -67,10 +67,48 @@ impl RowTree {
         for &value in values {
             partial = b.value(ScalarExpr::binary(ScalarBinaryOp::AddRn, partial, value));
         }
+        self.tree(b, scratch, partial, |b, peer| {
+            let sum = b.value(ScalarExpr::binary(
+                ScalarBinaryOp::Arithmetic(BinaryOp::Add),
+                partial,
+                peer,
+            ));
+            b.set(partial, sum);
+        })
+    }
+
+    /// Reduce one caller-initialized partial per lane, updating its register
+    /// in place. A final barrier protects the broadcast before scratch reuse.
+    pub fn reduce_partial(
+        &self,
+        b: &mut ScalarBuilder,
+        scratch: TileVar,
+        partial: TileVar,
+        op: ReduceOp,
+    ) -> Result<TileVar> {
+        let combine = match op {
+            ReduceOp::Sum => ScalarBinaryOp::Arithmetic(BinaryOp::Add),
+            ReduceOp::Max => ScalarBinaryOp::Max,
+            ReduceOp::Mean => anyhow::bail!("row partials require sum or max"),
+        };
+        let result = self.tree(b, scratch, partial, |b, peer| {
+            b.set(partial, ScalarExpr::binary(combine, partial, peer));
+        })?;
+        b.barrier();
+        Ok(result)
+    }
+
+    fn tree(
+        &self,
+        b: &mut ScalarBuilder,
+        scratch: TileVar,
+        partial: TileVar,
+        update: impl Fn(&mut ScalarBuilder, TileVar),
+    ) -> Result<TileVar> {
         let lane = Expr::ThreadIdx(Dim::X);
         let memory = ScalarMemory::Shared(scratch);
         b.store(memory.clone(), lane.clone(), partial);
-        b.stmts.push(Stmt::Barrier);
+        b.barrier();
         let mut stride = i64::try_from(self.lanes / 2)?;
         while stride > 0 {
             let active = ScalarPredicate::IndexLt {
@@ -79,16 +117,11 @@ impl RowTree {
             };
             b.when(active, |b| {
                 let peer = b.load(memory.clone(), lane.clone() + Expr::Const(stride));
-                let sum = b.value(ScalarExpr::binary(
-                    ScalarBinaryOp::Arithmetic(BinaryOp::Add),
-                    partial,
-                    peer,
-                ));
-                b.set(partial, sum);
+                update(b, peer);
                 b.store(memory.clone(), lane.clone(), partial);
                 Ok(())
             })?;
-            b.stmts.push(Stmt::Barrier);
+            b.barrier();
             stride /= 2;
         }
         Ok(b.load(memory, Expr::Const(0)))
@@ -108,7 +141,57 @@ mod tests {
         let mut b = ScalarBuilder::default();
         let scratch = tree.scratch(&mut b);
         assert!(tree.sum(&mut b, scratch, &[]).is_err());
+        let partial = b.var();
+        assert!(
+            tree.reduce_partial(&mut b, scratch, partial, ReduceOp::Mean)
+                .is_err()
+        );
         assert_eq!(b.stmts.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn in_place_partials_fence_each_broadcast_before_scratch_reuse() -> Result<()> {
+        let tree = RowTree::new(128)?;
+        let mut b = ScalarBuilder::default();
+        let scratch = tree.scratch(&mut b);
+        let memory = ScalarMemory::Shared(scratch);
+        for (op, combine) in [
+            (ReduceOp::Max, ScalarBinaryOp::Max),
+            (ReduceOp::Sum, ScalarBinaryOp::Arithmetic(BinaryOp::Add)),
+        ] {
+            let start = b.stmts.len();
+            let partial = b.var();
+            let out = tree.reduce_partial(&mut b, scratch, partial, op)?;
+            let [
+                Stmt::StoreScalar { target, value, .. },
+                Stmt::Barrier,
+                levels @ ..,
+                Stmt::LoadScalar {
+                    dest,
+                    source,
+                    index: Expr::Const(0),
+                },
+                Stmt::Barrier,
+            ] = &b.stmts[start..]
+            else {
+                panic!("incomplete partial reduction")
+            };
+            assert_eq!((*value, *dest), (partial, out));
+            assert_eq!((target, source), (&memory, &memory));
+            assert_eq!(levels.len(), 14);
+            for level in levels.chunks_exact(2) {
+                let [Stmt::If { body, .. }, Stmt::Barrier] = level else {
+                    panic!("missing uniform reduction barrier")
+                };
+                assert!(matches!(&body.stmts[..], [
+                    Stmt::LoadScalar { dest: peer, .. },
+                    Stmt::SetScalar { dest, value },
+                    Stmt::StoreScalar { value: stored, .. }
+                ] if *dest == partial && *stored == partial
+                    && *value == ScalarExpr::binary(combine, partial, *peer)));
+            }
+        }
         Ok(())
     }
 

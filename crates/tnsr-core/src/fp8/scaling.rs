@@ -1,7 +1,7 @@
+use super::{Fp8Config, Fp8Format, Fp8Tensor};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::VecDeque;
-use tnsr_core::fp8::{Fp8Config, Fp8Format, Fp8Tensor};
 
 /// Diagnostics for one tensor using the scale actually chosen for this call.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -53,6 +53,18 @@ impl<'de> Deserialize<'de> for ScaleHistory {
 }
 
 impl ScaleHistory {
+    pub fn format(&self) -> Fp8Format {
+        self.format
+    }
+
+    pub fn window(&self) -> usize {
+        self.window
+    }
+
+    pub fn retained_peaks(&self) -> usize {
+        self.peak_bits.len()
+    }
+
     /// Fit the current sample independently on every call.
     pub fn dynamic(format: Fp8Format) -> Self {
         Self {

@@ -2192,6 +2192,8 @@ dependencies = [
  "anyhow",
  "half",
  "petgraph",
+ "serde",
+ "serde_json",
  "tnsr-core",
  "tnsr-tile",
 ]

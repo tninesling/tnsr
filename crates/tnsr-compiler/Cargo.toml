@@ -7,10 +7,12 @@ edition = "2024"
 fusion = ["tnsr-core/fusion", "tnsr-tile/fusion"]
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
 tnsr-core = { path = "../tnsr-core", default-features = false }
 tnsr-tile = { path = "../tnsr-tile", default-features = false }
 anyhow = "1.0.100"
 petgraph = "0.8.3"
 
 [dev-dependencies]
+serde_json = "1"
 half = "2.4"

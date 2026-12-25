@@ -1,5 +1,8 @@
 //! Scaled FP8 storage and CPU reference arithmetic. A tensor has one
 //! dequantization scale. FP8 codes represent values divided by this scale.
+mod scaling;
+pub use scaling::{ScaleHistory, ScaleMetrics};
+
 use crate::tensor::Shape;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize};

@@ -1,8 +1,7 @@
 //! CPU reference for a mixed FP8 linear layer. Primals use E4M3 and the
 //! incoming gradient uses E5M2. Dot products and optimizer inputs are FP32.
 //! These references also accept small matrices for testing individual steps.
-mod scaling;
-pub use scaling::{ScaleHistory, ScaleMetrics};
+pub use tnsr_core::fp8::{ScaleHistory, ScaleMetrics};
 
 use anyhow::{Context, Result, ensure};
 use tnsr_core::fp8::{

@@ -183,6 +183,9 @@ pub fn plan<G>(graph: &TensorGraph<f32, G>) -> Result<HashMap<NodeIndex, Project
     Ok(selected)
 }
 
+mod scaling;
+pub use scaling::{OperandMetrics, ScaleState, execute_with_scaling};
+
 mod reference;
 pub use reference::{execute, execute_with_indices};
 

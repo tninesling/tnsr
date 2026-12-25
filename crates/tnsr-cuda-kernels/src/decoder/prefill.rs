@@ -4,6 +4,7 @@
 //! online softmax statistics and the running numerator stay f32; MMA operands
 //! (including unnormalized probabilities) and the final output are BF16.
 use super::AttentionScan;
+use crate::mma::{convert, fragment, mma};
 use crate::tensor::{BinaryOp, UnaryOp};
 use crate::tile::*;
 use anyhow::{Context, Result, ensure};
@@ -68,60 +69,17 @@ fn shared_layout(
     });
     var
 }
-fn schedule(m: usize, n: usize, k: usize, warps: usize) -> MatMulSchedule {
-    let tile = MatMulTile { m, n, k };
-    MatMulSchedule {
-        plan: MatMulPlan::TensorCoreBF16,
-        logical_shape: tile,
-        grid_group_m: 1,
-        block_tile: tile,
-        instruction_tile: MatMulTile {
-            m: 16,
-            n: 16,
-            k: 16,
-        },
-        block_threads: (32, warps as u32, 1),
-        warp_topology: (m / 16, n / 16),
-        warp_fragments: (1, 1),
-        accumulator_exchange: crate::tile::MatMulAccumulatorExchange::FullTile,
-        fragment_load: crate::tile::MatMulFragmentLoad::PreloadAll,
-        operand_layouts: (SharedLayout::row_major(k), SharedLayout::row_major(n)),
-        pipeline_stages: 1,
-        reuse_shared_memory: false,
-        copy_bytes: 0,
-        async_operands: (false, false),
-        operand_dtype: DType::BF16,
-        storage_dtype: DType::BF16,
-        accumulator_layout: MatMulAccumulatorLayout::WarpFragment,
-    }
-}
-fn fragment(b: &mut ScalarBuilder, schedule: MatMulSchedule) -> TileVar {
-    let var = b.var();
-    b.stmts.push(Stmt::AllocTile {
-        var,
-        space: MemorySpace::Fragment,
-        layout: schedule.accumulator_tile_layout(),
-        dtype: DType::F32,
-        rows: schedule.block_tile.m,
-        cols: schedule.block_tile.n,
-    });
-    var
-}
-fn mma(b: &mut ScalarBuilder, dest: TileVar, a: TileVar, rhs: TileVar, schedule: MatMulSchedule) {
-    b.stmts.push(Stmt::MatMul {
-        dest,
-        a,
-        b: rhs,
-        layout: MatMulLayout::NN,
-        schedule,
-    });
+fn schedule(m: usize, n: usize, k: usize) -> MatMulSchedule {
+    crate::mma::schedule(
+        MatMulTile { m, n, k },
+        WARPS as u32,
+        (m / 16, n / 16),
+        (1, 1),
+        (SharedLayout::row_major(k), SharedLayout::row_major(n)),
+    )
 }
 fn to_shared(b: &mut ScalarBuilder, dest: TileVar, src: TileVar) {
-    b.stmts.push(Stmt::ConvertLayout {
-        dest,
-        src,
-        coordinates: None,
-    });
+    convert(b, dest, src);
     b.barrier();
 }
 // Every thread participates in barriers; predicates only surround scalar memory.
@@ -243,9 +201,9 @@ pub fn ir(scan: &AttentionScan) -> Result<TileIR> {
     let denominator = shared(&mut b, 1, queries, DType::F32);
     let rescale = shared(&mut b, 1, queries, DType::F32);
     let changed = shared(&mut b, 1, 1, DType::F32);
-    let mut qk_schedule = schedule(queries, keys, padded, WARPS);
+    let mut qk_schedule = schedule(queries, keys, padded);
     qk_schedule.operand_layouts.1 = key_layout;
-    let pv_schedule = schedule(queries, padded, keys, WARPS);
+    let pv_schedule = schedule(queries, padded, keys);
     let qk = fragment(&mut b, qk_schedule);
     let pv = fragment(&mut b, pv_schedule);
     let body_start = b.stmts.len();

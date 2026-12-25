@@ -3,7 +3,7 @@
 //! row-only WMMA store as column-major. Runtime ownership is proved separately.
 use super::*;
 use crate::tensor::BinaryOp;
-use anyhow::{Context, ensure};
+use anyhow::ensure;
 #[derive(Clone, Debug)]
 pub enum Join {
     Input(usize),
@@ -27,45 +27,6 @@ fn packed_index(shape: Shape, sequence: Expr, feature: Expr, window: usize) -> E
         + ix(window * shape.heads * TILE)
         + rem(bh, shape.heads) * TILE
         + feature
-}
-fn distributed(name: &str) -> Expr {
-    Expr::Var(name.into()) * THREADS + Expr::ThreadIdx(Dim::Y) * 32usize + Expr::ThreadIdx(Dim::X)
-}
-fn top_var(block: &Block) -> usize {
-    let mut n = 0;
-    for statement in &block.stmts {
-        let v = match statement {
-            Stmt::AllocSharedArena { arena, .. } => Some(*arena),
-            Stmt::AllocTile { var, .. } => Some(*var),
-            Stmt::ViewSharedArena { dest, .. }
-            | Stmt::SetScalar { dest, .. }
-            | Stmt::LoadScalar { dest, .. }
-            | Stmt::WarpReduce { dest, .. }
-            | Stmt::WarpBroadcastLeader { dest, .. } => Some(*dest),
-            _ => None,
-        };
-        if let Some(v) = v {
-            n = n.max(v.0);
-        }
-        match statement {
-            Stmt::If { body, .. } | Stmt::ForLoop { body, .. } => n = n.max(top_var(body)),
-            _ => {}
-        }
-    }
-    n
-}
-fn new_builder(ir: &TileIR) -> ScalarBuilder {
-    let mut b = ScalarBuilder::default();
-    for _ in 0..=top_var(&ir.body) {
-        b.var();
-    }
-    b
-}
-fn arena_id(ir: &TileIR) -> Result<TileVar> {
-    match ir.body.stmts.first() {
-        Some(Stmt::AllocSharedArena { arena, bytes }) if *bytes == SHARED_BYTES => Ok(*arena),
-        _ => anyhow::bail!("qualified48KiB arena prefix changed"),
-    }
 }
 fn typed_view(
     dest: TileVar,
@@ -172,304 +133,143 @@ fn validate_region(region: &Packing<'_>, shape: Shape) -> Result<()> {
     );
     Ok(())
 }
-fn loop_parts(stmt: &Stmt, prefix: &str) -> Result<(String, TileVar, TileVar, Expr)> {
-    let Stmt::ForLoop {
-        loop_var,
-        start,
-        end,
-        carries,
-        body,
-    } = stmt
-    else {
-        anyhow::bail!("qualifiedstoreloopabsent")
-    };
-    ensure!(
-        loop_var.starts_with(prefix)
-            && *start == ix(0)
-            && *end == ix(TILE * TILE / THREADS)
-            && carries.is_empty(),
-        "storeloopdomain changed"
-    );
-    let [
-        Stmt::LoadScalar {
-            dest,
-            source: ScalarMemory::Shared(shared),
-            index,
-        },
-        Stmt::StoreScalar { value, .. },
-    ] = body.stmts.as_slice()
-    else {
-        anyhow::bail!("storeloopbody changed")
-    };
-    ensure!(
-        dest == value && *index == distributed(loop_var),
-        "storeloopreader changed"
-    );
-    Ok((loop_var.clone(), *dest, *shared, index.clone()))
+
+/// Both layouts consume the same FP32 exchange. Only packed output needs
+/// BF16 checkpoints and a tile to transpose dK into sequence order.
+pub(super) struct Output<'a> {
+    shape: Shape,
+    packing: Option<(&'a Packing<'a>, TileVar)>,
 }
-fn loop_with(name: String, body: Block) -> Stmt {
-    Stmt::ForLoop {
-        loop_var: name,
-        start: ix(0),
-        end: ix(TILE * TILE / THREADS),
-        carries: vec![],
-        body,
+
+impl<'a> Output<'a> {
+    pub(super) fn new(
+        b: &mut ScalarBuilder,
+        shape: Shape,
+        arena: TileVar,
+        packing: Option<&'a Packing<'a>>,
+    ) -> Self {
+        let packing = packing.map(|region| {
+            let scratch = b.var();
+            b.stmts.insert(
+                1,
+                typed_view(
+                    scratch,
+                    arena,
+                    ROUND_OFFSET,
+                    DType::BF16,
+                    1,
+                    ROUND_ELEMENTS,
+                    ROUND_ELEMENTS,
+                ),
+            );
+            (region, scratch)
+        });
+        Self { shape, packing }
+    }
+    fn store(&self, b: &mut ScalarBuilder, window: usize, index: Expr, value: TileVar) {
+        let row = Expr::BlockIdx(Dim::X) * TILE + div(index.clone(), TILE);
+        let feature = rem(index, TILE);
+        if let Some((region, scratch)) = self.packing {
+            packed_store(
+                b,
+                region,
+                self.shape,
+                window,
+                (row, feature),
+                value,
+                scratch,
+            );
+        } else {
+            let dest = if window == 0 { "d_query" } else { "d_value" };
+            b.store(
+                global(dest),
+                dense_index_at(self.shape.sequence, row, feature),
+                value,
+            );
+        }
+    }
+    pub(super) fn store_rows(
+        &self,
+        b: &mut ScalarBuilder,
+        prefix: &str,
+        exchange: TileVar,
+        value: TileVar,
+        window: usize,
+    ) -> Result<()> {
+        distribute(b, prefix, |b, index| {
+            b.stmts.push(Stmt::LoadScalar {
+                dest: value,
+                source: sm(exchange),
+                index: index.clone(),
+            });
+            self.store(b, window, index, value);
+            Ok(())
+        })
+    }
+    pub(super) fn store_keys(
+        &self,
+        b: &mut ScalarBuilder,
+        arena: TileVar,
+        exchange: TileVar,
+        value: TileVar,
+    ) -> Result<()> {
+        let transpose = self.packing.map(|_| {
+            let tile = b.var();
+            b.stmts.insert(
+                1,
+                typed_view(
+                    tile,
+                    arena,
+                    TRANSPOSE_OFFSET,
+                    DType::F32,
+                    TILE,
+                    TILE,
+                    TRANSPOSE_PITCH,
+                ),
+            );
+            tile
+        });
+        let name = b.loop_name("store_dkey_transposed");
+        distribute_named(b, name.clone(), |b, index| {
+            let feature = div(index.clone(), TILE);
+            let local = rem(index.clone(), TILE);
+            b.stmts.push(Stmt::LoadScalar {
+                dest: value,
+                source: sm(exchange),
+                index,
+            });
+            if let Some(tile) = transpose {
+                b.store(sm(tile), local * TRANSPOSE_PITCH + feature, value);
+            } else {
+                let key = Expr::BlockIdx(Dim::X) * TILE + local;
+                b.store(
+                    global("d_key_transposed"),
+                    (Expr::BlockIdx(Dim::Y) * TILE + feature) * self.shape.sequence + key,
+                    value,
+                );
+            }
+            Ok(())
+        })?;
+        if let Some(tile) = transpose {
+            b.barrier();
+            distribute_named(b, format!("{name}_packed"), |b, index| {
+                let address = div(index.clone(), TILE) * TRANSPOSE_PITCH + rem(index.clone(), TILE);
+                let value = b.load(sm(tile), address);
+                self.store(b, 1, index, value);
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 }
 
 pub fn dquery_ir(shape: Shape, layout: ReadLayout, region: &Packing<'_>) -> Result<TileIR> {
     validate_region(region, shape)?;
-    let mut ir = super::d_query_ir_with_transport(shape, layout, layout, Transport::Async16)?;
-    let mut b = new_builder(&ir);
-    let scratch = b.var();
-    let arena = arena_id(&ir)?;
-    let old = ir.body.stmts.pop().context("dQstoreabsent")?;
-    let (name, value, exchange, index) = loop_parts(&old, "store_dquery")?;
-    let Stmt::ForLoop { body, .. } = &old else {
-        unreachable!()
-    };
-    let Stmt::StoreScalar {
-        target: ScalarMemory::Global(param),
-        index: address,
-        ..
-    } = &body.stmts[1]
-    else {
-        anyhow::bail!("dQtarget changed")
-    };
-    ensure!(
-        param == "d_query"
-            && *address
-                == dense_index(
-                    Expr::BlockIdx(Dim::X) * TILE + div(index.clone(), TILE),
-                    rem(index.clone(), TILE)
-                ),
-        "dQaddress changed"
-    );
-    let body = b.block(|b| {
-        b.stmts.push(Stmt::LoadScalar {
-            dest: value,
-            source: sm(exchange),
-            index: index.clone(),
-        });
-        packed_store(
-            b,
-            region,
-            shape,
-            0,
-            (
-                Expr::BlockIdx(Dim::X) * TILE + div(index.clone(), TILE),
-                rem(index, TILE),
-            ),
-            value,
-            scratch,
-        );
-        Ok(())
-    })?;
-    ir.body.stmts.insert(
-        1,
-        typed_view(
-            scratch,
-            arena,
-            ROUND_OFFSET,
-            DType::BF16,
-            1,
-            ROUND_ELEMENTS,
-            ROUND_ELEMENTS,
-        ),
-    );
-    ir.body.stmts.push(loop_with(name, body));
-    ir.kernel_name.push_str("_PackedQkv");
-    let output = ir
-        .params
-        .iter_mut()
-        .find(|p| p.name == "d_query")
-        .context("dQparamabsent")?;
-    output.name = "packed_gradient".into();
-    ir.validate_layouts()?;
-    Ok(ir)
+    super::d_query(shape, layout, layout, Transport::Async16, Some(region))
 }
-
 pub fn dkeyvalue_ir(shape: Shape, layout: ReadLayout, region: &Packing<'_>) -> Result<TileIR> {
     validate_region(region, shape)?;
-    let mut ir = super::d_key_value_ir_with_transport(shape, layout, layout, Transport::Async16)?;
-    let mut b = new_builder(&ir);
-    let scratch = b.var();
-    let transpose = b.var();
-    let arena = arena_id(&ir)?;
-    ensure!(ir.body.stmts.len() >= 7, "DKVsuffixabsent");
-    let suffix = ir.body.stmts.split_off(ir.body.stmts.len() - 7);
-    let [
-        first,
-        Stmt::Barrier,
-        key_loop,
-        Stmt::Barrier,
-        last,
-        Stmt::Barrier,
-        value_loop,
-    ] = suffix.as_slice()
-    else {
-        anyhow::bail!("DKVphases changed")
-    };
-    let (name, value, exchange, index) = loop_parts(key_loop, "store_dkey_transposed")?;
-    let Stmt::ConvertLayout {
-        dest,
-        coordinates: None,
-        ..
-    } = first
-    else {
-        anyhow::bail!("DKexchange changed")
-    };
-    ensure!(*dest == exchange, "DKexchange target changed");
-    let Stmt::ForLoop { body, .. } = key_loop else {
-        unreachable!()
-    };
-    let Stmt::StoreScalar {
-        target: ScalarMemory::Global(param),
-        index: address,
-        ..
-    } = &body.stmts[1]
-    else {
-        anyhow::bail!("DKstore changed")
-    };
-    ensure!(
-        param == "d_key_transposed"
-            && *address
-                == (Expr::BlockIdx(Dim::Y) * TILE + div(index.clone(), TILE)) * SEQUENCE
-                    + (Expr::BlockIdx(Dim::X) * TILE + rem(index.clone(), TILE)),
-        "DKaddress changed"
-    );
-    let transpose_body = b.block(|b| {
-        b.stmts.push(Stmt::LoadScalar {
-            dest: value,
-            source: sm(exchange),
-            index: index.clone(),
-        });
-        b.store(
-            sm(transpose),
-            rem(index.clone(), TILE) * TRANSPOSE_PITCH + div(index, TILE),
-            value,
-        );
-        Ok(())
-    })?;
-    let packed_name = format!("{name}_packed");
-    let pindex = distributed(&packed_name);
-    let key_body = b.block(|b| {
-        let value = b.load(
-            sm(transpose),
-            div(pindex.clone(), TILE) * TRANSPOSE_PITCH + rem(pindex.clone(), TILE),
-        );
-        packed_store(
-            b,
-            region,
-            shape,
-            1,
-            (
-                Expr::BlockIdx(Dim::X) * TILE + div(pindex.clone(), TILE),
-                rem(pindex, TILE),
-            ),
-            value,
-            scratch,
-        );
-        Ok(())
-    })?;
-    let (vname, vvalue, vexchange, vindex) = loop_parts(value_loop, "store_dvalue")?;
-    let Stmt::ConvertLayout {
-        dest,
-        coordinates: None,
-        ..
-    } = last
-    else {
-        anyhow::bail!("DVexchange changed")
-    };
-    ensure!(
-        *dest == vexchange && vexchange == exchange,
-        "DVexchange targetchanged"
-    );
-    let Stmt::ForLoop { body, .. } = value_loop else {
-        unreachable!()
-    };
-    let Stmt::StoreScalar {
-        target: ScalarMemory::Global(param),
-        index: address,
-        ..
-    } = &body.stmts[1]
-    else {
-        anyhow::bail!("DVstorechanged")
-    };
-    ensure!(
-        param == "d_value"
-            && *address
-                == dense_index(
-                    Expr::BlockIdx(Dim::X) * TILE + div(vindex.clone(), TILE),
-                    rem(vindex.clone(), TILE)
-                ),
-        "DVaddress changed"
-    );
-    let value_body = b.block(|b| {
-        b.stmts.push(Stmt::LoadScalar {
-            dest: vvalue,
-            source: sm(vexchange),
-            index: vindex.clone(),
-        });
-        packed_store(
-            b,
-            region,
-            shape,
-            2,
-            (
-                Expr::BlockIdx(Dim::X) * TILE + div(vindex.clone(), TILE),
-                rem(vindex, TILE),
-            ),
-            vvalue,
-            scratch,
-        );
-        Ok(())
-    })?;
-    ir.body.stmts.insert(
-        1,
-        typed_view(
-            transpose,
-            arena,
-            TRANSPOSE_OFFSET,
-            DType::F32,
-            TILE,
-            TILE,
-            TRANSPOSE_PITCH,
-        ),
-    );
-    ir.body.stmts.insert(
-        2,
-        typed_view(
-            scratch,
-            arena,
-            ROUND_OFFSET,
-            DType::BF16,
-            1,
-            ROUND_ELEMENTS,
-            ROUND_ELEMENTS,
-        ),
-    );
-    ir.body.stmts.extend([
-        first.clone(),
-        Stmt::Barrier,
-        loop_with(name, transpose_body),
-        Stmt::Barrier,
-        loop_with(packed_name, key_body),
-        Stmt::Barrier,
-        last.clone(),
-        Stmt::Barrier,
-        loop_with(vname, value_body),
-    ]);
-    ir.params
-        .retain(|p| p.name != "d_key_transposed" && p.name != "d_value");
-    ir.params.push(super::super::common::param(
-        "packed_gradient",
-        DType::BF16,
-        false,
-    ));
-    ir.kernel_name.push_str("_PackedQkv");
-    ir.validate_layouts()?;
-    Ok(ir)
+    super::d_key_value(shape, layout, layout, Transport::Async16, Some(region))
 }
 
 #[cfg(test)]

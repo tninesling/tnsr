@@ -509,12 +509,38 @@ requires a median speedup of at least 1.05× and wins in at least eight rounds.
 The original kernel wins by default. Only the function and launch geometry
 change. Input pointers, output allocations and replay lifetimes stay intact.
 
-Decisions are reused during one executor build. Matrix keys include the
-region, layout, schedule, epilogue and output dtype. Row keys include the
-original PTX and row count. The cache is discarded before returning the
-executor. A new build measures again. Inspect `MixedInfo.autotune_reports`,
-`autotune_cache_hits` and `autotune_replacements` for actual selections.
-Other policy counters describe the original plan.
+### Reusing measured schedules
+
+Each executor build shares identical selections in memory. This cache holds
+CUDA functions only during construction. To reuse decisions between builds,
+set `TNSR_AUTOTUNE_CACHE_DIR` to a writable directory and enable a tuning
+option. The Rust agent accepts `--autotune-matmuls` for BF16. Its streaming
+attention has no standalone softmax. Native FP8 products have a separate
+implementation and do not enter this search.
+
+The [disk cache](../crates/tnsr-cuda/src/ptx/mixed/autotune/cache.rs) stores
+a 16-byte decision per workload, including the decision to retain the original.
+Its key covers the device UUID, CUDA driver API version, target, policy
+version, launch dimensions, buffer types and extents, original PTX, and
+the ordered alternatives with their PTX. Matrix keys also include the
+region, original schedule, operand layouts and epilogue. Row keys include
+the row count. The key excludes allocation addresses.
+
+A hit still generates PTX on the host. A winning alternative is compiled
+locally and rechecked for resource limits and exact output on both feeds.
+This skips timing and compilation of the other candidates. A decision to
+retain the original skips all trials. Invalid tokens and failed candidate
+checks lead back to normal selection. Atomic writes publish only completed
+measurements. Clear old entries by choosing a fresh directory. The cache
+has no automatic eviction.
+
+Inspect `MixedInfo.autotune_reports` for `disk=hit`, `disk=miss`, or
+`disk=unavailable`. An incomplete comparison can produce `write=skipped`
+and an unwritable path can produce `write=failed`. The separate
+`autotune_cache_hits` counter counts in-memory reuse within a build.
+`autotune_replacements` counts installed alternatives. Other policy counters
+describe the original plan. The [agent comparison](agent-schedule-study.md)
+repeats tuned execution in a new process when a cache directory is set.
 
 To compare both options against the normal executor with exclusive GPU access,
 run the [decoder replay checks](../crates/tnsr-cuda/src/ptx/mixed/autotune/tests.rs).

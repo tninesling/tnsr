@@ -1,0 +1,283 @@
+{
+  "kind": "cpu_plans",
+  "version": 1,
+  "agent": true,
+  "seed": 42,
+  "window": 512,
+  "global_every": 4,
+  "streaming_swiglu": true,
+  "units": "MiB, streaming attention graph plus resident training state and scratch",
+  "rows": [
+    {
+      "model": "126m",
+      "sequence": 1024,
+      "microbatch_rows": 1,
+      "accumulations": 8,
+      "checkpoint_blocks": null,
+      "streaming_graph_bytes": 3425853440,
+      "logical_mib": {
+        "bf16_dense": 6627.8,
+        "bf16_fused": 5195.0,
+        "fp8_fused": 5223.0,
+        "fp8_cached_fused": 5453.9
+      },
+      "fp8_forward": 81,
+      "fp8_weight_cache_launches_avoided_per_update": 2835
+    },
+    {
+      "model": "126m",
+      "sequence": 1024,
+      "microbatch_rows": 2,
+      "accumulations": 4,
+      "checkpoint_blocks": null,
+      "streaming_graph_bytes": 6600048640,
+      "logical_mib": {
+        "bf16_fused": 8222.2,
+        "fp8_fused": 8266.2,
+        "fp8_cached_fused": 8498.1
+      },
+      "fp8_forward": 81,
+      "fp8_weight_cache_launches_avoided_per_update": 1215
+    },
+    {
+      "model": "250m",
+      "sequence": 1024,
+      "microbatch_rows": 1,
+      "accumulations": 8,
+      "checkpoint_blocks": null,
+      "streaming_graph_bytes": 5257371648,
+      "logical_mib": {
+        "bf16_dense": 11636.8,
+        "bf16_fused": 8813.2,
+        "fp8_fused": 8845.2,
+        "fp8_cached_fused": 9307.1
+      },
+      "fp8_forward": 91,
+      "fp8_weight_cache_launches_avoided_per_update": 3185
+    },
+    {
+      "model": "250m",
+      "sequence": 1024,
+      "microbatch_rows": 2,
+      "accumulations": 4,
+      "checkpoint_blocks": null,
+      "streaming_graph_bytes": 9955852288,
+      "logical_mib": {
+        "bf16_fused": 13294.0,
+        "fp8_fused": 13342.0,
+        "fp8_cached_fused": 13805.2
+      },
+      "fp8_forward": 91,
+      "fp8_weight_cache_launches_avoided_per_update": 1365
+    },
+    {
+      "model": "250m",
+      "sequence": 4096,
+      "microbatch_rows": 1,
+      "accumulations": 2,
+      "checkpoint_blocks": 1,
+      "streaming_graph_bytes": 9126526976,
+      "logical_mib": {
+        "bf16_fused": 12503.1,
+        "fp8_fused": 12773.1,
+        "fp8_cached_fused": 13119.8
+      },
+      "fp8_forward": 145,
+      "fp8_weight_cache_launches_avoided_per_update": 455
+    },
+    {
+      "model": "250m",
+      "sequence": 8192,
+      "microbatch_rows": 1,
+      "accumulations": 1,
+      "checkpoint_blocks": null,
+      "streaming_graph_bytes": 38335479808,
+      "logical_mib": {
+        "bf16_fused": 40358.9,
+        "fp8_fused": 40502.9
+      },
+      "fp8_forward": 91,
+      "fp8_weight_cache_launches_avoided_per_update": 0
+    },
+    {
+      "model": "250m",
+      "sequence": 8192,
+      "microbatch_rows": 1,
+      "accumulations": 1,
+      "checkpoint_blocks": 1,
+      "streaming_graph_bytes": 17757077504,
+      "logical_mib": {
+        "bf16_fused": 20733.8,
+        "fp8_fused": 21140.8
+      },
+      "fp8_forward": 145,
+      "fp8_weight_cache_launches_avoided_per_update": 0
+    },
+    {
+      "model": "250m",
+      "sequence": 8192,
+      "microbatch_rows": 1,
+      "accumulations": 1,
+      "checkpoint_blocks": 2,
+      "streaming_graph_bytes": 17455087616,
+      "logical_mib": {
+        "bf16_fused": 20445.8,
+        "fp8_fused": 20877.6
+      },
+      "fp8_forward": 154,
+      "fp8_weight_cache_launches_avoided_per_update": 0
+    },
+    {
+      "model": "350m",
+      "sequence": 1024,
+      "microbatch_rows": 1,
+      "accumulations": 8,
+      "checkpoint_blocks": null,
+      "streaming_graph_bytes": 6800351232,
+      "logical_mib": {
+        "bf16_dense": 15920.9,
+        "bf16_fused": 11898.1,
+        "fp8_fused": 11932.1,
+        "fp8_cached_fused": 12594.7
+      },
+      "fp8_forward": 106,
+      "fp8_weight_cache_launches_avoided_per_update": 3717
+    },
+    {
+      "model": "350m",
+      "sequence": 1024,
+      "microbatch_rows": 2,
+      "accumulations": 4,
+      "checkpoint_blocks": null,
+      "streaming_graph_bytes": 12798148608,
+      "logical_mib": {
+        "bf16_fused": 17618.1,
+        "fp8_fused": 17668.1,
+        "fp8_cached_fused": 18332.0
+      },
+      "fp8_forward": 106,
+      "fp8_weight_cache_launches_avoided_per_update": 1593
+    },
+    {
+      "model": "350m",
+      "sequence": 2048,
+      "microbatch_rows": 1,
+      "accumulations": 4,
+      "checkpoint_blocks": 1,
+      "streaming_graph_bytes": 6180249600,
+      "logical_mib": {
+        "bf16_fused": 11306.8,
+        "fp8_fused": 11572.8,
+        "fp8_cached_fused": 12067.4
+      },
+      "fp8_forward": 169,
+      "fp8_weight_cache_launches_avoided_per_update": 1593
+    },
+    {
+      "model": "350m",
+      "sequence": 3072,
+      "microbatch_rows": 1,
+      "accumulations": 2,
+      "checkpoint_blocks": 1,
+      "streaming_graph_bytes": 8917069824,
+      "logical_mib": {
+        "bf16_fused": 13916.8,
+        "fp8_fused": 14222.8,
+        "fp8_cached_fused": 14718.2
+      },
+      "fp8_forward": 169,
+      "fp8_weight_cache_launches_avoided_per_update": 531
+    },
+    {
+      "model": "350m",
+      "sequence": 4096,
+      "microbatch_rows": 1,
+      "accumulations": 2,
+      "checkpoint_blocks": null,
+      "streaming_graph_bytes": 24889688064,
+      "logical_mib": {
+        "bf16_fused": 29149.5,
+        "fp8_fused": 29231.5,
+        "fp8_cached_fused": 29898.1
+      },
+      "fp8_forward": 106,
+      "fp8_weight_cache_launches_avoided_per_update": 531
+    },
+    {
+      "model": "350m",
+      "sequence": 4096,
+      "microbatch_rows": 1,
+      "accumulations": 2,
+      "checkpoint_blocks": 1,
+      "streaming_graph_bytes": 11653890048,
+      "logical_mib": {
+        "bf16_fused": 16526.8,
+        "fp8_fused": 16872.7,
+        "fp8_cached_fused": 17369.0
+      },
+      "fp8_forward": 169,
+      "fp8_weight_cache_launches_avoided_per_update": 531
+    },
+    {
+      "model": "350m",
+      "sequence": 4096,
+      "microbatch_rows": 1,
+      "accumulations": 2,
+      "checkpoint_blocks": 2,
+      "streaming_graph_bytes": 11465146368,
+      "logical_mib": {
+        "bf16_fused": 16346.8,
+        "fp8_fused": 16726.4,
+        "fp8_cached_fused": 17189.0
+      },
+      "fp8_forward": 179,
+      "fp8_weight_cache_launches_avoided_per_update": 531
+    },
+    {
+      "model": "500m",
+      "sequence": 1024,
+      "microbatch_rows": 1,
+      "accumulations": 8,
+      "checkpoint_blocks": 1,
+      "streaming_graph_bytes": 4454379520,
+      "logical_mib": {
+        "bf16_fused": 11858.6,
+        "fp8_fused": 12164.9,
+        "fp8_cached_fused": 12860.8,
+        "bf16_dense": 17514.7
+      },
+      "fp8_forward": 193,
+      "fp8_weight_cache_launches_avoided_per_update": 4242
+    },
+    {
+      "model": "500m",
+      "sequence": 1536,
+      "microbatch_rows": 1,
+      "accumulations": 5,
+      "checkpoint_blocks": 1,
+      "streaming_graph_bytes": 6184806400,
+      "logical_mib": {
+        "bf16_fused": 13508.9,
+        "fp8_fused": 13838.2,
+        "fp8_cached_fused": 14534.7
+      },
+      "fp8_forward": 193,
+      "fp8_weight_cache_launches_avoided_per_update": 2424
+    },
+    {
+      "model": "500m",
+      "sequence": 2048,
+      "microbatch_rows": 1,
+      "accumulations": 4,
+      "checkpoint_blocks": 1,
+      "streaming_graph_bytes": 7915233280,
+      "logical_mib": {
+        "bf16_fused": 15159.1,
+        "fp8_fused": 15511.6,
+        "fp8_cached_fused": 16208.6
+      },
+      "fp8_forward": 193,
+      "fp8_weight_cache_launches_avoided_per_update": 1818
+    }
+  ]
+}

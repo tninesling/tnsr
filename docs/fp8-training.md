@@ -5,6 +5,10 @@ FP8 training. The same choice is available through
 `tnsr::training::MixedOptions { native_fp8: true, ..Default::default() }`
 with the CUDA feature. The default trainer keeps its existing precision.
 
+See the [Rust agent comparison](agent-schedule-study.md) for the weighted
+training graph, streaming memory estimates and a matched GPU experiment
+for BF16 scheduling and FP8 weight reuse.
+
 ## What the trainer runs
 
 Autograd records the relationship between a rank-two matmul and its two

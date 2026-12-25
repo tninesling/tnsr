@@ -4,7 +4,7 @@
 //! online softmax statistics and the running numerator stay f32; MMA operands
 //! (including unnormalized probabilities) and the final output are BF16.
 use super::AttentionScan;
-use crate::mma::{convert, fragment, mma};
+use crate::mma::{fragment, mma};
 use crate::tensor::{BinaryOp, UnaryOp};
 use crate::tile::*;
 use anyhow::{Context, Result, ensure};
@@ -79,8 +79,7 @@ fn schedule(m: usize, n: usize, k: usize) -> MatMulSchedule {
     )
 }
 fn to_shared(b: &mut ScalarBuilder, dest: TileVar, src: TileVar) {
-    convert(b, dest, src);
-    b.barrier();
+    crate::mma::exchange(b, dest, src);
 }
 // Every thread participates in barriers; predicates only surround scalar memory.
 fn distribute(
@@ -90,8 +89,7 @@ fn distribute(
     f: impl FnOnce(&mut ScalarBuilder, Expr) -> Result<()>,
 ) -> Result<()> {
     let name = b.loop_name("stage");
-    b.fold(name, ix(count.div_ceil(threads)), vec![], |b, i| {
-        let offset = i * threads + Expr::ThreadIdx(Dim::Y) * 32usize + Expr::ThreadIdx(Dim::X);
+    crate::mma::distribute(b, name, count.div_ceil(threads), threads, |b, offset| {
         b.when(lt(offset.clone(), ix(count)), |b| f(b, offset))
     })
 }
@@ -104,16 +102,19 @@ fn stage_operand(
     mut f: impl FnMut(&mut ScalarBuilder, Expr) -> Result<()>,
 ) -> Result<()> {
     let name = b.loop_name("operand");
-    b.fold(name, ix(count.div_ceil(threads * 4)), vec![], |b, i| {
-        for round in 0..4 {
-            let offset = i.clone() * (threads * 4)
-                + Expr::ThreadIdx(Dim::Y) * 32usize
-                + Expr::ThreadIdx(Dim::X)
-                + ix(round * threads);
-            b.when(lt(offset.clone(), ix(count)), |b| f(b, offset))?;
-        }
-        Ok(())
-    })
+    crate::mma::distribute(
+        b,
+        name,
+        count.div_ceil(threads * 4),
+        threads * 4,
+        |b, base| {
+            for round in 0..4 {
+                let offset = base.clone() + ix(round * threads);
+                b.when(lt(offset.clone(), ix(count)), |b| f(b, offset))?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Launch dimensions must match the query tile height chosen by the builder.

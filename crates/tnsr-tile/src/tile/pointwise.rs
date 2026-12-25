@@ -33,13 +33,10 @@ impl F32Pointwise {
         outputs: &[NodeIndex],
     ) -> Result<Self> {
         let node = |n| graph.graph.node_weight(n).context("unknown pointwise node");
-        let shape = node(
-            *outputs
-                .first()
-                .context("pointwise region requires outputs")?,
-        )?
-        .shape()
-        .clone();
+        let &first = outputs
+            .first()
+            .context("pointwise region requires outputs")?;
+        let shape = node(first)?.shape().clone();
         extent(&shape)?;
         let dtypes = value_dtypes(graph);
         let mut slots = HashMap::new();
@@ -71,25 +68,7 @@ impl F32Pointwise {
                         Node::Constant { .. } | Node::Reshape { .. } | Node::BroadcastAxis { .. }
                     ) =>
                     {
-                        let mut origin = n;
-                        while matches!(
-                            graph[origin],
-                            Node::Reshape { .. } | Node::BroadcastAxis { .. }
-                        ) {
-                            let [parent] = graph.inputs(origin)[..] else {
-                                anyhow::bail!("invalid scalar view")
-                            };
-                            ensure!(
-                                !slots.contains_key(&parent),
-                                "cannot inline a bound view source"
-                            );
-                            origin = parent;
-                        }
-                        let Node::Constant { data, .. } = &graph[origin] else {
-                            anyhow::bail!("only literal views are supported")
-                        };
-                        ensure!(data.len() == 1, "expected a scalar constant");
-                        Source::Literal(data[0])
+                        Source::Literal(literal(graph, n, &slots)?)
                     }
                     None => {
                         stack.push((n, true));
@@ -208,6 +187,34 @@ impl F32Pointwise {
     }
 }
 
+// Scalar constants acquire reshape and broadcast nodes when combined
+// with tensors. Never look through a caller-supplied boundary to fold them.
+fn literal<G>(
+    graph: &TensorGraph<f32, G>,
+    mut n: NodeIndex,
+    slots: &HashMap<NodeIndex, usize>,
+) -> Result<f32> {
+    for _ in 0..graph.len() {
+        match &graph[n] {
+            Node::Constant { data, shape } if data.len() == 1 && shape.iter().all(|&d| d == 1) => {
+                return Ok(data[0]);
+            }
+            Node::Reshape { .. } | Node::BroadcastAxis { .. } => {
+                let [parent] = graph.inputs(n)[..] else {
+                    anyhow::bail!("invalid scalar view")
+                };
+                ensure!(
+                    !slots.contains_key(&parent),
+                    "cannot inline a bound view source"
+                );
+                n = parent;
+            }
+            _ => anyhow::bail!("expected a scalar constant"),
+        }
+    }
+    anyhow::bail!("cyclic scalar view")
+}
+
 pub(super) fn extent(shape: &[usize]) -> Result<usize> {
     ensure!(!shape.contains(&0), "pointwise extent must be positive");
     let n = shape.iter().try_fold(1usize, |n, &d| {
@@ -216,4 +223,131 @@ pub(super) fn extent(shape: &[usize]) -> Result<usize> {
     })?;
     ensure!(i64::try_from(n).is_ok(), "pointwise extent exceeds i64");
     Ok(n)
+}
+
+#[cfg(test)]
+impl F32Pointwise {
+    // Evaluate one lane of the actual lowering, including input and output slots.
+    pub(super) fn evaluate(&self, inputs: &[f32]) -> Vec<f32> {
+        use crate::tensor::{BinaryOp, UnaryOp};
+        let mut values = HashMap::<TileVar, f32>::new();
+        let mut outputs = Vec::new();
+        for stmt in self.lower("test", self.shape()).unwrap().body.stmts {
+            let var = |expr: &ScalarExpr| match expr {
+                ScalarExpr::Var(v) => values[v],
+                _ => panic!("expected scalar SSA reference"),
+            };
+            let (dest, value) = match stmt {
+                Stmt::BoundsCheck { .. } | Stmt::AllocTile { .. } => continue,
+                Stmt::LoadScalar {
+                    dest,
+                    source: ScalarMemory::Global(name),
+                    ..
+                } => (
+                    dest,
+                    inputs[name["input_".len()..].parse::<usize>().unwrap()],
+                ),
+                Stmt::SetScalar { dest, value } => (
+                    dest,
+                    match value {
+                        ScalarExpr::Constant(x) => x,
+                        ScalarExpr::Unary { op, value } => {
+                            let x = var(&value);
+                            match op {
+                                UnaryOp::Neg => -x,
+                                UnaryOp::Exp => x.exp(),
+                                UnaryOp::Log => x.ln(),
+                                UnaryOp::Relu => x.max(0.0),
+                            }
+                        }
+                        ScalarExpr::Binary {
+                            op: ScalarBinaryOp::Arithmetic(op),
+                            lhs,
+                            rhs,
+                        } => {
+                            let (a, b) = (var(&lhs), var(&rhs));
+                            match op {
+                                BinaryOp::Add => a + b,
+                                BinaryOp::Sub => a - b,
+                                BinaryOp::Mul => a * b,
+                                BinaryOp::Div => a / b,
+                            }
+                        }
+                        _ => panic!("unexpected scalar instruction"),
+                    },
+                ),
+                Stmt::Gt { dest, a, b } => (dest, if values[&a] > values[&b] { 1.0 } else { 0.0 }),
+                Stmt::Mask {
+                    dest,
+                    values: x,
+                    condition,
+                } => (
+                    dest,
+                    if values[&condition] != 0.0 {
+                        values[&x]
+                    } else {
+                        0.0
+                    },
+                ),
+                Stmt::StoreScalar {
+                    target: ScalarMemory::Global(name),
+                    value,
+                    ..
+                } => {
+                    assert_eq!(name, format!("output_{}", outputs.len()));
+                    outputs.push(values[&value]);
+                    continue;
+                }
+                _ => panic!("unexpected pointwise instruction"),
+            };
+            values.insert(dest, value);
+        }
+        outputs
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tensor::TensorExpr;
+
+    #[test]
+    fn shared_values_constants_and_abi_order() -> Result<()> {
+        let a = TensorExpr::input("a", vec![2, 3]);
+        let b = TensorExpr::input("b", vec![2, 3]);
+        let graph: TensorGraph<f32> = ((a - b) * -2.0).into();
+        let &out = graph.toposort().last().unwrap();
+        let sub = graph.inputs(out)[0];
+        let [a, b] = graph.inputs(sub)[..] else {
+            panic!()
+        };
+        let slice = F32Pointwise::extract(&graph, &[b, a], &[out, sub, a])?;
+        assert_eq!(slice.used_inputs().collect::<Vec<_>>(), [a, b]);
+        assert_eq!(slice.operation_count(), 5);
+        assert_eq!(slice.operations().len(), 2);
+        assert_eq!(slice.evaluate(&[1.0, 2.5]), [-3.0, 1.5, 2.5]);
+        assert!(slice.lower("bad", &[3, 2]).is_err());
+        let saved = F32Pointwise::extract(&graph, &[a, sub, b], &[out])?;
+        assert_eq!(saved.used_inputs().collect::<Vec<_>>(), [sub]);
+        assert_eq!(saved.lower("saved", &[2, 3])?.params.len(), 4);
+        assert_eq!(saved.evaluate(&[f32::NAN, -3., f32::NAN]), [6.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_unknown_boundaries_mixed_values_and_dynamic_broadcasts() {
+        let a = TensorExpr::input("x", vec![3]);
+        let graph: TensorGraph<f32> = (-a.clone().cast(ValueDType::BF16)).into();
+        let &out = graph.toposort().last().unwrap();
+        let cast = graph.inputs(out)[0];
+        let x = graph.inputs(cast)[0];
+        assert!(F32Pointwise::extract(&graph, &[cast], &[out]).is_err());
+        assert!(F32Pointwise::extract(&graph, &[x], &[out]).is_err());
+        assert!(F32Pointwise::extract(&graph, &[x, x], &[x]).is_err());
+        assert!(F32Pointwise::extract(&graph, &[x], &[]).is_err());
+        assert!(F32Pointwise::extract(&graph, &[], &[NodeIndex::end()]).is_err());
+        let graph: TensorGraph<f32> = (a + TensorExpr::input("gain", vec![1])).into();
+        let &out = graph.toposort().last().unwrap();
+        assert!(F32Pointwise::extract(&graph, &[graph.inputs(out)[0]], &[out]).is_err());
+    }
 }

@@ -61,17 +61,7 @@ pub(super) fn view(
     dtype: DType,
     layout: SharedLayout,
 ) -> TileVar {
-    let dest = b.var();
-    b.stmts.push(Stmt::ViewSharedArena {
-        dest,
-        arena,
-        byte_offset: offset,
-        dtype,
-        rows: TILE,
-        cols: TILE,
-        layout,
-    });
-    dest
+    crate::mma::view(b, arena, offset, dtype, TILE, TILE, layout)
 }
 pub(super) use crate::mma::{convert, fragment, mma};
 pub(super) fn schedule(a: SharedLayout, rhs: SharedLayout) -> MatMulSchedule {
@@ -100,12 +90,7 @@ pub(super) fn distribute_named(
     name: String,
     f: impl FnOnce(&mut ScalarBuilder, Expr) -> Result<()>,
 ) -> Result<()> {
-    b.fold(name, ix(TILE * TILE / THREADS), vec![], |b, round| {
-        f(
-            b,
-            round * THREADS + Expr::ThreadIdx(Dim::Y) * 32usize + Expr::ThreadIdx(Dim::X),
-        )
-    })
+    crate::mma::distribute(b, name, TILE * TILE / THREADS, THREADS, f)
 }
 pub(super) fn input_index(shape: Shape, layout: ReadLayout, row: Expr, feature: Expr) -> Expr {
     let sequence = shape.sequence;

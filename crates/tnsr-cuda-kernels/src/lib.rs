@@ -9,7 +9,7 @@ use tnsr_tile::tile;
 pub mod attention;
 pub mod decoder;
 pub mod linear;
-mod mma;
+pub mod mma;
 pub mod norm;
 pub mod optimizer;
 

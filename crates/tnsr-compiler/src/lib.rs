@@ -11,6 +11,7 @@ pub use plan::*;
 pub mod fusion_cost;
 mod lowering;
 mod pointwise;
+pub mod registers;
 pub mod row;
 pub use fusion_cost::{AnalyticalFusionScorer, FusionCost, FusionFeatures, FusionScorer};
 pub use pointwise::PointwisePlan;

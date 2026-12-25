@@ -66,7 +66,8 @@ python3 integrations/inference/check_native_ptq.py "$d/resumed" "$d/mixed.gguf" 
 The Python check requires the [qualification dependencies](local-model-qualification.md).
 It compares packed payload bytes with an independent GGUF implementation.
 `score` resets the KV cache per row and reports mean loss in nats per
-target and perplexity. Evaluation rows can differ in length. The optional
+target and perplexity. Evaluation rows can differ in length. The
+`row_loss_nats` array preserves input order for paired comparisons. The optional
 reference check verifies the export source and compares every vocabulary
 logit to a full forward pass with the export policy and FP32 compute.
 The logit limit tests runtime agreement. Assess model quality separately
@@ -87,7 +88,8 @@ estimator, including at saturated codes. The decoder exposes
 `qat_forward`, `qat_weighted_loss` and `qat_chunked_weighted_loss`.
 The CPU reference path materializes rounded FP32 weights and retains FP32
 optimizer state. Budget memory for both plus gradients and activations.
-CUDA execution of fake quantization is unsupported.
+The `tnsr-hf qat` command runs on CPU. CUDA graph execution is experimental
+and awaits device verification.
 
 ## Step-149 CPU smoke test
 
@@ -107,3 +109,103 @@ FP32 vectors.
 Each comparison covered 245,760 logits. The pilot used ten training targets
 and fifteen evaluation targets. The FP32 control scored slightly better here.
 This sample is too small to establish a quality advantage for either method.
+
+## Compare fine-tuning on held-out code
+
+Use the same `SOURCE` as above and set `CORPUS` to the native scaling corpus
+directory containing the matching tokenizer and packed JSONL splits. The
+[sampler](../integrations/inference/compare_native_qat.py) draws one 33-ID
+window per source document. All 32 predictions must have an active loss
+mask and fall within one document. Sampling validation first excludes
+those document hashes from the fine-tuning sample. Set `--train-rows` and
+`--validation-rows` on `sample` to change the sample size.
+
+```sh
+tool=integrations/inference/compare_native_qat.py
+d=$(mktemp -d "$PWD/target/quality.XXXXXX")
+python3 "$tool" sample "$CORPUS" "$d/data" > "$d/inputs.json"
+steps=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["train"]["rows"])' "$d/inputs.json")
+for arm in dense qat; do
+    if [ "$arm" = dense ]; then
+        matrices=f32
+        embedding=f32
+    else
+        matrices=q4_0
+        embedding=q8_0
+    fi
+    "$hf" qat --init-from "$SOURCE" --data "$d/data/train.json" --output "$d/$arm" \
+        --steps "$steps" --precision f32 --lr 0.0001 --start-step 0 \
+        --matrices "$matrices" --embedding "$embedding" > "$d/$arm-training.json"
+done
+for arm in original-f32 baseline dense qat; do
+    case "$arm" in
+        original-f32) bundle=$SOURCE; matrices=f32; embedding=f32 ;;
+        baseline) bundle=$SOURCE; matrices=q4_0; embedding=q8_0 ;;
+        *) bundle=$d/$arm; matrices=q4_0; embedding=q8_0 ;;
+    esac
+    "$hf" quantize "$bundle" "$CORPUS/tokenizer.json" "$d/$arm.gguf" \
+        --format "$matrices" --embedding-format "$embedding" > "$d/$arm-export.json"
+    "$hf" score "$d/$arm.gguf" --data "$d/data/validation.json" > "$d/$arm-score.json"
+done
+python3 "$tool" compare "$d/dense-score.json" "$d/qat-score.json"
+```
+
+### Results on the 126M step-149 checkpoint
+
+The [paired comparison](benchmarks/native-qat-quality.json) used the
+scaling-v1 corpus. Each fine-tuning run started from the same FP32 weights
+with fresh Adam state, a learning rate of 0.0001 and 12 updates on 384
+targets. Validation covered 1,024 targets in 32 distinct documents.
+Both trained exports matched the independent GGUF reference on all 114
+tensors and occupied 77,352,960 bytes each.
+
+| Training | Export | Loss (nats/target) | Perplexity |
+| --- | --- | ---: | ---: |
+| Original | FP32 | 8.760281 | 6,375.90 |
+| Original | Q4_0 projections, Q8_0 embedding | 8.756904 | 6,354.41 |
+| FP32 fine-tuning | Q4_0 projections, Q8_0 embedding | 8.678044 | 5,872.55 |
+| QAT from update one | Q4_0 projections, Q8_0 embedding | 8.679789 | 5,882.81 |
+
+FP32 fine-tuning followed by mixed export had lower loss on 27 of 32
+documents. QAT increased mean loss by 0.001745 nats per target. A paired
+bootstrap over the documents gave a 95% interval of +0.000955 to +0.002519
+nats (10,000 resamples). This interval reflects evaluation sample variation
+for this pair of checkpoints. It does not cover training variation across
+seeds, learning rates or warmup schedules. The main improvement in this run
+came from the extra training. Use FP32 fine-tuning followed by mixed export
+as the baseline for future experiments.
+
+The QAT job was interrupted during publication after writing the completed
+step-12 files. A byte-identical copy of the staged bundle passed descriptor,
+model, optimizer, configuration and state checksum checks. A separate
+resume reached update 13. Only step 12 was used for comparison.
+
+## CUDA graph verification
+
+The CUDA backend lowers each fake quantization node to one warp per 32
+weights. Each warp finds the block scale, simulates the signed codes and
+writes reconstructed FP32 values. Q4_0 takes the sign of the first absolute
+maximum. Rounding uses the unrounded scale for codes and the FP16 scale for
+reconstruction. Gradients follow the core straight-through rule. The kernel
+writes NaNs throughout a block with a nonfinite weight or an unrepresentable
+scale. Check finiteness before updating parameters. The CPU reference reports
+a conversion error directly.
+
+For device-free verification, set `TNSR_PTXAS` to a CUDA assembler executable
+to include PTX assembly. Without it, the tests still check the generated IR
+and PTX. The scalar rounding test targets SM80. The differentiated graph and
+one-layer decoder tests target SM89.
+
+```sh
+cargo test --locked -p tnsr-cuda-kernels --lib quantization
+cargo test --locked -p tnsr-cuda --features cuda --lib -- fake_quantize_offline scalar_rounding
+```
+
+Once a CUDA device is available, run the two explicitly ignored device
+tests. They compare both formats against CPU output, exercise BF16 casts,
+change master weights across replay, and compare decoder loss and parameter
+gradients to the CPU reference.
+
+```sh
+cargo test --locked -p tnsr-cuda --features cuda --lib fake_quantize_cuda -- --ignored
+```

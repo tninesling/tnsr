@@ -7,7 +7,8 @@ and explained in [the parity report](../transformer-training-parity.md).
 
 For inference, see the [Qwen CUDA and llama.cpp trials](../qwen-throughput.md),
 [native Rust LM quantization](../native-quantization.md),
-[CPU quantization-aware training and restart checks](../quantization-aware-training.md)
+[CPU quantization-aware training and restart checks](../quantization-aware-training.md),
+[paired QAT and post-training export results](native-qat-quality.json)
 and the [SmolLM2 FP32 and Q8_0 comparison](../quantization-comparison.md).
 
 Large captures are intentionally excluded from Git: full raw performance/parity

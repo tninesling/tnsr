@@ -40,7 +40,9 @@ pub use medium_tile_policy::MediumBf16TilePolicy;
 pub mod online_region;
 pub mod reduction_region;
 pub use online_region::{OnlineConsumer, OnlineExpr, OnlineRegion};
+mod pointwise;
 pub mod region;
+pub use pointwise::F32Pointwise;
 pub mod scalar;
 pub use scalar::{
     LoopCarry, ScalarBinaryOp, ScalarBuilder, ScalarExpr, ScalarMemory, ScalarPredicate,

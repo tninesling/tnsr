@@ -143,6 +143,37 @@ impl ScalarBuilder {
         self.set(var, value);
         var
     }
+    // These two operations share Tile statements with the register builder
+    // and require a declared destination, unlike SetScalar.
+    fn register(&mut self) -> TileVar {
+        let var = self.var();
+        self.stmts.push(super::Stmt::AllocTile {
+            var,
+            space: super::MemorySpace::Register,
+            layout: super::TileLayout::ThreadScalar,
+            dtype: super::DType::F32,
+            rows: 1,
+            cols: 1,
+        });
+        var
+    }
+
+    pub fn gt(&mut self, a: TileVar, b: TileVar) -> TileVar {
+        let dest = self.register();
+        self.stmts.push(super::Stmt::Gt { dest, a, b });
+        dest
+    }
+
+    pub fn mask(&mut self, values: TileVar, condition: TileVar) -> TileVar {
+        let dest = self.register();
+        self.stmts.push(super::Stmt::Mask {
+            dest,
+            values,
+            condition,
+        });
+        dest
+    }
+
     pub fn load(&mut self, source: ScalarMemory, index: Expr) -> TileVar {
         let dest = self.var();
         self.stmts.push(super::Stmt::LoadScalar {

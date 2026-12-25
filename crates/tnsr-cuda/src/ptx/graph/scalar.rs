@@ -177,15 +177,7 @@ pub(super) fn lower_scalar_stmt<'a>(
         Stmt::WarpBroadcastLeader { dest, src } => {
             let src = ctx.get_or_alloc_reg(func, *src);
             let dest = ctx.get_or_alloc_reg(func, *dest);
-            let bits = func.add_b32_register();
-            func.add_inst(Inst::mov_b32(bits.clone(), src));
-            let result = func.add_b32_register();
-            func.add_inst(Inst::ShflSyncIdxB32 {
-                dst: result.clone(),
-                src: bits,
-                lane: 0,
-            });
-            func.add_inst(Inst::mov_f32_b32(dest, result));
+            reduction::broadcast_leader(func, src, dest);
         }
         Stmt::WarpReduce {
             dest,
@@ -196,47 +188,12 @@ pub(super) fn lower_scalar_stmt<'a>(
             let src = ctx.get_or_alloc_reg(func, *src);
             let dest = ctx.get_or_alloc_reg(func, *dest);
             func.add_inst(Inst::mov_f32(dest.clone(), src));
-            let identity = if *op == ReduceOp::Max {
-                f32::NEG_INFINITY
+            let tree = if *broadcast {
+                reduction::WarpTree::Butterfly
             } else {
-                0.0
+                reduction::WarpTree::Leader
             };
-            for distance in [16, 8, 4, 2, 1] {
-                let bits = func.add_b32_register();
-                func.add_inst(Inst::mov_b32(bits.clone(), dest.clone()));
-                let shuffled = func.add_b32_register();
-                let peer = func.add_f32_register();
-                if *broadcast {
-                    // A full-warp butterfly visits every lane without edge
-                    // predicates and leaves the result in all lanes.
-                    func.add_inst(Inst::ShflSyncBflyB32 {
-                        dst: shuffled.clone(),
-                        src: bits,
-                        mask: distance,
-                    });
-                    func.add_inst(Inst::mov_f32_b32(peer.clone(), shuffled));
-                } else {
-                    let valid = func.add_predicate_register();
-                    func.add_inst(Inst::shfl_sync_down_b32(
-                        shuffled.clone(),
-                        valid.clone(),
-                        bits,
-                        distance,
-                    ));
-                    func.add_inst(Inst::mov_f32_b32(peer.clone(), shuffled));
-                    func.add_inst(Inst::selp_f32(
-                        peer.clone(),
-                        peer.clone(),
-                        Operand::imm_f32(identity),
-                        valid,
-                    ));
-                }
-                if *op == ReduceOp::Max {
-                    func.add_inst(Inst::max_f32(dest.clone(), dest.clone(), peer));
-                } else {
-                    func.add_inst(Inst::add_f32(dest.clone(), dest.clone(), peer));
-                }
-            }
+            tree.emit(func, *op, &dest);
             if *op == ReduceOp::Mean {
                 func.add_inst(Inst::div_f32(
                     dest.clone(),
@@ -247,6 +204,81 @@ pub(super) fn lower_scalar_stmt<'a>(
         }
         _ => unreachable!("scalar dispatch only accepts scalar statements"),
     }
+}
+
+pub(super) fn binary_stmt<'a>(
+    func: &mut Function<'a>,
+    ctx: &mut LoweringContext<'a>,
+    dest: TileVar,
+    a: TileVar,
+    b: TileVar,
+    op: BinaryOp,
+) {
+    let dest = ctx.get_or_alloc_reg(func, dest);
+    let lhs = ctx.get_or_alloc_reg(func, a);
+    let rhs = ctx.get_or_alloc_reg(func, b);
+    func.add_inst(arithmetic(op, dest, lhs, rhs));
+}
+
+pub(super) fn arithmetic<'a>(
+    op: BinaryOp,
+    dest: Operand<'a, F32>,
+    lhs: Operand<'a, F32>,
+    rhs: Operand<'a, F32>,
+) -> Inst<'a> {
+    match op {
+        BinaryOp::Add => Inst::add_f32(dest, lhs, rhs),
+        BinaryOp::Sub => Inst::sub_f32(dest, lhs, rhs),
+        BinaryOp::Mul => Inst::mul_f32(dest, lhs, rhs),
+        BinaryOp::Div => Inst::div_f32(dest, lhs, rhs),
+    }
+}
+
+pub(super) fn unary_stmt<'a>(
+    func: &mut Function<'a>,
+    ctx: &mut LoweringContext<'a>,
+    dest: TileVar,
+    src: TileVar,
+    op: UnaryOp,
+) {
+    let dest = ctx.get_or_alloc_reg(func, dest);
+    let value = ctx.get_or_alloc_reg(func, src);
+    unary(func, op, Some(dest), value);
+}
+
+/// Statements and fused regions already own an output register. Inline
+/// exponentials and logarithms allocate their intermediate before the result.
+pub(super) fn unary<'a>(
+    func: &mut Function<'a>,
+    op: UnaryOp,
+    dest: Option<Operand<'a, F32>>,
+    value: Operand<'a, F32>,
+) -> Operand<'a, F32> {
+    let value = match op {
+        UnaryOp::Exp => {
+            let scaled = func.add_f32_register();
+            func.add_inst(Inst::mul_f32(
+                scaled.clone(),
+                value,
+                Operand::imm_f32(std::f32::consts::LOG2_E),
+            ));
+            scaled
+        }
+        UnaryOp::Log => {
+            let log = func.add_f32_register();
+            func.add_inst(Inst::lg2_f32(log.clone(), value));
+            log
+        }
+        _ => value,
+    };
+    let out = dest.unwrap_or_else(|| func.add_f32_register());
+    func.add_inst(match op {
+        UnaryOp::Neg => Inst::neg_f32(out.clone(), value),
+        UnaryOp::Relu => Inst::max_f32(out.clone(), value, Operand::imm_f32(0.0)),
+        UnaryOp::Exp => Inst::ex2_f32(out.clone(), value),
+        UnaryOp::Log => Inst::mul_f32(out.clone(), value, Operand::imm_f32(std::f32::consts::LN_2)),
+    });
+    out
 }
 
 fn expression<'a>(
@@ -260,25 +292,15 @@ fn expression<'a>(
         ScalarExpr::Unary { op, value } => {
             let value = expression(func, ctx, value);
             let dest = func.add_f32_register();
-            match op {
-                UnaryOp::Neg => func.add_inst(Inst::neg_f32(dest.clone(), value)),
-                UnaryOp::Relu => {
-                    func.add_inst(Inst::max_f32(dest.clone(), value, Operand::imm_f32(0.0)))
-                }
-                UnaryOp::Exp => return emit_exp(func, value),
-                UnaryOp::Log => return emit_log(func, value),
-            }
-            dest
+            let output = matches!(op, UnaryOp::Neg | UnaryOp::Relu).then_some(dest);
+            unary(func, *op, output, value)
         }
         ScalarExpr::Binary { op, lhs, rhs } => {
             let lhs = expression(func, ctx, lhs);
             let rhs = expression(func, ctx, rhs);
             let dest = func.add_f32_register();
             let inst = match op {
-                ScalarBinaryOp::Arithmetic(BinaryOp::Add) => Inst::add_f32(dest.clone(), lhs, rhs),
-                ScalarBinaryOp::Arithmetic(BinaryOp::Sub) => Inst::sub_f32(dest.clone(), lhs, rhs),
-                ScalarBinaryOp::Arithmetic(BinaryOp::Mul) => Inst::mul_f32(dest.clone(), lhs, rhs),
-                ScalarBinaryOp::Arithmetic(BinaryOp::Div) => Inst::div_f32(dest.clone(), lhs, rhs),
+                ScalarBinaryOp::Arithmetic(op) => arithmetic(*op, dest.clone(), lhs, rhs),
                 ScalarBinaryOp::DivRn => Inst::DivRnF32 {
                     dst: dest.clone(),
                     a: lhs,

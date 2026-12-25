@@ -46,7 +46,6 @@ impl MatMulRegion {
     }
 
     /// Evaluate a candidate schedule without modifying the region or its input maps.
-    #[cfg(feature = "cuda")]
     pub fn pipeline_schedule(
         &self,
         base: super::MatMulSchedule,

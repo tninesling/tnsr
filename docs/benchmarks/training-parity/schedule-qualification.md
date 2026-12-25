@@ -100,3 +100,28 @@ Run the following command while holding exclusive GPU access. Each
 cargo test --locked -p tnsr-cuda --features cuda,decoder-test-support --lib -- \
   --ignored --test-threads=1 --nocapture qualify_gpu_rows_
 ```
+
+## Complete decoder training steps
+
+The [constructor-time tuner](../../compiler-kernel-inventory.md#measuring-schedules-during-mixed-executor-construction)
+ran on the two-layer synthetic decoder with 4,096 tokens per step, using
+a release build based on `fa4ffad`. Each comparison used four warmups
+and 40 alternating pairs of synchronized forward, backward and Adam steps.
+All 40 pairs favored the tuned executor in both comparisons. Gradient
+norms, clipping scales and update numbers matched throughout. Loss,
+gradients, parameters and Adam moments matched bitwise on the first and
+last steps. See [all timings and decisions](decoder-autotune.json).
+
+| Enabled search | Baseline → tuned setup | Baseline → tuned median step | Paired speedup | Extra setup recovered after |
+|---|---:|---:|---:|---:|
+| BF16 matmuls | 0.51 → 9.98 s | 7.899 → 7.724 ms | 1.023× | ~54,000 steps |
+| BF16 matmuls and softmax | 0.49 → 10.78 s | 7.908 → 7.728 ms | 1.023× | ~57,000 steps |
+
+The estimate divides additional setup time by the median paired step
+saving. Startup varies with the driver compilation cache. These short
+runs suggest similar gains from both settings. Matrix tuning alone is
+the simpler choice for this workload. The isolated sweep above used
+plain BF16 outputs and a different reference schedule. The actual
+executor already applies layout and pipeline heuristics, uses fused
+biases and writes FP32 split-K partials. End-to-end gains also depend
+on how much time the model spends outside these kernels.

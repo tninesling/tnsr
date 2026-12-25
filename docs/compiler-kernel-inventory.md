@@ -468,3 +468,57 @@ one device are a pilot for this procedure. Collect more shapes and
 hardware profiles before enabling a learned dispatch policy.
 
 See the [SM 8.9 qualification results](benchmarks/training-parity/schedule-qualification.md) for the first two device sweeps.
+
+## Measuring schedules during mixed executor construction
+
+`MixedOptions::autotune_matmuls` and `MixedOptions::autotune_softmax` are
+independent switches, both off by default. The transformer training benchmark
+accepts `--autotune-matmuls` and `--autotune-softmax`. Turn on the existing
+attention softmax forward and backward fusions for the latter. Construct
+the executor on an idle GPU. Other workloads can distort the rankings.
+
+The [selector](../crates/tnsr-cuda/src/ptx/mixed/autotune.rs) starts with the
+compiled kernel, its physical inputs and its output precision. For eligible
+single-kernel rank-two BF16 programs it enumerates schedules using the
+rebased operand maps and fused epilogue. For ordinary four-way split-K it
+keeps the chosen packing, the FP32 partials and the original final reduction.
+Explicit NT128 and NN128x64 replacements keep priority. A softmax trial
+preserves the original logical tree and storage types. LayerNorm stays on
+the existing schedule.
+
+Each candidate must compile, fit one resident block without local memory
+and match every output byte on two synthetic inputs. The trials use
+temporary buffers with the same storage extents as the original. A 128 MiB
+device scratch limit applies per search. Unsupported sizes and unavailable
+scratch leave the original kernel in place. CUDA execution errors propagate.
+
+The [timing helper](../crates/tnsr-cuda/src/ptx/timing.rs) measures paired
+CUDA graph replays with rotating and reversing order. The tuner warms each
+graph three times and measures ten rounds of eight launches. Selection
+requires a median speedup of at least 1.05× and wins in at least eight rounds.
+The original kernel wins by default. Only the function and launch geometry
+change. Input pointers, output allocations and replay lifetimes stay intact.
+
+Decisions are reused during one executor build. Matrix keys include the
+region, layout, schedule, epilogue and output dtype. Row keys include the
+original PTX and row count. The cache is discarded before returning the
+executor. A new build measures again. Inspect `MixedInfo.autotune_reports`,
+`autotune_cache_hits` and `autotune_replacements` for actual selections.
+Other policy counters describe the original plan.
+
+To compare both options against the normal executor with exclusive GPU access,
+run the [decoder replay checks](../crates/tnsr-cuda/src/ptx/mixed/autotune/tests.rs).
+
+```sh
+cargo test --release --locked -p tnsr-cuda --features cuda,decoder-test-support --lib -- \
+  --ignored --test-threads=1 --nocapture autotune_decoder_
+```
+
+The synthetic decoder uses two layers, width 256, four heads, hidden width
+683, a vocabulary of 4,096 and eight sequences of length 512. Every update
+uses a permutation of the token rows to avoid atomic embedding collisions.
+Each comparison alternates which executor runs first. It checks gradient
+norms, clipping scales and timesteps on every update and reads back loss,
+gradients, parameters and both Adam moments after the first and last
+updates. `STEP_MS` contains the baseline and tuned step times after four
+warmups, excluding executor setup and validation readbacks.

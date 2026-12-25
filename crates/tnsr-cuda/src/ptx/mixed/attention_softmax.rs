@@ -548,6 +548,24 @@ impl MixedExecutor {
             ],
             zero_before: None,
         });
+        if self.tuner.softmax {
+            with_kernel(&region.program, |k| {
+                self.tuner.row(
+                    &self.stream,
+                    &mut self.info,
+                    k,
+                    &[DType::F32, DType::BF16],
+                    &[
+                        qk.binding,
+                        mask.binding,
+                        probability.binding,
+                        narrowed.binding,
+                    ],
+                    self.kernels.last_mut().context("missing softmax")?,
+                    graph.to_ptx(),
+                )
+            })?;
+        }
         self.values.insert(region.output, probability);
         self.values.insert(region.narrowed, narrowed);
         self.info.attention_softmax_regions += 1;

@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use cudarc::{
     driver::{
         CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, DeviceRepr, LaunchConfig,
-        PushKernelArg, sys,
+        PushKernelArg,
     },
     nvrtc::Ptx,
 };
@@ -342,45 +342,16 @@ fn profile<T: DeviceRepr + Copy + PartialEq + Into<f64>, Info>(
         valid.contains(&baseline),
         "invalid incumbent output for {label}"
     );
-    let mut captures = Vec::new();
-    for &id in &valid {
-        let kernel = &kernels[id];
-        stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        let recorded = (|| {
-            for _ in 0..LAUNCHES {
-                launch(kernel)?;
-            }
-            Ok::<_, anyhow::Error>(())
-        })();
-        let ended = stream.end_capture(
-            sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
-        );
-        recorded?;
-        captures.push(ended?.context("empty tuning graph")?);
+    let samples = crate::ptx::timing::graph_samples(
+        stream,
+        valid.len(),
+        ROUNDS,
+        usize::try_from(LAUNCHES)?,
+        4,
+        |i| launch(&kernels[valid[i]]),
+    )?;
+    for (id, times) in valid.into_iter().zip(samples) {
+        kernels[id].samples = times;
     }
-    for capture in &captures {
-        for _ in 0..4 {
-            capture.launch()?;
-        }
-    }
-    stream.synchronize()?;
-    for iteration in 0..ROUNDS {
-        let mut order: Vec<usize> = (0..valid.len()).collect();
-        let count = order.len();
-        order.rotate_left((iteration / 2) % count);
-        if iteration % 2 == 1 {
-            order.reverse();
-        }
-        for index in order {
-            let start = stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
-            captures[index].launch()?;
-            let end = stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
-            let us = f64::from(start.elapsed_ms(&end)?) * 1000.0 / f64::from(LAUNCHES);
-            ensure!(us.is_finite() && us > 0.0, "invalid event time for {label}");
-            kernels[valid[index]].samples.push(us);
-        }
-    }
-    stream.synchronize()?;
-
     Ok(())
 }

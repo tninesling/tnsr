@@ -316,6 +316,18 @@ impl MixedExecutor {
             ],
             zero_before: None,
         });
+        if self.tuner.matmul
+            && self.split_k_bf16_tile_policy == crate::tile::SplitKBf16TilePolicy::Off
+        {
+            let bindings = [operands[0].binding, operands[1].binding, partial.binding];
+            self.tuner.gemm(
+                &self.stream,
+                &mut self.info,
+                &region,
+                &bindings,
+                self.kernels.last_mut().context("missing partial")?,
+            )?;
+        }
         let (_, output) = self.alloc(node, vec![m, n], DType::BF16)?;
         let len = m.checked_mul(n).context("split matmul output overflow")?;
         let mut ir = TileIRBuilder::new();

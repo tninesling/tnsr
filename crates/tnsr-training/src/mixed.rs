@@ -14,6 +14,10 @@ pub struct TrainingPatterns {
 /// Opt-in mixed execution experiments. Existing constructors retain defaults.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MixedOptions {
+    /// Benchmark legal BF16 matrix schedules at construction on private scratch buffers.
+    pub autotune_matmuls: bool,
+    /// Search order-preserving warp schedules for enabled fused attention softmax passes.
+    pub autotune_softmax: bool,
     /// Require exactly this many streaming causal training pairs (zero disables).
     /// Changes BF16 rounding boundaries. Unsupported plans fail before execution
     /// instead of silently allocating dense attention. Requires resident execution.
@@ -94,6 +98,10 @@ pub struct MixedOptions {
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct MixedInfo {
+    /// Unique measurements and cache hits during construction, before graph capture.
+    pub autotune_reports: Vec<String>,
+    pub autotune_cache_hits: usize,
+    pub autotune_replacements: usize,
     pub streaming_attention_pairs: usize,
     pub streaming_attention_workspace_bytes: usize,
     /// Actually installed complete three-kernel numerical-screen pairs.

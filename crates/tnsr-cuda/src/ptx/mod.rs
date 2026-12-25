@@ -17,6 +17,7 @@ mod row_machine;
 mod row_tuning;
 mod sources;
 pub mod target;
+mod timing;
 pub mod types;
 
 pub use codegen::*;

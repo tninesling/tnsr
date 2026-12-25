@@ -170,14 +170,6 @@ impl TileGraph {
                         .get(&idx)
                         .map(|v| v.iter().map(|s| s.as_slice()).collect::<Vec<_>>())
                         .unwrap_or_default();
-                    let mut ir = Self::lower_node(
-                        node.clone(),
-                        D::TILE_DTYPE,
-                        &shape,
-                        &input_shapes,
-                        supports_tf32,
-                        schedules.get(&idx).copied(),
-                    );
                     let inputs = tensor_graph.inputs(idx);
                     let index_slot = match node {
                         TensorGraphNode::Embedding { .. }
@@ -186,12 +178,22 @@ impl TileGraph {
                         TensorGraphNode::EmbeddingBackward { .. } => Some(0),
                         _ => None,
                     };
-                    if let Some(slot) = index_slot
-                        && matches!(
+                    let typed_slot = index_slot.filter(|&slot| {
+                        matches!(
                             tensor_graph[inputs[slot]],
                             TensorGraphNode::IndexSource { .. }
                         )
-                    {
+                    });
+                    let mut ir = Self::lower_node(
+                        node.clone(),
+                        D::TILE_DTYPE,
+                        &shape,
+                        &input_shapes,
+                        typed_slot.is_some(),
+                        supports_tf32,
+                        schedules.get(&idx).copied(),
+                    );
+                    if let Some(slot) = typed_slot {
                         ir.params[slot].dtype = DType::U32;
                     }
                     ir
@@ -329,6 +331,7 @@ impl TileGraph {
         dtype: DType,
         shape: &[usize],
         input_shapes: &[&[usize]],
+        typed_indices: bool,
         supports_tf32: bool,
         schedule: Option<MatMulSchedule>,
     ) -> TileIR {
@@ -380,7 +383,13 @@ impl TileGraph {
             TensorGraphNode::Embedding { .. } => {
                 let weight_shape = input_shapes[0];
                 assert_eq!(weight_shape.len(), 2, "embedding weight must have rank 2");
-                Self::lower_embedding(dtype, weight_shape[0], weight_shape[1], input_shapes[1])
+                Self::lower_embedding(
+                    dtype,
+                    weight_shape[0],
+                    weight_shape[1],
+                    input_shapes[1],
+                    typed_indices,
+                )
             }
             TensorGraphNode::EmbeddingBackward { .. } => {
                 assert_eq!(shape.len(), 2, "embedding gradient must have rank 2");
@@ -486,6 +495,7 @@ impl TileGraph {
         vocabulary: usize,
         width: usize,
         indices_shape: &[usize],
+        typed_indices: bool,
     ) -> TileIR {
         let index_count = indices_shape.iter().product();
         let mut builder = TileIRBuilder::new();
@@ -494,7 +504,23 @@ impl TileGraph {
         builder.add_param("indices", dtype, true);
         builder.add_param("output", dtype, false);
         builder.bounds_check(index_count * width);
-        builder.embedding(vocabulary, width, index_count);
+        if typed_indices {
+            use super::{ScalarBuilder, ScalarMemory::Global};
+            let mut b = ScalarBuilder::default();
+            let tid = Self::global_tid();
+            let width = width.max(1);
+            let row = b.load_index(
+                "row",
+                "indices",
+                Expr::FloorDiv(Box::new(tid.clone()), width),
+            );
+            let col = Expr::Mod(Box::new(tid.clone()), width);
+            let value = b.gather(Global("weight".into()), row, width, col);
+            b.store(Global("output".into()), tid, value);
+            builder.extend_body(b.stmts);
+        } else {
+            builder.embedding(vocabulary, width, index_count);
+        }
         builder.finish()
     }
 

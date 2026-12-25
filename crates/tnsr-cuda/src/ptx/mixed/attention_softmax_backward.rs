@@ -7,12 +7,14 @@
 //! still apply. No mask, zero-probability, or nonfinite shortcut is introduced.
 use super::*;
 use crate::tensor::{BinaryOp, ReduceOp};
+use crate::tile::TileIR;
+#[cfg(test)]
 use crate::tile::{
-    Block, Dim, Expr, KernelParam, MemorySpace, ScalarBinaryOp, ScalarBuilder, ScalarExpr,
-    ScalarMemory, ScalarPredicate, SharedLayout, Stmt, TileIR, TileLayout,
+    Block, Dim, Expr, ScalarBinaryOp, ScalarExpr, ScalarMemory, ScalarPredicate, Stmt,
 };
 use petgraph::Direction;
 use std::collections::HashSet;
+use tnsr_compiler::row::{Precision, RowKernel, RowLayout::Matrix, RowOp};
 
 const COLUMNS: usize = 512;
 const THREADS: usize = 128;
@@ -242,91 +244,40 @@ fn recognize_one<G>(
         members,
     })
 }
-fn arithmetic(op: BinaryOp, a: impl Into<ScalarExpr>, b: impl Into<ScalarExpr>) -> ScalarExpr {
-    ScalarExpr::binary(ScalarBinaryOp::Arithmetic(op), a, b)
-}
+
+/// Keep the product and its row sum together in the compact softmax VJP.
 pub(super) fn row_ir() -> Result<TileIR> {
-    let mut b = ScalarBuilder::default();
-    let shared = b.var();
-    b.stmts.push(Stmt::AllocTile {
-        var: shared,
-        space: MemorySpace::Shared,
-        layout: TileLayout::Shared(SharedLayout::row_major(THREADS)),
-        dtype: DType::F32,
-        rows: 1,
-        cols: THREADS,
-    });
-    let lane = Expr::ThreadIdx(Dim::X);
-    let row = Expr::BlockIdx(Dim::X);
-    let dot = b.value(ScalarExpr::Constant(0.));
-    let mut pairs = Vec::new();
-    for part in 0..4 {
-        let index = row.clone() * COLUMNS + lane.clone() + Expr::Const((part * THREADS) as i64);
-        let p = b.load(ScalarMemory::Global("probability".into()), index.clone());
-        let g = b.load(ScalarMemory::Global("incoming".into()), index);
-        let product = b.value(arithmetic(BinaryOp::Mul, p, g));
-        b.set(dot, arithmetic(BinaryOp::Add, dot, product));
-        pairs.push((p, g));
+    const SCALE: usize = 6;
+    let ops = [
+        RowOp::Input {
+            slot: 0,
+            layout: Matrix,
+        },
+        RowOp::Input {
+            slot: 1,
+            layout: Matrix,
+        },
+        RowOp::Binary(BinaryOp::Mul, 0, 1),
+        RowOp::Reduce(ReduceOp::Sum, 2),
+        RowOp::Binary(BinaryOp::Sub, 1, 3),
+        RowOp::Binary(BinaryOp::Mul, 0, 4),
+        RowOp::Constant(0.125),
+        RowOp::Binary(BinaryOp::Mul, 5, SCALE),
+    ];
+    let mut precision = [Precision::Ordinary; 8];
+    precision[SCALE] = Precision::Inline;
+    RowKernel {
+        name: "attention_softmax_backward_512",
+        width: COLUMNS,
+        lanes: THREADS,
+        ops: &ops,
+        precision: &precision,
+        inputs: &[("probability", DType::F32), ("incoming", DType::BF16)],
+        outputs: &[("narrowed", 7, Matrix)],
     }
-    b.store(ScalarMemory::Shared(shared), lane.clone(), dot);
-    b.barrier();
-    for stride in [64, 32, 16, 8, 4, 2, 1] {
-        b.when(
-            ScalarPredicate::IndexLt {
-                lhs: lane.clone(),
-                rhs: Expr::Const(stride),
-            },
-            |b| {
-                let peer = b.load(
-                    ScalarMemory::Shared(shared),
-                    lane.clone() + Expr::Const(stride),
-                );
-                b.set(dot, arithmetic(BinaryOp::Add, dot, peer));
-                b.store(ScalarMemory::Shared(shared), lane.clone(), dot);
-                Ok(())
-            },
-        )?;
-        b.barrier();
-    }
-    let dot = b.load(ScalarMemory::Shared(shared), Expr::Const(0));
-    b.barrier();
-    for (part, (p, g)) in pairs.into_iter().enumerate() {
-        let centered = b.value(arithmetic(BinaryOp::Sub, g, dot));
-        let derivative = b.value(arithmetic(BinaryOp::Mul, p, centered));
-        let scaled = b.value(arithmetic(
-            BinaryOp::Mul,
-            derivative,
-            ScalarExpr::Constant(0.125),
-        ));
-        b.store(
-            ScalarMemory::Global("narrowed".into()),
-            row.clone() * COLUMNS + lane.clone() + Expr::Const((part * THREADS) as i64),
-            scaled,
-        );
-    }
-    Ok(TileIR {
-        kernel_name: "attention_softmax_backward_512".into(),
-        params: vec![
-            KernelParam {
-                name: "probability".into(),
-                dtype: DType::F32,
-                is_input: true,
-            },
-            KernelParam {
-                name: "incoming".into(),
-                dtype: DType::BF16,
-                is_input: true,
-            },
-            KernelParam {
-                name: "narrowed".into(),
-                dtype: DType::BF16,
-                is_input: false,
-            },
-        ],
-        body: Block { stmts: b.stmts },
-        shared_mem_bytes: THREADS * 4,
-    })
+    .lower_streamed(&[DType::BF16])
 }
+
 impl MixedExecutor {
     pub(super) fn attention_softmax_backward(
         &mut self,

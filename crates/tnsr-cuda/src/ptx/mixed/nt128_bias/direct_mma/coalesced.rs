@@ -46,7 +46,7 @@ fn tag(row: usize, col: usize) -> u16 {
 }
 #[test]
 fn coalesced_mma_actual_three_stage_network_byte_coverage_and_sector_geometry() -> Result<()> {
-    let pairs = crate::ptx::graph::explicit_bf16_mma_transpose_pairs();
+    let pairs = crate::ptx::graph::explicit_bf16_mma_transpose_pairs(3);
     assert_eq!(pairs.len(), 12);
     for mask in [4, 8, 16] {
         assert_eq!(pairs.iter().filter(|p| p.0 == mask).count(), 4);

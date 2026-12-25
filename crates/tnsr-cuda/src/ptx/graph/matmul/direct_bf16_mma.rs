@@ -2,11 +2,7 @@
 //! No WMMA fragment is consumed here. A/B each load adjacent BF16 pairs.
 use super::*;
 pub(super) mod coalesced;
-pub(super) mod coalesced_nn_rectangular;
-mod ldmatrix;
-#[cfg(test)]
-mod ldmatrix_nn;
-pub(super) mod ldmatrix_nn_rectangular;
+pub(super) mod ldmatrix;
 fn constant(value: usize) -> Expr {
     Expr::Const(i64::try_from(value).expect("bounded fragment coordinate"))
 }
@@ -19,20 +15,19 @@ pub(super) fn lower<'a>(
     b: TileVar,
     schedule: &crate::tile::MatMulSchedule,
 ) {
-    if ctx.tile_layouts[&dest] == TileLayout::Bf16MmaAccumulator128x64LdmatrixNn {
-        ldmatrix_nn_rectangular::lower(func, ctx, dest, a, b, schedule);
-        return;
-    }
-    #[cfg(test)]
-    if ctx.tile_layouts[&dest] == TileLayout::Bf16MmaAccumulator128LdmatrixNn {
-        ldmatrix_nn::lower(func, ctx, dest, a, b, schedule);
-        return;
-    }
-    if ctx.tile_layouts[&dest] == TileLayout::Bf16MmaAccumulator128Ldmatrix {
-        ldmatrix::lower(func, ctx, dest, a, b, schedule);
-    } else {
+    match ctx.tile_layouts[&dest] {
+        TileLayout::Bf16MmaAccumulator128x64LdmatrixNn
+        | TileLayout::Bf16MmaAccumulator128Ldmatrix => {
+            ldmatrix::lower(func, ctx, dest, a, b, schedule)
+        }
         #[cfg(test)]
-        lower_scalar(func, ctx, dest, a, b, schedule);
+        TileLayout::Bf16MmaAccumulator128LdmatrixNn => {
+            ldmatrix::lower(func, ctx, dest, a, b, schedule)
+        }
+        #[cfg(test)]
+        _ => lower_scalar(func, ctx, dest, a, b, schedule),
+        #[cfg(not(test))]
+        _ => (),
     }
 }
 

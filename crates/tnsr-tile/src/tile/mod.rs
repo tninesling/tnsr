@@ -39,8 +39,11 @@ mod medium_tile_policy;
 pub use medium_tile_policy::MediumBf16TilePolicy;
 pub mod online_region;
 pub mod reduction_region;
+pub mod row_tree;
 pub use online_region::{OnlineConsumer, OnlineExpr, OnlineRegion};
+mod pointwise;
 pub mod region;
+pub use pointwise::F32Pointwise;
 pub mod scalar;
 pub use scalar::{
     LoopCarry, ScalarBinaryOp, ScalarBuilder, ScalarExpr, ScalarMemory, ScalarPredicate,
@@ -75,3 +78,6 @@ pub use indexed_sum::{IndexedOperand, IndexedSource, IndexedSum};
 mod segments;
 
 pub mod swiglu;
+
+mod vjp;
+pub use vjp::PointwiseVjp;

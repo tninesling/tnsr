@@ -29,7 +29,23 @@ pub(super) fn lower<'a>(
     // Both mutually exclusive paths use one static allocation. The baseline
     // accesses its first128 entries and retains precisely its old mapping.
     ctx.column_reduction_shared_bytes = Some(tile.shared_bytes);
-    lower_cooperative_reduction_region(func, ctx, region, 128, true);
+    debug_assert_eq!(
+        region.schedule,
+        crate::tile::ReductionSchedule::Block { threads: 128 }
+    );
+    reduction::lower_fibers(func, ctx, region);
+}
+
+fn split_index<'a>(
+    func: &mut Function<'a>,
+    index: Operand<'a, U64>,
+    width: usize,
+) -> (Operand<'a, U64>, Operand<'a, U64>) {
+    let group = quotient_u64(func, index.clone(), width);
+    let start = multiply_u64(func, group.clone(), width);
+    let local = func.add_u64_register();
+    func.add_inst(Inst::sub_u64(local.clone(), index, start));
+    (group, local)
 }
 
 fn lower_columns<'a>(
@@ -38,58 +54,12 @@ fn lower_columns<'a>(
     region: &crate::tile::ReductionRegion,
     tile: crate::tile::ColumnReductionTile,
 ) {
-    let q = tile.columns_per_block as u64;
-    let threads = u64::from(tile.threads);
-    let global_tid = global_linear_tid(func);
-    let block = func.add_u64_register();
-    func.add_inst(Inst::div_u64(
-        block.clone(),
-        global_tid.clone(),
-        Operand::imm_u64(threads),
-    ));
-    let consumed = func.add_u64_register();
-    func.add_inst(Inst::mul_u64(
-        consumed.clone(),
-        block.clone(),
-        Operand::imm_u64(threads),
-    ));
-    let local = func.add_u64_register();
-    func.add_inst(Inst::sub_u64(local.clone(), global_tid, consumed));
-    let row_lane = func.add_u64_register();
-    func.add_inst(Inst::div_u64(
-        row_lane.clone(),
-        local.clone(),
-        Operand::imm_u64(q),
-    ));
-    let row_start = func.add_u64_register();
-    func.add_inst(Inst::mul_u64(
-        row_start.clone(),
-        row_lane.clone(),
-        Operand::imm_u64(q),
-    ));
-    let column_lane = func.add_u64_register();
-    func.add_inst(Inst::sub_u64(column_lane.clone(), local.clone(), row_start));
-    let tiles = tile.columns.div_ceil(tile.columns_per_block) as u64;
-    let batch = func.add_u64_register();
-    func.add_inst(Inst::div_u64(
-        batch.clone(),
-        block.clone(),
-        Operand::imm_u64(tiles),
-    ));
-    let used_tiles = func.add_u64_register();
-    func.add_inst(Inst::mul_u64(
-        used_tiles.clone(),
-        batch.clone(),
-        Operand::imm_u64(tiles),
-    ));
-    let column_tile = func.add_u64_register();
-    func.add_inst(Inst::sub_u64(column_tile.clone(), block, used_tiles));
-    let column_base = func.add_u64_register();
-    func.add_inst(Inst::mul_u64(
-        column_base.clone(),
-        column_tile,
-        Operand::imm_u64(q),
-    ));
+    let q = tile.columns_per_block;
+    let global = global_linear_tid(func);
+    let (block, local) = split_index(func, global, tile.threads as usize);
+    let (row_lane, column_lane) = split_index(func, local.clone(), q);
+    let (batch, column_tile) = split_index(func, block, tile.columns.div_ceil(q));
+    let column_base = multiply_u64(func, column_tile, q);
     let column = func.add_u64_register();
     func.add_inst(Inst::add_u64(column.clone(), column_base, column_lane));
     let invalid = func.add_predicate_register();
@@ -98,20 +68,10 @@ fn lower_columns<'a>(
         column.clone(),
         Operand::imm_u64(tile.columns as u64),
     ));
-    let fiber_base = func.add_u64_register();
-    func.add_inst(Inst::mul_u64(
-        fiber_base.clone(),
-        batch.clone(),
-        Operand::imm_u64(tile.columns as u64),
-    ));
+    let fiber_base = multiply_u64(func, batch.clone(), tile.columns);
     let fiber = func.add_u64_register();
     func.add_inst(Inst::add_u64(fiber.clone(), fiber_base, column.clone()));
-    let batch_base = func.add_u64_register();
-    func.add_inst(Inst::mul_u64(
-        batch_base.clone(),
-        batch,
-        Operand::imm_u64((tile.rows * tile.columns) as u64),
-    ));
+    let batch_base = multiply_u64(func, batch, tile.rows * tile.columns);
     let base = func.add_u64_register();
     func.add_inst(Inst::add_u64(base.clone(), batch_base, column));
     let accumulator = func.add_f32_register();
@@ -136,24 +96,16 @@ fn lower_columns<'a>(
         condition: done,
         target: end,
     });
-    let contribution = func.add_u64_register();
-    func.add_inst(Inst::mul_u64(
-        contribution.clone(),
-        counter.clone(),
-        Operand::imm_u64(tile.columns as u64),
-    ));
-    let offset = func.add_u64_register();
-    func.add_inst(Inst::add_u64(offset.clone(), base, contribution));
     let mut values = HashMap::new();
-    for (index, input) in region.inputs.iter().enumerate() {
-        if input.domain == crate::tile::ReductionInputDomain::Full {
-            let value = load_param_f32_at(func, ctx, &format!("input_{index}"), offset.clone());
-            values.insert(input.value, value);
-        }
-    }
-    for operation in &region.producer_operations {
-        emit_region_op(func, operation, &mut values);
-    }
+    reduction::produce(
+        func,
+        ctx,
+        region,
+        &base,
+        tile.columns,
+        counter.clone(),
+        &mut values,
+    );
     // Keep producer instructions adjacent to the same accumulation Add. A JIT
     // may contract Mul+Add exactly as it does in the existing generic lowering.
     func.add_inst(Inst::add_f32(
@@ -173,52 +125,21 @@ fn lower_columns<'a>(
         shared_base.clone(),
         Operand::symbol("reduction_partials"),
     ));
-    let address = shared_address_for_lane(func, shared_base.clone(), local.clone());
-    func.add_inst(Inst::StSharedF32 {
-        addr: address,
-        src: vec![accumulator.clone()],
-        vec: super::super::instructions::VecWidth::Scalar,
-    });
-    func.add_inst(Inst::BarSync { barrier_id: 0 });
-    for stride in [64u64, 32, 16, 8, 4, 2, 1] {
-        let skip = next_label(ctx, "column_reduction_tree_skip");
-        let inactive = func.add_predicate_register();
-        func.add_inst(Inst::setp_ge_u64(
-            inactive.clone(),
-            row_lane.clone(),
-            Operand::imm_u64(stride),
-        ));
-        func.add_inst(Inst::Bra {
-            condition: inactive,
-            target: skip,
-        });
-        let peer = func.add_u64_register();
-        func.add_inst(Inst::add_u64(
-            peer.clone(),
-            local.clone(),
-            Operand::imm_u64(stride * q),
-        ));
-        let peer_address = shared_address_for_lane(func, shared_base.clone(), peer);
-        let peer_value = func.add_f32_register();
-        func.add_inst(Inst::LdSharedF32 {
-            dst: vec![peer_value.clone()],
-            addr: peer_address,
-            vec: super::super::instructions::VecWidth::Scalar,
-        });
-        func.add_inst(Inst::add_f32(
-            accumulator.clone(),
-            accumulator.clone(),
-            peer_value,
-        ));
-        let address = shared_address_for_lane(func, shared_base.clone(), local.clone());
-        func.add_inst(Inst::StSharedF32 {
-            addr: address,
-            src: vec![accumulator.clone()],
-            vec: super::super::instructions::VecWidth::Scalar,
-        });
-        func.add_inst(Inst::Label(skip));
-        func.add_inst(Inst::BarSync { barrier_id: 0 });
+    SharedTree {
+        lanes: 128,
+        spacing: q as u64,
+        op: crate::tensor::ReduceOp::Sum,
+        join: "column_reduction_tree_skip",
+        reuse_address: false,
     }
+    .emit(
+        func,
+        ctx,
+        &accumulator,
+        row_lane.clone(),
+        local,
+        shared_base,
+    );
     // No barriers remain. Only a valid column's contributor0 evaluates the
     // original pure reduced epilogue and stores its unchanged typed result.
     let not_leader = func.add_predicate_register();
@@ -235,26 +156,8 @@ fn lower_columns<'a>(
         condition: invalid,
         target: ctx.return_label,
     });
-    values.clear();
-    values.insert(region.reduced_value, accumulator);
-    for (index, input) in region.inputs.iter().enumerate() {
-        if input.domain == crate::tile::ReductionInputDomain::Reduced {
-            let value = load_param_f32_at(func, ctx, &format!("input_{index}"), fiber.clone());
-            values.insert(input.value, value);
-        }
-    }
-    for operation in &region.epilogue_operations {
-        emit_region_op(func, operation, &mut values);
-    }
-    for (index, output) in region.outputs.iter().enumerate() {
-        store_param_f32_at(
-            func,
-            ctx,
-            &format!("output_{index}"),
-            fiber.clone(),
-            values[&output.value].clone(),
-        );
-    }
+    reduction::epilogue(func, ctx, region, fiber.clone(), accumulator, &mut values);
+    reduction::store_reduced(func, ctx, region, fiber, &values);
 }
 
 #[cfg(test)]

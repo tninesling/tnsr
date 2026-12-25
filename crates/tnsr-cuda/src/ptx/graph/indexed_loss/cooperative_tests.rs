@@ -50,7 +50,7 @@ fn cooperative_ordered_scope_dtypes_resources_and_forward_default_ptx() {
         } else {
             tiles.graph[out].validate_layouts().unwrap();
             let s = schedule_for_ir(&tiles.graph[out]).unwrap();
-            assert!(s.cooperative_ordered_backward);
+            assert!(s.cooperative && s.pass == Pass::Backward);
             assert_eq!(s.threads, 256);
             assert_eq!(s.output_len, rows * 4096);
         }

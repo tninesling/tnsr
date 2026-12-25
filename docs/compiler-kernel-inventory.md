@@ -1,0 +1,230 @@
+# Kernel specialization and compiler coverage
+
+For contiguous FP32 pointwise training, a forward value and
+its input gradients can share intermediates. A planner can save a value for
+backward or reconstruct it from the inputs. Compare complete forward and
+backward schedules because a cheaper forward pass can make backward costlier.
+
+| Family | Current specialization | Reusable compiler building block | What a replacement must preserve |
+| --- | --- | --- | --- |
+| SwiGLU | [Fixed FP32 schedule](../crates/tnsr-tile/src/tile/swiglu.rs) and [mixed CUDA matcher](../crates/tnsr-cuda/src/ptx/mixed/swiglu_pair.rs) | [Pointwise regions](../crates/tnsr-tile/src/tile/region.rs) and [fusion scoring](../crates/tnsr-compiler/src/fusion_cost.rs) | Primitive autodiff operand order, masks and escaping outputs. Mixed training also needs BF16 rounding boundaries and replay lifetimes. |
+| LayerNorm | [Paired rows](../crates/tnsr-cuda/src/ptx/mixed/layer_norm_pair.rs) | [Row scheduling](../crates/tnsr-compiler/src/row.rs) and [ordered reduction trees](../crates/tnsr-tile/src/tile/row_tree.rs) | Reduction order and access to normalized values for parameter gradients. |
+| Adam and Muon | [Update and health kernels](../crates/tnsr-cuda-kernels/src/optimizer.rs) and [Muon stages](../crates/tnsr-cuda-kernels/src/optimizer/muon.rs) | [Linear loads and stores](../crates/tnsr-cuda-kernels/src/linear.rs) and a common 256-thread health reduction | Clipping and the health check before publishing any weights or moments. Matrix products remain separate. |
+| Block softmax | [Forward](../crates/tnsr-cuda/src/ptx/mixed/attention_softmax.rs) and [compact backward](../crates/tnsr-cuda/src/ptx/mixed/attention_softmax_backward.rs) | [Graph extraction](../crates/tnsr-compiler/src/row/extract.rs) and [row lowering](../crates/tnsr-compiler/src/row/lower.rs) | Mask indexing, BF16 storage, nonfinite behavior and the original max and sum trees. |
+| Indexed loss | [Loss rows](../crates/tnsr-cuda/src/ptx/graph/indexed_loss.rs) | Shared forward and gradient expressions with ordered row statistics | Target indices, numerical policy and reduction order. |
+| GEMM | [NT128 with bias](../crates/tnsr-cuda/src/ptx/mixed/nt128_bias.rs) | [Matrix regions](../crates/tnsr-tile/src/tile/matmul_region.rs) and [schedules](../crates/tnsr-tile/src/tile/matmul_schedule.rs) | Layout, alignment, accumulator precision and device resource limits. |
+| Streaming attention | [Windowed training pairs](../crates/tnsr-cuda-kernels/src/attention.rs) and [decoder scans](../crates/tnsr-cuda-kernels/src/decoder.rs) | [Normalized scan lowering](../crates/tnsr-tile/src/tile/normalized_schedule.rs) | Causal ranges, running statistics, synchronization and both gradient paths. |
+
+## Shared lowering and remaining specializations
+
+The compiler can choose a reduction schedule independently of the pointwise
+expressions around it. Some kernels still require explicit layout and storage
+decisions. Keep those choices separate from the arithmetic they reuse.
+
+- [Reduction regions](../crates/tnsr-cuda/src/ptx/graph/reduction.rs) share
+  input indexing, producer evaluation and output computation across serial,
+  warp and block schedules. A full-size output can require a second traversal.
+  Adjacent columns reuse the same expressions with interleaved lanes. A tail
+  column skips invalid memory accesses and still reaches every block barrier.
+- Warp shuffle distances ascend for subgroup reductions and descend for
+  scalar folds. The [ordered indexed loss](../crates/tnsr-cuda/src/ptx/graph/indexed_loss.rs)
+  only parallelizes the maximum and data movement. Its exponential sum still
+  runs in increasing column order. The shared [Tile IR row tree](../crates/tnsr-tile/src/tile/row_tree.rs)
+  also supports a leader-only final read for gradient norms.
+- [Attention backward](../crates/tnsr-cuda-kernels/src/attention/backward.rs)
+  recomputes scores once per visited tile with the same instructions in both
+  passes. The output layout selects dense or packed stores during construction.
+  Packed keys still need a physical transpose and explicit BF16 checkpoints.
+  Training and decoder prefill share [BF16 fragment construction](../crates/tnsr-cuda-kernels/src/mma.rs).
+- The [direct BF16 path](../crates/tnsr-cuda/src/ptx/graph/matmul/direct_bf16_mma.rs)
+  derives fragment counts and store shuffle widths from the accumulator layout.
+  Right-operand orientation controls the load instruction. Existing eligibility
+  checks still govern which layouts can run.
+- [Adam and Muon](../crates/tnsr-cuda-kernels/src/optimizer.rs) keep their
+  update equations. Inactive lanes contribute positive zero to the common
+  reduction. BF16 first accumulation explicitly adds positive zero after
+  widening the gradient, preserving signed-zero behavior.
+
+These changes leave dispatch defaults in place. A new schedule still needs
+device checks for numerical parity, resource usage and throughput. The
+following tests inspect the generated programs without opening a CUDA context.
+
+```sh
+cargo test --locked -p tnsr-cuda-kernels --lib
+cargo test --locked -p tnsr-cuda --features cuda,decoder-test-support --lib -- \
+  full_epilogue_replays_producer_after_the_selected_tree \
+  column_codegen_keeps_uniform_fallback_scratch_tree_and_ssa \
+  cooperative_ordered_lowering_has_only_max_tree_and_serial_prefetch_sum \
+  nn_ldmatrix_x4_trans_provider_register_identity_alignment_and_shared_bounds \
+  coalesced_mma_actual_three_stage_network_byte_coverage_and_sector_geometry
+```
+
+## From primitives to a training pair
+
+The opt-in [pointwise planner](../crates/tnsr-compiler/src/pointwise.rs)
+accepts ordinary tensor expressions. SwiGLU needs no operator-specific rule
+in the planner.
+
+```rust
+use tnsr::compiler::{AnalyticalFusionScorer, PointwisePlan};
+let plan = PointwisePlan::compile(
+    &[4096, 683],
+    &AnalyticalFusionScorer::default(),
+    |[gate, up]| tnsr::tensor::silu(gate) * up,
+)?;
+let (forward, backward) = plan.lower("swiglu_forward", "swiglu_backward")?;
+```
+
+1. [Trace one element](../crates/tnsr-tile/src/tile/vjp.rs) with the existing
+   autodiff implementation. Replace the unit gradient seed with the incoming
+   gradient when extracting the backward program.
+2. Find the forward intermediates directly needed by backward. Evaluate all
+   subsets of up to five values. For larger sets, partition the values into
+   five groups in program order and search over groups. This bounds the
+   search at 32 pairs and can miss a better combination within a group.
+3. Score both kernels together through `FusionScorer`. Prefer fewer saved
+   buffers on ties. Only the winning pair becomes Tile IR. Forward writes
+   its result and then the saved values. Backward takes the original inputs,
+   the incoming gradient and those saved values, then writes gradients in
+   argument order. Each saved value needs one full extra FP32 buffer.
+4. Run the comparison below before changing dispatch. The compatibility
+   wrapper uses the same extraction and lowering with a fixed recomputation
+   schedule. The mixed BF16 matcher shares the trace helper and keeps its
+   own rounding, selection and replay rules.
+
+The planner covers contiguous FP32 pointwise expressions and scalar
+constants. It rejects reductions and mixed storage. It preserves primitive
+operand order. Whole-graph matching and automatic adoption by the training
+runtime remain separate work.
+
+## Comparing SwiGLU implementations
+
+Build the [probe](../examples/swiglu_training_probe.rs) in each worktree.
+Use two builds with the same compiler, features and optimization level.
+The default comparison checks the ordered input/output dtypes, logical
+extent and leading bounds checks on the host. A build with CUDA support
+also permits offline PTX emission without opening a device context.
+
+```sh
+cargo build --release --locked --features cuda --example swiglu_training_probe
+python3 -m integrations.kernel_research.compare_swiglu \
+  "$REFERENCE_PROBE" "$CANDIDATE_PROBE" --require-identical-ptx
+python3 -m unittest integrations.kernel_research.test_compare_swiglu
+```
+
+For two routes in one build, supply the same executable twice and pass
+the alternate route with `--candidate-arg=--generated`. To compare against
+the old standalone implementation, build the reference from `22e86e9`,
+the probe-only commit before the lowering changes.
+
+```sh
+probe=target/release/examples/swiglu_training_probe
+python3 -m integrations.kernel_research.compare_swiglu "$probe" "$probe" \
+  --candidate-arg=--generated --require-identical-ptx
+```
+
+Use `--ptx` instead of `--require-identical-ptx` to record differences
+when instruction selection intentionally changes. The comparator prints
+one JSON record per shape and exits nonzero on a failed check. Offline
+checks alone cannot establish numerical parity or performance.
+
+The first offline comparison against the old lowering reproduced the
+PTX byte for byte for both routes at 1×1, 2×683, 257×259, 512×683,
+4096×683, 1024×2048 and 32768×1280. At 4096×683, the default scorer
+evaluated 32 candidates and chose recomputation with zero extra buffers.
+The compiler tests also exercise partial and full retention with a
+different scorer.
+
+Only add `--gpu` on an exclusive GPU turn. Each probe checks forward and
+both gradients against primitive autograd before and after CUDA graph
+capture. Compare the fused pair in each build. For each shape, require
+reference median time divided by candidate median time to be at least
+0.95, with no increase in preallocated tensor bytes. This measures
+resident activation pairs. Before retiring a specialization, check peak
+allocator use and end-to-end training separately, and confirm the change
+reduces specialized implementation code.
+
+## LayerNorm through row scheduling
+
+The [existing opt-in matcher](../crates/tnsr-cuda/src/ptx/mixed/layer_norm_pair.rs)
+still recognizes the exact primitive forward and autodiff graphs. The
+[adapter](../crates/tnsr-cuda/src/ptx/mixed/layer_norm_pair/kernel.rs) now
+binds their inputs, outputs and audited rounding points. It passes the
+operations to the compiler instead of reimplementing both formulas as CUDA
+kernel builders. The dispatch flags, supported shapes and fallback stay the
+same.
+
+The [scheduler](../crates/tnsr-compiler/src/row.rs) walks back from requested
+outputs and splits the live operations at each sum or mean. It propagates
+row invariance through broadcasts and arithmetic. The [lowering](../crates/tnsr-compiler/src/row/lower.rs)
+emits scalar operations once per lane for row-wide values, unrolls only
+the column-dependent work, and stores compact row outputs from lane zero.
+
+| Phase | First reduction | Second reduction | Exports |
+| --- | --- | --- | --- |
+| Forward | Mean of inputs | Mean of squared deviations | Affine output, normalized matrix, row mean, variance plus epsilon and inverse standard deviation |
+| Backward | Sum of variance derivatives | Sum of negative centered gradients | Input gradient |
+
+Binding the three saved row statistics in backward makes both forward
+reductions unreachable. The normalized matrix remains available to the
+separate gamma gradient. Beta and gamma column reductions stay outside
+these kernels.
+
+The original plan must still prove 18 edge contracts and four reduction
+trees. Each kernel uses 128 lanes, two distinct reduction scratch areas,
+a separate checkpoint area, 1,536 shared bytes and 16 uniform barriers.
+An unresolved final multiply/add policy rejects the backward kernel.
+Changing the tree, merging the two square-gradient products or dropping
+the saved normalized matrix would require new numerical evidence.
+
+Run the host checks with the following exact filters. These tests generate
+PTX offline. The sibling GPU tests require a separate device turn.
+
+```sh
+cargo test --locked -p tnsr-compiler -p tnsr-tile --lib -- row
+cargo test --locked -p tnsr-cuda --features cuda,decoder-test-support --lib -- \
+  ptx::mixed::layer_norm_pair::tests:: \
+  ptx::mixed::layer_norm_pair::boundaries::tests:: --test-threads=2
+```
+
+The [regression test](../crates/tnsr-cuda/src/ptx/mixed/layer_norm_pair/tests.rs)
+pins PTX fingerprints and argument metadata captured on `d73bab0`. For
+each of widths 512 and 1024, it checks forward and four backward variants
+covering F32/BF16 incoming storage and both legal contraction policies.
+Offline equivalence leaves GPU execution, measured latency and end-to-end
+training performance to be checked on hardware.
+
+## Attention softmax through graph extraction
+
+The opt-in block kernels cover rows of 512 columns and 128 lanes. Their
+existing matchers still check shape, dtype, scale, causal mask and uses of
+interior values. [RowProgram::extract](../crates/tnsr-compiler/src/row/extract.rs)
+walks backward from the matched output to the validated buffers and scale
+literal. It preserves operand order, shares repeated computations and
+rejects unsupported operations. No softmax formula lives in the scheduler.
+
+| Pass | Compiler schedule | Storage contract |
+| --- | --- | --- |
+| Forward | Scale the scores and apply the mask, reduce max, exponentiate shifted scores, reduce sum, then divide | Load BF16 scores and a repeating FP32 mask. Store the same FP32 result as both FP32 and BF16. |
+| Compact backward | Sum the products of probability and incoming gradient, then center, multiply and scale | Load FP32 probabilities and BF16 gradients. Round to BF16 on the final store. |
+
+The [streamed reduction mode](../crates/tnsr-compiler/src/row/lower.rs)
+accumulates four values per lane in ascending order. Maximum starts at
+negative infinity and sum starts at zero. All lanes finish the broadcast
+before the next reduction overwrites the 512-byte shared buffer. Forward
+uses 18 barriers and backward uses nine. LayerNorm keeps its independent
+scratch buffers and explicit rounding. Dispatch defaults, warp kernels,
+streaming attention and indexed loss remain unchanged.
+
+These exact host filters exercise emitted instructions and compare raw
+and index-optimized PTX against the two original block kernels at
+`10c9a1c`. Each of the four sm80 files matched byte for byte during
+integration. These checks do not measure GPU throughput.
+
+```sh
+cargo test --locked -p tnsr-compiler -p tnsr-tile --lib -- row
+cargo test --locked -p tnsr-cuda --features cuda,decoder-test-support --lib -- \
+  softmax_pre_refactor_ptx \
+  emitted_row_ir_preserves_full_tree_and_nonfinite_ieee_arithmetic \
+  backward_emitted_ir_zero_nonfinite_rows_and_bf16_rounding
+```

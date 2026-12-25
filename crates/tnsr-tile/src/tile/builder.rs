@@ -25,6 +25,12 @@ impl TileIRBuilder {
         self.kernel_name = name.to_string();
     }
 
+    /// Append operations on existing variables in the current scope. Allocate
+    /// tiles through the builder so IDs and shared memory stay accounted for.
+    pub fn extend_body(&mut self, operations: impl IntoIterator<Item = Stmt>) {
+        self.stmts.extend(operations);
+    }
+
     #[allow(dead_code)]
     pub fn add_param(&mut self, name: &str, dtype: DType, is_input: bool) {
         self.params.push(KernelParam {

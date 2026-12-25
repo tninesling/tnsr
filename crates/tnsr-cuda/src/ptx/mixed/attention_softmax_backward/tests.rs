@@ -2,7 +2,7 @@ use super::*;
 use crate::tensor::{Parameter, TensorExpr};
 use crate::tile::TileVar;
 
-fn fixture(
+pub(super) fn fixture(
     sequence: usize,
     batch: usize,
     heads: usize,

@@ -1102,6 +1102,14 @@ impl<'a> Inst<'a> {
         }
     }
 
+    pub fn store_shared_scalar_f32(addr: Operand<'a, U64>, src: Operand<'a, F32>) -> Self {
+        Inst::StSharedF32 {
+            addr,
+            src: vec![src],
+            vec: VecWidth::Scalar,
+        }
+    }
+
     pub fn store_shared_v4_f32(addr: Operand<'a, U64>, src: Vec<Operand<'a, F32>>) -> Self {
         Inst::StSharedF32 {
             addr,

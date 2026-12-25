@@ -1,5 +1,5 @@
 use super::*;
-use crate::tensor::TensorExpr;
+use crate::tensor::{Parameter, TensorExpr};
 use crate::tile::RegionValue;
 use crate::{Executor, SimpleExecutor};
 

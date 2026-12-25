@@ -8,14 +8,6 @@ pub const BACKWARD_KERNEL: &str = "swiglu_backward_1";
 
 /// Generate two kernels without changing graph selection or precision policy.
 pub fn module_source(training: &SwiGluTraining) -> Result<String> {
-    let mut graph = TileGraph {
-        graph: petgraph::Graph::new(),
-        region_kernels: Vec::new(),
-        reduction_region_kernels: Vec::new(),
-        matmul_region_kernels: Vec::new(),
-        physical_nodes: None,
-    };
-    graph.graph.add_node(training.lower_forward()?);
-    graph.graph.add_node(training.lower_backward()?);
+    let graph = TileGraph::from_kernels([training.lower_forward()?, training.lower_backward()?])?;
     Ok(super::PtxGraph::from(graph).to_ptx())
 }

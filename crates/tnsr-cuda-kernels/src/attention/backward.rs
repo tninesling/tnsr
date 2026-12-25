@@ -6,15 +6,6 @@ use super::{ReadLayout, Shape, Transport, common::*};
 use crate::tile::*;
 use anyhow::Result;
 
-fn arena(b: &mut ScalarBuilder) -> TileVar {
-    let a = b.var();
-    b.stmts.push(Stmt::AllocSharedArena {
-        arena: a,
-        bytes: SHARED_BYTES,
-    });
-    a
-}
-
 /// All two score and dP values/lane are consumed before an explicit uniform CTA
 /// barrier. Only then may either first-half-row P16/DS16 overwrite F32 storage.
 fn weights(
@@ -123,6 +114,84 @@ fn delta(
     Ok(())
 }
 
+/// The two backward passes recompute scores identically. dQ stages K
+/// through its row view for reuse, while dK/dV only needs the transpose.
+struct ScoreStep {
+    shape: Shape,
+    qkv_layout: ReadLayout,
+    incoming_layout: ReadLayout,
+    transport: Transport,
+    q: TileVar,
+    incoming: TileVar,
+    k: Option<TileVar>,
+    kt: TileVar,
+    vt: TileVar,
+    qk: TileVar,
+    dp: TileVar,
+    score: TileVar,
+    dp_shared: TileVar,
+    ds: TileVar,
+    p: Option<TileVar>,
+}
+
+impl ScoreStep {
+    fn emit(&self, b: &mut ScalarBuilder, query: Expr, key: Expr) -> Result<()> {
+        for (source, layout, base, dest, column_major) in [
+            ("query", self.qkv_layout, &query, self.q, false),
+            (
+                "incoming",
+                self.incoming_layout,
+                &query,
+                self.incoming,
+                false,
+            ),
+            (
+                "key",
+                self.qkv_layout,
+                &key,
+                self.k.unwrap_or(self.kt),
+                self.k.is_none(),
+            ),
+            ("value", self.qkv_layout, &key, self.vt, true),
+        ] {
+            stage_with_transport(
+                b,
+                self.shape,
+                layout,
+                Stage {
+                    prefix: &format!("stage_{source}"),
+                    source,
+                    row_base: base.clone(),
+                    dest,
+                    column_major,
+                },
+                self.transport,
+            )?;
+        }
+        finish_staging(b, self.transport);
+        b.barrier();
+        b.stmts.push(Stmt::Zero { tile: self.qk });
+        b.stmts.push(Stmt::Zero { tile: self.dp });
+        let product = schedule(SharedLayout::row_major(TILE), column(TILE));
+        mma(b, self.qk, self.q, self.kt, product);
+        mma(b, self.dp, self.incoming, self.vt, product);
+        convert(b, self.dp_shared, self.dp);
+        // The score aliases Q + dO in dQ and K + V in dK/dV.
+        b.barrier();
+        convert(b, self.score, self.qk);
+        b.barrier();
+        weights(
+            b,
+            self.score,
+            self.dp_shared,
+            self.ds,
+            self.p,
+            (query, key),
+            self.shape,
+        )
+    }
+}
+
 /// Q,K,V,O16,dO16,statistics,dQ16. Statistics slots0/1 are read-only; this
 /// kernel owns slot2 for its64 query rows. Launch before joint dKT/dV.
 pub fn d_query_ir(
@@ -138,6 +207,16 @@ pub fn d_query_ir_with_transport(
     qkv_layout: ReadLayout,
     incoming_layout: ReadLayout,
     transport: Transport,
+) -> Result<TileIR> {
+    d_query(shape, qkv_layout, incoming_layout, transport, None)
+}
+
+fn d_query(
+    shape: Shape,
+    qkv_layout: ReadLayout,
+    incoming_layout: ReadLayout,
+    transport: Transport,
+    packing: Option<&packed::Packing<'_>>,
 ) -> Result<TileIR> {
     shape.validate()?;
     let mut b = ScalarBuilder::default();
@@ -158,11 +237,27 @@ pub fn d_query_ir_with_transport(
         DType::BF16,
         SharedLayout::row_major(128),
     );
-    let qks = schedule(row, col);
-    let dps = schedule(row, col);
+    let product = schedule(row, col);
     let dqs = schedule(SharedLayout::row_major(128), row);
-    let qk = fragment(&mut b, qks);
-    let dp = fragment(&mut b, dps);
+    let qk = fragment(&mut b, product);
+    let dp = fragment(&mut b, product);
+    let step = ScoreStep {
+        shape,
+        qkv_layout,
+        incoming_layout,
+        transport,
+        q,
+        incoming,
+        kt,
+        vt,
+        qk,
+        dp,
+        score,
+        dp_shared,
+        ds,
+        k: Some(k),
+        p: None,
+    };
     let dq = fragment(&mut b, dqs);
     b.stmts.push(Stmt::Zero { tile: dq });
     let query_base = Expr::BlockIdx(Dim::X) * TILE;
@@ -170,77 +265,7 @@ pub fn d_query_ir_with_transport(
     let keys = b.loop_name("causal_keys");
     b.fold(keys, key_tiles(shape), vec![], |b, tile| {
         let key_base = key_base(shape, tile);
-        stage_with_transport(
-            b,
-            shape,
-            qkv_layout,
-            Stage {
-                prefix: "stage_query",
-                source: "query",
-                row_base: query_base.clone(),
-                dest: q,
-                column_major: false,
-            },
-            transport,
-        )?;
-        stage_with_transport(
-            b,
-            shape,
-            incoming_layout,
-            Stage {
-                prefix: "stage_incoming",
-                source: "incoming",
-                row_base: query_base.clone(),
-                dest: incoming,
-                column_major: false,
-            },
-            transport,
-        )?;
-        stage_with_transport(
-            b,
-            shape,
-            qkv_layout,
-            Stage {
-                prefix: "stage_key",
-                source: "key",
-                row_base: key_base.clone(),
-                dest: k,
-                column_major: false,
-            },
-            transport,
-        )?;
-        stage_with_transport(
-            b,
-            shape,
-            qkv_layout,
-            Stage {
-                prefix: "stage_value",
-                source: "value",
-                row_base: key_base.clone(),
-                dest: vt,
-                column_major: true,
-            },
-            transport,
-        )?;
-        finish_staging(b, transport);
-        b.barrier();
-        b.stmts.push(Stmt::Zero { tile: qk });
-        b.stmts.push(Stmt::Zero { tile: dp });
-        mma(b, qk, q, kt, qks);
-        mma(b, dp, incoming, vt, dps);
-        convert(b, dp_shared, dp);
-        b.barrier(); // Retire all Q/dO readers before score overwrites them.
-        convert(b, score, qk);
-        b.barrier();
-        weights(
-            b,
-            score,
-            dp_shared,
-            ds,
-            None,
-            (query_base.clone(), key_base),
-            shape,
-        )?;
+        step.emit(b, query_base.clone(), key_base)?;
         mma(b, dq, ds, k, dqs);
         b.barrier(); // Retire K/DS before all four inputs are reloaded.
         Ok(())
@@ -248,33 +273,30 @@ pub fn d_query_ir_with_transport(
     // All input readers retired; Q+dO is the final16KiB F32 exchange.
     convert(&mut b, score, dq);
     b.barrier();
-    distribute(&mut b, "store_dquery", |b, index| {
-        let value = b.load(sm(score), index.clone());
-        b.store(
-            global("d_query"),
-            dense_index_at(
-                shape.sequence,
-                query_base.clone() + div(index.clone(), TILE),
-                rem(index, TILE),
-            ),
-            value,
-        );
-        Ok(())
-    })?;
+    let value = b.var();
+    let output = packed::Output::new(&mut b, shape, arena, packing);
+    output.store_rows(&mut b, "store_dquery", score, value, 0)?;
+    let mut name = transport.kernel_name(format!(
+        "online_training_dquery_h{}_q64_{qkv_layout:?}_{incoming_layout:?}",
+        shape.heads
+    ));
+    let mut params = vec![
+        param("query", DType::BF16, true),
+        param("key", DType::BF16, true),
+        param("value", DType::BF16, true),
+        param("output_0", DType::BF16, true),
+        param("incoming", DType::BF16, true),
+        param("statistics", DType::F32, false),
+    ];
+    if packing.is_some() {
+        name.push_str("_PackedQkv");
+        params.push(param("packed_gradient", DType::BF16, false));
+    } else {
+        params.extend([param("d_query", DType::BF16, false)]);
+    }
     let result = TileIR {
-        kernel_name: transport.kernel_name(format!(
-            "online_training_dquery_h{}_q64_{qkv_layout:?}_{incoming_layout:?}",
-            shape.heads
-        )),
-        params: vec![
-            param("query", DType::BF16, true),
-            param("key", DType::BF16, true),
-            param("value", DType::BF16, true),
-            param("output_0", DType::BF16, true),
-            param("incoming", DType::BF16, true),
-            param("statistics", DType::F32, false),
-            param("d_query", DType::BF16, false),
-        ],
+        kernel_name: name,
+        params,
         body: Block { stmts: b.stmts },
         shared_mem_bytes: SHARED_BYTES,
     };
@@ -297,6 +319,16 @@ pub fn d_key_value_ir_with_transport(
     qkv_layout: ReadLayout,
     incoming_layout: ReadLayout,
     transport: Transport,
+) -> Result<TileIR> {
+    d_key_value(shape, qkv_layout, incoming_layout, transport, None)
+}
+
+fn d_key_value(
+    shape: Shape,
+    qkv_layout: ReadLayout,
+    incoming_layout: ReadLayout,
+    transport: Transport,
+    packing: Option<&packed::Packing<'_>>,
 ) -> Result<TileIR> {
     shape.validate()?;
     let mut b = ScalarBuilder::default();
@@ -326,12 +358,28 @@ pub fn d_key_value_ir_with_transport(
         SharedLayout::row_major(128),
     );
     let exchange = view(&mut b, arena, 0, DType::F32, row); // Dead Q+dO at final store.
-    let qks = schedule(row, col);
-    let dps = schedule(row, col);
+    let product = schedule(row, col);
     let dks = schedule(col, SharedLayout::row_major(128));
     let dvs = schedule(column(128), row);
-    let qk = fragment(&mut b, qks);
-    let dp = fragment(&mut b, dps);
+    let qk = fragment(&mut b, product);
+    let dp = fragment(&mut b, product);
+    let step = ScoreStep {
+        shape,
+        qkv_layout,
+        incoming_layout,
+        transport,
+        q,
+        incoming,
+        kt,
+        vt,
+        qk,
+        dp,
+        score,
+        dp_shared,
+        ds,
+        k: None,
+        p: Some(p),
+    };
     let dk = fragment(&mut b, dks);
     let dv = fragment(&mut b, dvs);
     b.stmts.push(Stmt::Zero { tile: dk });
@@ -350,126 +398,46 @@ pub fn d_key_value_ir_with_transport(
         vec![],
         |b, tile| {
             let query_base = (tile + Expr::BlockIdx(Dim::X)) * TILE;
-            stage_with_transport(
-                b,
-                shape,
-                qkv_layout,
-                Stage {
-                    prefix: "stage_query",
-                    source: "query",
-                    row_base: query_base.clone(),
-                    dest: q,
-                    column_major: false,
-                },
-                transport,
-            )?;
-            stage_with_transport(
-                b,
-                shape,
-                incoming_layout,
-                Stage {
-                    prefix: "stage_incoming",
-                    source: "incoming",
-                    row_base: query_base.clone(),
-                    dest: incoming,
-                    column_major: false,
-                },
-                transport,
-            )?;
-            stage_with_transport(
-                b,
-                shape,
-                qkv_layout,
-                Stage {
-                    prefix: "stage_key",
-                    source: "key",
-                    row_base: key_base.clone(),
-                    dest: kt,
-                    column_major: true,
-                },
-                transport,
-            )?;
-            stage_with_transport(
-                b,
-                shape,
-                qkv_layout,
-                Stage {
-                    prefix: "stage_value",
-                    source: "value",
-                    row_base: key_base.clone(),
-                    dest: vt,
-                    column_major: true,
-                },
-                transport,
-            )?;
-            finish_staging(b, transport);
-            b.barrier();
-            b.stmts.push(Stmt::Zero { tile: qk });
-            b.stmts.push(Stmt::Zero { tile: dp });
-            mma(b, qk, q, kt, qks);
-            mma(b, dp, incoming, vt, dps);
-            convert(b, dp_shared, dp);
-            b.barrier(); // Retire every K/V read before alias.
-            convert(b, score, qk);
-            b.barrier();
-            weights(
-                b,
-                score,
-                dp_shared,
-                ds,
-                Some(p),
-                (query_base, key_base.clone()),
-                shape,
-            )?;
+            step.emit(b, query_base, key_base.clone())?;
             mma(b, dk, qt, ds, dks);
             mma(b, dv, pt, incoming, dvs);
             b.barrier(); // Retire Q/dO and P/DS before the next query block.
             Ok(())
         },
     )?;
+    let key = b.var();
+    let value = b.var();
+    let output = packed::Output::new(&mut b, shape, arena, packing);
     convert(&mut b, exchange, dk);
     b.barrier();
-    distribute(&mut b, "store_dkey_transposed", |b, index| {
-        let feature = div(index.clone(), TILE);
-        let key = key_base.clone() + rem(index.clone(), TILE);
-        let value = b.load(sm(exchange), index);
-        b.store(
-            global("d_key_transposed"),
-            (Expr::BlockIdx(Dim::Y) * TILE + feature) * shape.sequence + key,
-            value,
-        );
-        Ok(())
-    })?;
+    output.store_keys(&mut b, arena, exchange, key)?;
     b.barrier(); // Retire all dKT exchange readers before dV overwrites it.
     convert(&mut b, exchange, dv);
     b.barrier();
-    distribute(&mut b, "store_dvalue", |b, index| {
-        let value = b.load(sm(exchange), index.clone());
-        b.store(
-            global("d_value"),
-            dense_index_at(
-                shape.sequence,
-                key_base.clone() + div(index.clone(), TILE),
-                rem(index, TILE),
-            ),
-            value,
-        );
-        Ok(())
-    })?;
-    let result = TileIR {
-        kernel_name: transport.kernel_name(format!(
-            "online_training_dkeyvalue_h{}_k64_{qkv_layout:?}_{incoming_layout:?}",
-            shape.heads
-        )),
-        params: vec![
-            param("query", DType::BF16, true),
-            param("key", DType::BF16, true),
-            param("value", DType::BF16, true),
-            param("incoming", DType::BF16, true),
-            param("statistics", DType::F32, true),
+    output.store_rows(&mut b, "store_dvalue", exchange, value, 2)?;
+    let mut name = transport.kernel_name(format!(
+        "online_training_dkeyvalue_h{}_k64_{qkv_layout:?}_{incoming_layout:?}",
+        shape.heads
+    ));
+    let mut params = vec![
+        param("query", DType::BF16, true),
+        param("key", DType::BF16, true),
+        param("value", DType::BF16, true),
+        param("incoming", DType::BF16, true),
+        param("statistics", DType::F32, true),
+    ];
+    if packing.is_some() {
+        name.push_str("_PackedQkv");
+        params.push(param("packed_gradient", DType::BF16, false));
+    } else {
+        params.extend([
             param("d_key_transposed", DType::BF16, false),
             param("d_value", DType::BF16, false),
-        ],
+        ]);
+    }
+    let result = TileIR {
+        kernel_name: name,
+        params,
         body: Block { stmts: b.stmts },
         shared_mem_bytes: SHARED_BYTES,
     };

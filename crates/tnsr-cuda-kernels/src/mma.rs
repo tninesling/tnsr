@@ -26,7 +26,22 @@ pub(crate) fn shared_layout(
 }
 
 pub(crate) fn bf16_schedule(m: usize, n: usize, k: usize, warps: usize) -> MatMulSchedule {
-    let tile = MatMulTile { m, n, k };
+    schedule(
+        MatMulTile { m, n, k },
+        warps as u32,
+        (m / 16, n / 16),
+        (1, 1),
+        (SharedLayout::row_major(k), SharedLayout::row_major(n)),
+    )
+}
+
+pub(super) fn schedule(
+    tile: MatMulTile,
+    warps: u32,
+    warp_topology: (usize, usize),
+    warp_fragments: (usize, usize),
+    operand_layouts: (SharedLayout, SharedLayout),
+) -> MatMulSchedule {
     MatMulSchedule {
         plan: MatMulPlan::TensorCoreBF16,
         logical_shape: tile,
@@ -37,12 +52,12 @@ pub(crate) fn bf16_schedule(m: usize, n: usize, k: usize, warps: usize) -> MatMu
             n: 16,
             k: 16,
         },
-        block_threads: (32, warps as u32, 1),
-        warp_topology: (m / 16, n / 16),
-        warp_fragments: (1, 1),
-        accumulator_exchange: crate::tile::MatMulAccumulatorExchange::FullTile,
-        fragment_load: crate::tile::MatMulFragmentLoad::PreloadAll,
-        operand_layouts: (SharedLayout::row_major(k), SharedLayout::row_major(n)),
+        block_threads: (32, warps, 1),
+        warp_topology,
+        warp_fragments,
+        accumulator_exchange: MatMulAccumulatorExchange::FullTile,
+        fragment_load: MatMulFragmentLoad::PreloadAll,
+        operand_layouts,
         pipeline_stages: 1,
         reuse_shared_memory: false,
         copy_bytes: 0,
@@ -52,41 +67,42 @@ pub(crate) fn bf16_schedule(m: usize, n: usize, k: usize, warps: usize) -> MatMu
         accumulator_layout: MatMulAccumulatorLayout::WarpFragment,
     }
 }
-
-pub(crate) fn fragment(b: &mut ScalarBuilder, schedule: MatMulSchedule) -> TileVar {
+pub(super) fn fragment(b: &mut ScalarBuilder, s: MatMulSchedule) -> TileVar {
     let var = b.var();
     b.stmts.push(Stmt::AllocTile {
         var,
         space: MemorySpace::Fragment,
-        layout: schedule.accumulator_tile_layout(),
+        layout: s.accumulator_tile_layout(),
         dtype: DType::F32,
-        rows: schedule.block_tile.m,
-        cols: schedule.block_tile.n,
+        rows: s.block_tile.m,
+        cols: s.block_tile.n,
     });
     var
 }
-
-pub(crate) fn mma(
+pub(super) fn mma(
     b: &mut ScalarBuilder,
     dest: TileVar,
     a: TileVar,
     rhs: TileVar,
-    schedule: MatMulSchedule,
+    s: MatMulSchedule,
 ) {
     b.stmts.push(Stmt::MatMul {
         dest,
         a,
         b: rhs,
         layout: MatMulLayout::NN,
-        schedule,
+        schedule: s,
     });
 }
-
-pub(crate) fn to_shared(b: &mut ScalarBuilder, dest: TileVar, src: TileVar) {
+pub(super) fn convert(b: &mut ScalarBuilder, dest: TileVar, src: TileVar) {
     b.stmts.push(Stmt::ConvertLayout {
         dest,
         src,
         coordinates: None,
     });
+}
+
+pub(crate) fn to_shared(b: &mut ScalarBuilder, dest: TileVar, src: TileVar) {
+    convert(b, dest, src);
     b.barrier();
 }

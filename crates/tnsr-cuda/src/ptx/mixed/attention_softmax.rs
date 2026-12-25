@@ -8,17 +8,24 @@
 //! gradient/weight qualification gates still apply to this opt-in experiment.
 use super::*;
 use crate::tensor::{BinaryOp, ReduceOp, UnaryOp};
+use crate::tile::TileIR;
+#[cfg(test)]
 use crate::tile::{
-    Block, Dim, Expr, KernelParam, MemorySpace, ScalarBinaryOp, ScalarBuilder, ScalarExpr,
-    ScalarMemory, ScalarPredicate, SharedLayout, Stmt, TileIR, TileLayout, TileVar,
+    Block, Dim, Expr, ScalarBinaryOp, ScalarExpr, ScalarMemory, ScalarPredicate, Stmt, TileVar,
 };
 use petgraph::Direction;
 use std::collections::HashSet;
+use tnsr_compiler::row::{
+    RowKernel,
+    RowLayout::{Matrix, PeriodicRows},
+    RowProgram,
+};
 
 const COLUMNS: usize = 512;
 const THREADS: usize = 128;
 
 pub(super) struct AttentionSoftmax {
+    program: RowProgram,
     pub output: NodeIndex,
     pub narrowed: NodeIndex,
     pub qk: NodeIndex,
@@ -28,12 +35,16 @@ pub(super) struct AttentionSoftmax {
     pub shape: Vec<usize>,
     pub members: HashSet<NodeIndex>,
 }
-fn binary<G>(g: &TensorGraph<f32, G>, n: NodeIndex, op: BinaryOp) -> Option<[NodeIndex; 2]> {
+pub(super) fn binary<G>(
+    g: &TensorGraph<f32, G>,
+    n: NodeIndex,
+    op: BinaryOp,
+) -> Option<[NodeIndex; 2]> {
     matches!(g[n], TensorGraphNode::Binary {op: x, ..} if x == op)
         .then(|| g.inputs(n).try_into().ok())
         .flatten()
 }
-fn single<G>(g: &TensorGraph<f32, G>, n: NodeIndex) -> Option<NodeIndex> {
+pub(super) fn single<G>(g: &TensorGraph<f32, G>, n: NodeIndex) -> Option<NodeIndex> {
     let [input] = g.inputs(n).try_into().ok()?;
     Some(input)
 }
@@ -50,11 +61,10 @@ fn scalar_source<G>(
     g: &TensorGraph<f32, G>,
     mut n: NodeIndex,
     shape: &[usize],
-) -> Option<(NodeIndex, HashSet<NodeIndex>)> {
+) -> Option<NodeIndex> {
     if g[n].shape() != shape {
         return None;
     }
-    let mut members = HashSet::new();
     loop {
         match &g[n] {
             TensorGraphNode::BroadcastAxis {
@@ -74,7 +84,6 @@ fn scalar_source<G>(
                 {
                     return None;
                 }
-                members.insert(n);
                 n = input;
             }
             TensorGraphNode::Reshape { shape: output } if output == &[1, 1, 1, 1] => {
@@ -82,12 +91,26 @@ fn scalar_source<G>(
                 if !g[input].shape().is_empty() {
                     return None;
                 }
-                members.insert(n);
-                return Some((input, members));
+                return Some(input);
             }
             _ => return None,
         }
     }
+}
+
+pub(super) fn attention_scale<G>(
+    g: &TensorGraph<f32, G>,
+    n: NodeIndex,
+    shape: &[usize],
+) -> Option<f32> {
+    let source = scalar_source(g, n, shape)?;
+    let TensorGraphNode::Constant { data, .. } = &g[source] else {
+        return None;
+    };
+    let &[scale] = data.as_slice() else {
+        return None;
+    };
+    (scale.to_bits() == 0.125f32.to_bits()).then_some(scale)
 }
 
 fn mask_source<G>(
@@ -144,7 +167,7 @@ fn causal_mask<G>(g: &TensorGraph<f32, G>, mask: NodeIndex, columns: usize) -> O
         .then_some(()),
         TensorGraphNode::Mask { .. } => {
             let [values, condition] = g.inputs(mask).try_into().ok()?;
-            let (value, _) = scalar_source(g, values, &square)?;
+            let value = scalar_source(g, values, &square)?;
             if !matches!(&g[value], TensorGraphNode::Constant { data, .. } if data.as_slice() == [f32::NEG_INFINITY])
                 || !matches!(&g[condition], TensorGraphNode::Gt { shape } if shape == &square)
             {
@@ -196,7 +219,7 @@ fn attention_window<G>(
     }
     causal_mask(g, causal, columns)?;
     let [values, condition] = g.inputs(lower).try_into().ok()?;
-    let (value, _) = scalar_source(g, values, &square)?;
+    let value = scalar_source(g, values, &square)?;
     if !matches!(&g[value], TensorGraphNode::Constant { data, .. } if data.as_slice() == [f32::NEG_INFINITY])
         || !matches!(&g[condition], TensorGraphNode::Gt { shape } if shape == &square)
     {
@@ -312,18 +335,7 @@ fn recognize_one<G>(
     // Scale views remain ordinary graph values: compact backward legitimately
     // consumes the same broadcast coefficient. Validate their access semantics
     // but do not elide them or require their downstream fanout to be closed.
-    let (scale_node, _scalar_members) = scalar_source(g, scale_broadcast, &shape)?;
-    let TensorGraphNode::Constant {
-        data,
-        shape: scalar_shape,
-    } = &g[scale_node]
-    else {
-        return None;
-    };
-    if !scalar_shape.is_empty() || data.len() != 1 || data[0].to_bits() != 0.125_f32.to_bits() {
-        return None;
-    }
-    let scale = data[0];
+    let scale = attention_scale(g, scale_broadcast, &shape)?;
     // A shared mask is immutable within this pass. Check its extent on every use.
     if g[mask].shape() != &[1, 1, columns, columns] {
         return None;
@@ -418,7 +430,15 @@ fn recognize_one<G>(
             return None;
         }
     }
+    let program = RowProgram::extract(
+        g,
+        output,
+        &[(promotion, Matrix), (mask_broadcast, PeriodicRows(columns))],
+        &[(scale_broadcast, scale)],
+    )
+    .ok()?;
     Some(AttentionSoftmax {
+        program,
         output,
         narrowed,
         qk,
@@ -429,129 +449,34 @@ fn recognize_one<G>(
         members,
     })
 }
-fn arithmetic(op: BinaryOp, a: impl Into<ScalarExpr>, b: impl Into<ScalarExpr>) -> ScalarExpr {
-    ScalarExpr::binary(ScalarBinaryOp::Arithmetic(op), a, b)
-}
-fn tree(
-    b: &mut ScalarBuilder,
-    shared: TileVar,
-    mut accumulator: TileVar,
-    max: bool,
-) -> Result<TileVar> {
-    let lane = Expr::ThreadIdx(Dim::X);
-    b.store(ScalarMemory::Shared(shared), lane.clone(), accumulator);
-    b.barrier();
-    for stride in [64, 32, 16, 8, 4, 2, 1] {
-        b.when(
-            ScalarPredicate::IndexLt {
-                lhs: lane.clone(),
-                rhs: Expr::Const(stride),
-            },
-            |b| {
-                let peer = b.load(
-                    ScalarMemory::Shared(shared),
-                    lane.clone() + Expr::Const(stride),
-                );
-                b.set(
-                    accumulator,
-                    ScalarExpr::binary(
-                        if max {
-                            ScalarBinaryOp::Max
-                        } else {
-                            ScalarBinaryOp::Arithmetic(BinaryOp::Add)
-                        },
-                        accumulator,
-                        peer,
-                    ),
-                );
-                b.store(ScalarMemory::Shared(shared), lane.clone(), accumulator);
-                Ok(())
-            },
-        )?;
-        b.barrier();
-    }
-    accumulator = b.load(ScalarMemory::Shared(shared), Expr::Const(0));
-    // Every lane must finish reading before the next reduction overwrites scratch.
-    b.barrier();
-    Ok(accumulator)
-}
-pub(super) fn row_ir(scale: f32) -> Result<TileIR> {
-    let mut b = ScalarBuilder::default();
-    let shared = b.var();
-    b.stmts.push(Stmt::AllocTile {
-        var: shared,
-        space: MemorySpace::Shared,
-        layout: TileLayout::Shared(SharedLayout::row_major(THREADS)),
-        dtype: DType::F32,
-        rows: 1,
-        cols: THREADS,
-    });
-    let lane = Expr::ThreadIdx(Dim::X);
-    let row = Expr::BlockIdx(Dim::X);
-    let mut scores = Vec::new();
-    let maximum = b.value(ScalarExpr::Constant(f32::NEG_INFINITY));
-    for part in 0..4 {
-        let col = lane.clone() + Expr::Const((part * THREADS) as i64);
-        let qk = b.load(
-            ScalarMemory::Global("qk".into()),
-            row.clone() * COLUMNS + col.clone(),
-        );
-        let mask = b.load(
-            ScalarMemory::Global("mask".into()),
-            Expr::Mod(Box::new(row.clone()), COLUMNS) * COLUMNS + col,
-        );
-        let scaled = b.value(arithmetic(BinaryOp::Mul, qk, ScalarExpr::Constant(scale)));
-        let score = b.value(arithmetic(BinaryOp::Add, scaled, mask));
-        b.set(
-            maximum,
-            ScalarExpr::binary(ScalarBinaryOp::Max, maximum, score),
-        );
-        scores.push(score);
-    }
-    let maximum = tree(&mut b, shared, maximum, true)?;
-    let denominator = b.value(ScalarExpr::Constant(0.));
-    let mut exponentials = Vec::new();
-    for score in scores {
-        let shifted = b.value(arithmetic(BinaryOp::Sub, score, maximum));
-        let exp = b.value(ScalarExpr::unary(UnaryOp::Exp, shifted));
-        b.set(denominator, arithmetic(BinaryOp::Add, denominator, exp));
-        exponentials.push(exp);
-    }
-    let denominator = tree(&mut b, shared, denominator, false)?;
-    for (part, exp) in exponentials.into_iter().enumerate() {
-        let index = row.clone() * COLUMNS + lane.clone() + Expr::Const((part * THREADS) as i64);
-        let p = b.value(arithmetic(BinaryOp::Div, exp, denominator));
-        b.store(ScalarMemory::Global("probability".into()), index.clone(), p);
-        b.store(ScalarMemory::Global("narrowed".into()), index, p);
-    }
-    Ok(TileIR {
-        kernel_name: "attention_softmax_512".into(),
-        params: vec![
-            KernelParam {
-                name: "qk".into(),
-                dtype: DType::BF16,
-                is_input: true,
-            },
-            KernelParam {
-                name: "mask".into(),
-                dtype: DType::F32,
-                is_input: true,
-            },
-            KernelParam {
-                name: "probability".into(),
-                dtype: DType::F32,
-                is_input: false,
-            },
-            KernelParam {
-                name: "narrowed".into(),
-                dtype: DType::BF16,
-                is_input: false,
-            },
+
+/// Both stores consume the same FP32 probability. Only the second store rounds.
+fn lower(program: &RowProgram) -> Result<TileIR> {
+    RowKernel {
+        name: "attention_softmax_512",
+        width: COLUMNS,
+        lanes: THREADS,
+        ops: &program.ops,
+        precision: &program.precision,
+        inputs: &[("qk", DType::BF16), ("mask", DType::F32)],
+        outputs: &[
+            ("probability", program.output, Matrix),
+            ("narrowed", program.output, Matrix),
         ],
-        body: Block { stmts: b.stmts },
-        shared_mem_bytes: THREADS * 4,
-    })
+    }
+    .lower_streamed(&[DType::F32, DType::BF16])
 }
+
+#[cfg(test)]
+pub(super) fn row_ir(scale: f32) -> Result<TileIR> {
+    let (graph, _, _) = tests::fixture(COLUMNS, 64, true, true);
+    let region = recognize(&graph)
+        .into_iter()
+        .find(|r| r.scale.to_bits() == scale.to_bits())
+        .context("expected matched attention graph")?;
+    lower(&region.program)
+}
+
 impl MixedExecutor {
     pub(super) fn attention_softmax(&mut self, region: &AttentionSoftmax) -> Result<()> {
         let qk = self
@@ -584,7 +509,7 @@ impl MixedExecutor {
         let mut tiles = TileGraph::from_graph(&TensorGraph::<f32>::new());
         tiles.region_kernels = vec![crate::tile::graph::TileRegionKernel {
             region_id: 0,
-            ir: row_ir(region.scale)?,
+            ir: lower(&region.program)?,
         }];
         tiles.optimize_indices()?;
         let graph =

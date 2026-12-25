@@ -1,4 +1,4 @@
-//! Shared source-only helpers for the disconnected online backward kernels.
+//! Shared building blocks for paired online attention.
 use super::{ReadLayout, Shape, Transport};
 use crate::{
     tensor::{ReduceOp, UnaryOp},
@@ -10,7 +10,7 @@ pub(super) use async_stage::{Stage, finish_staging, stage_with_transport};
 pub(super) const TILE: usize = 64;
 pub(super) const SEQUENCE: usize = 512;
 pub(super) const THREADS: usize = 256;
-pub(super) const SHARED_BYTES: usize = 48 * 1024;
+pub const SHARED_BYTES: usize = 48 * 1024;
 pub(super) fn ix(n: usize) -> Expr {
     Expr::Const(n as i64)
 }
@@ -45,6 +45,15 @@ pub(super) fn exp_difference(b: &mut ScalarBuilder, a: TileVar, rhs: TileVar) ->
     let difference = rn(b, ScalarBinaryOp::SubRn, a, rhs);
     b.value(ScalarExpr::unary(UnaryOp::Exp, difference))
 }
+pub(super) fn arena(b: &mut ScalarBuilder) -> TileVar {
+    let a = b.var();
+    b.stmts.push(Stmt::AllocSharedArena {
+        arena: a,
+        bytes: SHARED_BYTES,
+    });
+    a
+}
+
 pub(super) fn view(
     b: &mut ScalarBuilder,
     arena: TileVar,
@@ -64,70 +73,19 @@ pub(super) fn view(
     });
     dest
 }
+pub(super) use crate::mma::{convert, fragment, mma};
 pub(super) fn schedule(a: SharedLayout, rhs: SharedLayout) -> MatMulSchedule {
-    let tile = MatMulTile {
-        m: TILE,
-        n: TILE,
-        k: TILE,
-    };
-    MatMulSchedule {
-        plan: MatMulPlan::TensorCoreBF16,
-        logical_shape: tile,
-        grid_group_m: 1,
-        block_tile: tile,
-        instruction_tile: MatMulTile {
-            m: 16,
-            n: 16,
-            k: 16,
+    crate::mma::schedule(
+        MatMulTile {
+            m: TILE,
+            n: TILE,
+            k: TILE,
         },
-        block_threads: (32, 8, 1),
-        warp_topology: (4, 2),
-        warp_fragments: (1, 2),
-        accumulator_exchange: MatMulAccumulatorExchange::FullTile,
-        fragment_load: MatMulFragmentLoad::PreloadAll,
-        operand_layouts: (a, rhs),
-        pipeline_stages: 1,
-        reuse_shared_memory: false,
-        copy_bytes: 0,
-        async_operands: (false, false),
-        operand_dtype: DType::BF16,
-        storage_dtype: DType::BF16,
-        accumulator_layout: MatMulAccumulatorLayout::WarpFragment,
-    }
-}
-pub(super) fn fragment(b: &mut ScalarBuilder, s: MatMulSchedule) -> TileVar {
-    let var = b.var();
-    b.stmts.push(Stmt::AllocTile {
-        var,
-        space: MemorySpace::Fragment,
-        layout: s.accumulator_tile_layout(),
-        dtype: DType::F32,
-        rows: TILE,
-        cols: TILE,
-    });
-    var
-}
-pub(super) fn mma(
-    b: &mut ScalarBuilder,
-    dest: TileVar,
-    a: TileVar,
-    rhs: TileVar,
-    s: MatMulSchedule,
-) {
-    b.stmts.push(Stmt::MatMul {
-        dest,
-        a,
-        b: rhs,
-        layout: MatMulLayout::NN,
-        schedule: s,
-    });
-}
-pub(super) fn convert(b: &mut ScalarBuilder, dest: TileVar, src: TileVar) {
-    b.stmts.push(Stmt::ConvertLayout {
-        dest,
-        src,
-        coordinates: None,
-    });
+        8,
+        (4, 2),
+        (1, 2),
+        (a, rhs),
+    )
 }
 pub(super) fn distribute(
     b: &mut ScalarBuilder,
@@ -135,6 +93,13 @@ pub(super) fn distribute(
     f: impl FnOnce(&mut ScalarBuilder, Expr) -> Result<()>,
 ) -> Result<()> {
     let name = b.loop_name(prefix);
+    distribute_named(b, name, f)
+}
+pub(super) fn distribute_named(
+    b: &mut ScalarBuilder,
+    name: String,
+    f: impl FnOnce(&mut ScalarBuilder, Expr) -> Result<()>,
+) -> Result<()> {
     b.fold(name, ix(TILE * TILE / THREADS), vec![], |b, round| {
         f(
             b,
@@ -153,9 +118,6 @@ pub(super) fn input_index(shape: Shape, layout: ReadLayout, row: Expr, feature: 
                 + feature
         }
     }
-}
-pub(super) fn dense_index(row: Expr, feature: Expr) -> Expr {
-    dense_index_at(SEQUENCE, row, feature)
 }
 pub(super) fn dense_index_at(sequence: usize, row: Expr, feature: Expr) -> Expr {
     (Expr::BlockIdx(Dim::Y) * sequence + row) * TILE + feature

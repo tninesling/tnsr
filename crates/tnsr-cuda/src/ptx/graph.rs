@@ -7,6 +7,7 @@ mod indexed_loss;
 mod large_tiles;
 #[cfg(test)]
 mod layout_tests;
+mod reduction;
 #[cfg(test)]
 mod shared_reuse;
 #[cfg(test)]
@@ -158,60 +159,26 @@ impl PtxGraph {
         forward: bool,
         backward: bool,
     ) -> Option<TileGraph> {
-        let physical = |node| {
-            tiles
-                .physical_nodes
-                .as_ref()
-                .is_none_or(|nodes| nodes.contains(&node))
-        };
-        if !tiles.graph.node_indices().any(|node| {
-            physical(node)
-                && ((backward
-                    && indexed_loss::cooperative_ordered_eligible(
-                        &tiles.graph[node],
-                        shared_limit,
-                    ))
-                    || (forward
-                        && indexed_loss::forward_eligible(&tiles.graph[node], shared_limit)))
-        }) {
+        let eligible: Vec<_> = tiles
+            .graph
+            .node_indices()
+            .filter(|n| {
+                tiles
+                    .physical_nodes
+                    .as_ref()
+                    .is_none_or(|set| set.contains(n))
+            })
+            .filter_map(|n| {
+                indexed_loss::candidate(&tiles.graph[n], shared_limit, forward, backward)
+                    .map(|pass| (n, pass))
+            })
+            .collect();
+        if eligible.is_empty() {
             return None;
         }
-        let clone_regions = |regions: &[crate::tile::graph::TileRegionKernel]| {
-            regions
-                .iter()
-                .map(|k| crate::tile::graph::TileRegionKernel {
-                    region_id: k.region_id,
-                    ir: k.ir.clone(),
-                })
-                .collect()
-        };
-        let baseline = TileGraph {
-            graph: tiles.graph.clone(),
-            region_kernels: clone_regions(&tiles.region_kernels),
-            reduction_region_kernels: clone_regions(&tiles.reduction_region_kernels),
-            matmul_region_kernels: clone_regions(&tiles.matmul_region_kernels),
-            physical_nodes: tiles.physical_nodes.clone(),
-        };
-        for node in tiles.graph.node_indices().collect::<Vec<_>>() {
-            if tiles
-                .physical_nodes
-                .as_ref()
-                .is_some_and(|nodes| !nodes.contains(&node))
-            {
-                continue;
-            }
-            if backward {
-                indexed_loss::enable_cooperative_ordered_backward(
-                    &mut tiles.graph[node],
-                    shared_limit,
-                );
-            }
-            if forward {
-                indexed_loss::enable_cooperative_ordered_forward(
-                    &mut tiles.graph[node],
-                    shared_limit,
-                );
-            }
+        let baseline = tiles.clone();
+        for (node, pass) in eligible {
+            pass.apply(&mut tiles.graph[node]);
         }
         Some(baseline)
     }
@@ -233,11 +200,12 @@ impl PtxGraph {
         ))
     }
 
-    pub(crate) fn indexed_loss_cooperative_ordered_backward_nodes(&self) -> Vec<NodeIndex> {
+    fn cooperative_nodes(&self, pass: indexed_loss::Pass) -> Vec<NodeIndex> {
         self.indexed_loss_rows
             .iter()
             .filter_map(|(&node, s)| {
-                (s.cooperative_ordered_backward
+                (s.cooperative
+                    && s.pass == pass
                     && self
                         .physical_nodes
                         .as_ref()
@@ -245,6 +213,10 @@ impl PtxGraph {
                 .then_some(node)
             })
             .collect()
+    }
+
+    pub(crate) fn indexed_loss_cooperative_ordered_backward_nodes(&self) -> Vec<NodeIndex> {
+        self.cooperative_nodes(indexed_loss::Pass::Backward)
     }
 
     pub(crate) fn indexed_loss_cooperative_ordered_backward_programs(&self) -> usize {
@@ -252,17 +224,7 @@ impl PtxGraph {
     }
 
     pub(crate) fn indexed_loss_cooperative_ordered_forward_nodes(&self) -> Vec<NodeIndex> {
-        self.indexed_loss_rows
-            .iter()
-            .filter_map(|(&node, s)| {
-                (s.cooperative_ordered_forward
-                    && self
-                        .physical_nodes
-                        .as_ref()
-                        .is_none_or(|nodes| nodes.contains(&node)))
-                .then_some(node)
-            })
-            .collect()
+        self.cooperative_nodes(indexed_loss::Pass::Forward)
     }
 
     pub(crate) fn indexed_loss_cooperative_ordered_forward_programs(&self) -> usize {
@@ -695,6 +657,7 @@ fn allocate_shared_pointer<'a>(
 }
 
 fn lower_stmt<'a>(func: &mut Function<'a>, ctx: &mut LoweringContext<'a>, stmt: &Stmt) {
+    use crate::tensor::{BinaryOp, UnaryOp};
     match stmt {
         Stmt::LetIndex { name, value } => {
             let value = lower_expr(func, ctx, value);
@@ -1635,107 +1598,29 @@ fn lower_stmt<'a>(func: &mut Function<'a>, ctx: &mut LoweringContext<'a>, stmt: 
                 gradient,
             ));
         }
-        Stmt::IndexedCrossEntropyCooperativeOrdered { .. } => {
-            indexed_loss::lower_cooperative_ordered_forward(func, ctx)
-        }
-        Stmt::IndexedCrossEntropy {
-            vocabulary,
-            row_count: _,
-        } => {
-            let row = if let Some(schedule) = ctx.indexed_loss_rows {
-                debug_assert_eq!(schedule.vocabulary, *vocabulary);
-                indexed_loss::forward_row(func, ctx)
-            } else {
-                global_linear_tid(func)
-            };
-            let row_start = func.add_u64_register();
-            func.add_inst(Inst::mul_u64(
-                row_start.clone(),
-                row.clone(),
-                Operand::imm_u64(*vocabulary as u64),
-            ));
-            let (maximum, exponential_sum) =
-                emit_row_softmax_stats(func, ctx, row_start.clone(), *vocabulary);
-            let target = load_index_at(func, ctx, "targets", row.clone());
-            let target_offset = func.add_u64_register();
-            func.add_inst(Inst::add_u64(target_offset.clone(), row_start, target));
-            let target_logit = load_param_f32_at(func, ctx, "logits", target_offset);
-            let shifted = func.add_f32_register();
-            func.add_inst(Inst::sub_f32(shifted.clone(), maximum, target_logit));
-            let log_sum = emit_log(func, exponential_sum);
-            let loss = func.add_f32_register();
-            func.add_inst(Inst::add_f32(loss.clone(), shifted, log_sum));
-            store_param_f32_at(func, ctx, "output", row, loss);
-        }
-        Stmt::IndexedCrossEntropyBackwardCooperativeOrdered {
-            vocabulary,
-            row_count,
-        } => {
-            debug_assert_eq!(
-                ctx.indexed_loss_rows.map(|s| s.rows as usize),
-                Some(*row_count)
-            );
-            indexed_loss::lower_cooperative_ordered_backward(func, ctx, *vocabulary);
+        Stmt::IndexedCrossEntropy { vocabulary, .. }
+        | Stmt::IndexedCrossEntropyCooperativeOrdered { vocabulary, .. } => {
+            indexed_loss::lower_forward(
+                func,
+                ctx,
+                *vocabulary,
+                matches!(stmt, Stmt::IndexedCrossEntropyCooperativeOrdered { .. }),
+            )
         }
         Stmt::IndexedCrossEntropyBackward {
             vocabulary,
             row_count,
+        }
+        | Stmt::IndexedCrossEntropyBackwardCooperativeOrdered {
+            vocabulary,
+            row_count,
         } => {
-            if ctx.indexed_loss_rows.is_some() {
-                debug_assert_eq!(
-                    ctx.indexed_loss_rows.map(|s| s.rows as usize),
-                    Some(*row_count)
-                );
-                indexed_loss::lower_backward(func, ctx, *vocabulary);
-                return;
+            if let Some(schedule) = ctx.indexed_loss_rows {
+                debug_assert_eq!(schedule.rows as usize, *row_count);
+                indexed_loss::lower_backward(func, ctx, *vocabulary, schedule.cooperative);
+            } else {
+                indexed_loss::lower_element(func, ctx, *vocabulary);
             }
-            let tid = global_linear_tid(func);
-            let row = func.add_u64_register();
-            func.add_inst(Inst::div_u64(
-                row.clone(),
-                tid.clone(),
-                Operand::imm_u64(*vocabulary as u64),
-            ));
-            let row_start = func.add_u64_register();
-            func.add_inst(Inst::mul_u64(
-                row_start.clone(),
-                row.clone(),
-                Operand::imm_u64(*vocabulary as u64),
-            ));
-            let column = func.add_u64_register();
-            func.add_inst(Inst::sub_u64(
-                column.clone(),
-                tid.clone(),
-                row_start.clone(),
-            ));
-            let (maximum, exponential_sum) =
-                emit_row_softmax_stats(func, ctx, row_start, *vocabulary);
-            let logit = load_param_f32_at(func, ctx, "logits", tid.clone());
-            let shifted = func.add_f32_register();
-            func.add_inst(Inst::sub_f32(shifted.clone(), logit, maximum));
-            let exponential = emit_exp(func, shifted);
-            let probability = func.add_f32_register();
-            func.add_inst(Inst::div_f32(
-                probability.clone(),
-                exponential,
-                exponential_sum,
-            ));
-            let target = load_index_at(func, ctx, "targets", row.clone());
-            let is_target = func.add_predicate_register();
-            func.add_inst(Inst::setp_eq_u64(is_target.clone(), column, target));
-            let indicator = func.add_f32_register();
-            func.add_inst(Inst::selp_f32(
-                indicator.clone(),
-                Operand::imm_f32(1.0),
-                Operand::imm_f32(0.0),
-                is_target,
-            ));
-            let difference = func.add_f32_register();
-            func.add_inst(Inst::sub_f32(difference.clone(), probability, indicator));
-            let upstream = load_param_f32_at(func, ctx, "grad_output", row);
-            let gradient = func.add_f32_register();
-            func.add_inst(Inst::mul_f32(gradient.clone(), difference, upstream));
-            store_param_f32_at(func, ctx, "output", tid, gradient);
         }
         Stmt::Conv2d { geometry } => lower_conv2d(func, ctx, *geometry),
         Stmt::ConvTranspose2d { geometry } => lower_conv_transpose2d(func, ctx, *geometry),
@@ -1747,73 +1632,18 @@ fn lower_stmt<'a>(func: &mut Function<'a>, ctx: &mut LoweringContext<'a>, stmt: 
         }
         Stmt::MaxPool2d { geometry } => lower_max_pool2d(func, ctx, *geometry),
         Stmt::MaxPool2dBackward { geometry } => lower_max_pool2d_backward(func, ctx, *geometry),
-        Stmt::Add { dest, a, b } => {
-            let dest_reg = ctx.get_or_alloc_reg(func, *dest);
-            let a_reg = ctx.get_or_alloc_reg(func, *a);
-            let b_reg = ctx.get_or_alloc_reg(func, *b);
-            func.add_inst(Inst::add_f32(dest_reg, a_reg, b_reg));
-        }
-        Stmt::Sub { dest, a, b } => {
-            let dest_reg = ctx.get_or_alloc_reg(func, *dest);
-            let a_reg = ctx.get_or_alloc_reg(func, *a);
-            let b_reg = ctx.get_or_alloc_reg(func, *b);
-            func.add_inst(Inst::sub_f32(dest_reg, a_reg, b_reg));
-        }
-        Stmt::Mul { dest, a, b } => {
-            let dest_reg = ctx.get_or_alloc_reg(func, *dest);
-            let a_reg = ctx.get_or_alloc_reg(func, *a);
-            let b_reg = ctx.get_or_alloc_reg(func, *b);
-            func.add_inst(Inst::mul_f32(dest_reg, a_reg, b_reg));
-        }
-        Stmt::Div { dest, a, b } => {
-            let dest_reg = ctx.get_or_alloc_reg(func, *dest);
-            let a_reg = ctx.get_or_alloc_reg(func, *a);
-            let b_reg = ctx.get_or_alloc_reg(func, *b);
-            func.add_inst(Inst::div_f32(dest_reg, a_reg, b_reg));
-        }
-        Stmt::Neg { dest, src } => {
-            let dest_reg = ctx.get_or_alloc_reg(func, *dest);
-            let src_reg = ctx.get_or_alloc_reg(func, *src);
-            func.add_inst(Inst::neg_f32(dest_reg, src_reg));
-        }
-        Stmt::Exp { dest, src } => {
-            let dest_reg = ctx.get_or_alloc_reg(func, *dest);
-            let src_reg = ctx.get_or_alloc_reg(func, *src);
-
-            // exp(x) = 2^(x * log2(e))
-            // First compute x * log2(e)
-            let log2e = Operand::imm_f32(std::f32::consts::LOG2_E);
-            let scaled = func.add_f32_register();
-            func.add_inst(Inst::mul_f32(scaled.clone(), src_reg, log2e));
-
-            // Then compute 2^(scaled)
-            func.add_inst(Inst::ex2_f32(dest_reg, scaled));
-        }
-        Stmt::Log { dest, src } => {
-            let dest_reg = ctx.get_or_alloc_reg(func, *dest);
-            let src_reg = ctx.get_or_alloc_reg(func, *src);
-
-            // log(x) = log2(x) * ln(2)
-            // First compute log2(x)
-            let log2_result = func.add_f32_register();
-            func.add_inst(Inst::lg2_f32(log2_result.clone(), src_reg));
-
-            // Then multiply by ln(2)
-            let ln2 = Operand::imm_f32(std::f32::consts::LN_2);
-            func.add_inst(Inst::mul_f32(dest_reg, log2_result, ln2));
-        }
+        Stmt::Add { dest, a, b } => scalar::binary_stmt(func, ctx, *dest, *a, *b, BinaryOp::Add),
+        Stmt::Sub { dest, a, b } => scalar::binary_stmt(func, ctx, *dest, *a, *b, BinaryOp::Sub),
+        Stmt::Mul { dest, a, b } => scalar::binary_stmt(func, ctx, *dest, *a, *b, BinaryOp::Mul),
+        Stmt::Div { dest, a, b } => scalar::binary_stmt(func, ctx, *dest, *a, *b, BinaryOp::Div),
+        Stmt::Neg { dest, src } => scalar::unary_stmt(func, ctx, *dest, *src, UnaryOp::Neg),
+        Stmt::Exp { dest, src } => scalar::unary_stmt(func, ctx, *dest, *src, UnaryOp::Exp),
+        Stmt::Log { dest, src } => scalar::unary_stmt(func, ctx, *dest, *src, UnaryOp::Log),
+        Stmt::Relu { dest, src } => scalar::unary_stmt(func, ctx, *dest, *src, UnaryOp::Relu),
         Stmt::Sqrt { dest, src } => {
             let dst = ctx.get_or_alloc_reg(func, *dest);
             let src = ctx.get_or_alloc_reg(func, *src);
             func.add_inst(Inst::SqrtF32(super::instructions::UnaryInst::new(dst, src)));
-        }
-        Stmt::Relu { dest, src } => {
-            let dest_reg = ctx.get_or_alloc_reg(func, *dest);
-            let src_reg = ctx.get_or_alloc_reg(func, *src);
-
-            // relu(x) = max(0, x)
-            let zero = Operand::imm_f32(0.0);
-            func.add_inst(Inst::max_f32(dest_reg, src_reg, zero));
         }
         Stmt::Reindex {
             dest,
@@ -2632,10 +2462,21 @@ fn begin_strided_counted_loop<'a>(
     initial: Operand<'a, U64>,
     step: u64,
 ) -> CountedLoop<'a> {
-    let counter = func.add_u64_register();
-    func.add_inst(Inst::mov_u64(counter.clone(), initial));
     let start = next_label(ctx, &format!("{prefix}_loop"));
     let end = next_label(ctx, &format!("{prefix}_end"));
+    counted_loop(func, start, end, limit, initial, step)
+}
+
+fn counted_loop<'a>(
+    func: &mut Function<'a>,
+    start: &'a str,
+    end: &'a str,
+    limit: usize,
+    initial: Operand<'a, U64>,
+    step: u64,
+) -> CountedLoop<'a> {
+    let counter = func.add_u64_register();
+    func.add_inst(Inst::mov_u64(counter.clone(), initial));
     func.add_inst(Inst::Label(start));
     let done = func.add_predicate_register();
     func.add_inst(Inst::setp_ge_u64(
@@ -2707,232 +2548,7 @@ fn lower_reduction_region<'a>(
         column_reduction::lower(func, ctx, region, tile);
         return;
     }
-    match region.schedule {
-        crate::tile::ReductionSchedule::Serial => lower_serial_reduction_region(func, ctx, region),
-        crate::tile::ReductionSchedule::Subgroup { width } => {
-            lower_cooperative_reduction_region(func, ctx, region, width, false)
-        }
-        crate::tile::ReductionSchedule::Block { threads } => {
-            lower_cooperative_reduction_region(func, ctx, region, threads, true)
-        }
-    }
-}
-
-fn lower_serial_reduction_region<'a>(
-    func: &mut Function<'a>,
-    ctx: &mut LoweringContext<'a>,
-    region: &crate::tile::ReductionRegion,
-) {
-    use crate::tile::ReductionInputDomain;
-
-    let tid = global_linear_tid(func);
-    let input_strides = contiguous_strides(&region.input_shape);
-    let output_strides = contiguous_strides(&region.output_shape);
-    let base_offset = func.add_u64_register();
-    func.add_inst(Inst::mov_u64(base_offset.clone(), Operand::imm_u64(0)));
-    for dimension in 0..region.output_shape.len() {
-        if dimension == region.axis {
-            continue;
-        }
-        let coordinate = decode_coordinate(
-            func,
-            tid.clone(),
-            output_strides[dimension],
-            region.output_shape[dimension],
-        );
-        let contribution = func.add_u64_register();
-        func.add_inst(Inst::mul_u64(
-            contribution.clone(),
-            coordinate,
-            Operand::imm_u64(input_strides[dimension] as u64),
-        ));
-        func.add_inst(Inst::add_u64(
-            base_offset.clone(),
-            base_offset.clone(),
-            contribution,
-        ));
-    }
-
-    let accumulator = func.add_f32_register();
-    match region.op {
-        crate::tensor::ReduceOp::Sum | crate::tensor::ReduceOp::Mean => {
-            func.add_inst(Inst::mov_f32(accumulator.clone(), Operand::imm_f32(0.0)));
-        }
-        crate::tensor::ReduceOp::Max => {
-            func.add_inst(Inst::mov_f32(
-                accumulator.clone(),
-                Operand::imm_f32(f32::NEG_INFINITY),
-            ));
-        }
-    }
-
-    let reduction = begin_counted_loop(
-        func,
-        ctx,
-        "reduction_region",
-        region.input_shape[region.axis],
-    );
-    let contribution = func.add_u64_register();
-    func.add_inst(Inst::mul_u64(
-        contribution.clone(),
-        reduction.counter.clone(),
-        Operand::imm_u64(input_strides[region.axis] as u64),
-    ));
-    let input_offset = func.add_u64_register();
-    func.add_inst(Inst::add_u64(
-        input_offset.clone(),
-        base_offset.clone(),
-        contribution,
-    ));
-    let mut values = HashMap::new();
-    for (index, input) in region.inputs.iter().enumerate() {
-        if input.domain == ReductionInputDomain::Full {
-            let offset = reduction_region_input_offset(
-                func,
-                input,
-                &region.input_shape,
-                input_offset.clone(),
-            );
-            let value = load_param_f32_at(func, ctx, &format!("input_{index}"), offset);
-            values.insert(input.value, value);
-        }
-    }
-    for operation in &region.producer_operations {
-        emit_region_op(func, operation, &mut values);
-    }
-    for (index, output) in region.outputs.iter().enumerate() {
-        if region.output_domain(output) == ReductionInputDomain::Full
-            && values.contains_key(&output.value)
-        {
-            let value = values[&output.value].clone();
-            store_param_f32_at(
-                func,
-                ctx,
-                &format!("output_{index}"),
-                input_offset.clone(),
-                value,
-            );
-        }
-    }
-    let reduction_value = values
-        .get(&region.reduction_input)
-        .expect("reduction region input SSA value is unavailable")
-        .clone();
-    match region.op {
-        crate::tensor::ReduceOp::Sum | crate::tensor::ReduceOp::Mean => {
-            func.add_inst(Inst::add_f32(
-                accumulator.clone(),
-                accumulator.clone(),
-                reduction_value,
-            ));
-        }
-        crate::tensor::ReduceOp::Max => {
-            func.add_inst(Inst::max_f32(
-                accumulator.clone(),
-                accumulator.clone(),
-                reduction_value,
-            ));
-        }
-    }
-    end_counted_loop(func, reduction);
-
-    let reduced =
-        if region.op == crate::tensor::ReduceOp::Mean && region.input_shape[region.axis] != 0 {
-            let value = func.add_f32_register();
-            func.add_inst(Inst::div_f32(
-                value.clone(),
-                accumulator,
-                Operand::imm_f32(region.input_shape[region.axis] as f32),
-            ));
-            value
-        } else {
-            // Match the reference executor: an empty mean retains the initialized
-            // zero accumulator because there are no per-element divisions.
-            accumulator
-        };
-    if region.input_shape != region.output_shape {
-        values.clear();
-    }
-    values.insert(region.reduced_value, reduced.clone());
-    for (index, input) in region.inputs.iter().enumerate() {
-        if input.domain == ReductionInputDomain::Reduced {
-            let offset =
-                reduction_region_input_offset(func, input, &region.output_shape, tid.clone());
-            let value = load_param_f32_at(func, ctx, &format!("input_{index}"), offset);
-            values.insert(input.value, value);
-        }
-    }
-    for operation in &region.epilogue_operations {
-        emit_region_op(func, operation, &mut values);
-    }
-    let reduced_values = values.clone();
-    for (index, output) in region.outputs.iter().enumerate() {
-        if region.output_domain(output) == ReductionInputDomain::Full {
-            continue;
-        }
-        let value = values
-            .get(&output.value)
-            .expect("reduction region output SSA value is unavailable")
-            .clone();
-        store_param_f32_at(func, ctx, &format!("output_{index}"), tid.clone(), value);
-    }
-
-    if !region.full_epilogue_operations.is_empty() {
-        let full = begin_counted_loop(
-            func,
-            ctx,
-            "reduction_full_epilogue",
-            region.input_shape[region.axis],
-        );
-        let contribution = func.add_u64_register();
-        func.add_inst(Inst::mul_u64(
-            contribution.clone(),
-            full.counter.clone(),
-            Operand::imm_u64(input_strides[region.axis] as u64),
-        ));
-        let full_offset = func.add_u64_register();
-        func.add_inst(Inst::add_u64(
-            full_offset.clone(),
-            base_offset,
-            contribution,
-        ));
-        values.clear();
-        values.extend(reduced_values);
-        for (index, input) in region.inputs.iter().enumerate() {
-            if input.domain == ReductionInputDomain::Full {
-                let offset = reduction_region_input_offset(
-                    func,
-                    input,
-                    &region.input_shape,
-                    full_offset.clone(),
-                );
-                let value = load_param_f32_at(func, ctx, &format!("input_{index}"), offset);
-                values.insert(input.value, value);
-            }
-        }
-        for operation in &region.producer_operations {
-            emit_region_op(func, operation, &mut values);
-        }
-        for operation in &region.full_epilogue_operations {
-            emit_region_op(func, operation, &mut values);
-        }
-        for (index, output) in region.outputs.iter().enumerate() {
-            if region.output_domain(output) == ReductionInputDomain::Full {
-                let value = values
-                    .get(&output.value)
-                    .expect("full reduction epilogue output SSA value is unavailable")
-                    .clone();
-                store_param_f32_at(
-                    func,
-                    ctx,
-                    &format!("output_{index}"),
-                    full_offset.clone(),
-                    value,
-                );
-            }
-        }
-        end_counted_loop(func, full);
-    }
+    reduction::lower_fibers(func, ctx, region);
 }
 
 fn block_reduce_f32<'a>(
@@ -2955,413 +2571,86 @@ fn block_reduce_f32<'a>(
         shared_base.clone(),
         Operand::symbol(shared_name),
     ));
-    let shared_address = shared_address_for_lane(func, shared_base.clone(), lane.clone());
-    func.add_inst(Inst::StSharedF32 {
-        addr: shared_address,
-        src: vec![accumulator.clone()],
-        vec: super::instructions::VecWidth::Scalar,
-    });
-    func.add_inst(Inst::BarSync { barrier_id: 0 });
-
-    let mut stride = thread_count / 2;
-    while stride != 0 {
-        let skip = next_label(ctx, "block_reduction_skip");
-        let inactive = func.add_predicate_register();
-        func.add_inst(Inst::setp_ge_u64(
-            inactive.clone(),
-            lane.clone(),
-            Operand::imm_u64(stride),
-        ));
-        func.add_inst(Inst::Bra {
-            condition: inactive,
-            target: skip,
-        });
-        let peer_lane = func.add_u64_register();
-        func.add_inst(Inst::add_u64(
-            peer_lane.clone(),
-            lane.clone(),
-            Operand::imm_u64(stride),
-        ));
-        let peer_byte_offset = func.add_u64_register();
-        func.add_inst(Inst::mul_u64(
-            peer_byte_offset.clone(),
-            peer_lane,
-            Operand::imm_u64(std::mem::size_of::<f32>() as u64),
-        ));
-        let peer_address = func.add_u64_register();
-        func.add_inst(Inst::add_u64(
-            peer_address.clone(),
-            shared_base.clone(),
-            peer_byte_offset,
-        ));
-        let peer = func.add_f32_register();
-        func.add_inst(Inst::LdSharedF32 {
-            dst: vec![peer.clone()],
-            addr: peer_address,
-            vec: super::instructions::VecWidth::Scalar,
-        });
-        match op {
-            crate::tensor::ReduceOp::Sum | crate::tensor::ReduceOp::Mean => func.add_inst(
-                Inst::add_f32(accumulator.clone(), accumulator.clone(), peer),
-            ),
-            crate::tensor::ReduceOp::Max => func.add_inst(Inst::max_f32(
-                accumulator.clone(),
-                accumulator.clone(),
-                peer,
-            )),
-        }
-        let lane_address = shared_address_for_lane(func, shared_base.clone(), lane.clone());
-        func.add_inst(Inst::StSharedF32 {
-            addr: lane_address,
-            src: vec![accumulator.clone()],
-            vec: super::instructions::VecWidth::Scalar,
-        });
-        func.add_inst(Inst::Label(skip));
-        func.add_inst(Inst::BarSync { barrier_id: 0 });
-        stride /= 2;
+    SharedTree {
+        lanes: thread_count,
+        spacing: 1,
+        op,
+        join: "block_reduction_skip",
+        reuse_address: false,
     }
-    let reduced_accumulator = func.add_f32_register();
-    func.add_inst(Inst::LdSharedF32 {
-        dst: vec![reduced_accumulator.clone()],
-        addr: shared_base,
-        vec: super::instructions::VecWidth::Scalar,
-    });
-    reduced_accumulator
+    .emit(
+        func,
+        ctx,
+        &accumulator,
+        lane.clone(),
+        lane,
+        shared_base.clone(),
+    );
+    read_shared(func, shared_base)
 }
 
-fn lower_cooperative_reduction_region<'a>(
-    func: &mut Function<'a>,
-    ctx: &mut LoweringContext<'a>,
-    region: &crate::tile::ReductionRegion,
-    thread_count: u32,
-    tree_reduce: bool,
-) {
-    use crate::tile::ReductionInputDomain;
+fn read_shared<'a>(func: &mut Function<'a>, address: Operand<'a, U64>) -> Operand<'a, F32> {
+    let value = func.add_f32_register();
+    func.add_inst(Inst::load_shared_scalar_f32(value.clone(), address));
+    value
+}
 
-    let thread_count = u64::from(thread_count);
+/// One contiguous or interleaved reduction group per column. Only active
+/// contributors update shared memory, but the entire block reaches each barrier.
+/// With interleaved columns the group leader holds its own final accumulator.
+struct SharedTree {
+    lanes: u64,
+    spacing: u64,
+    op: crate::tensor::ReduceOp,
+    join: &'static str,
+    reuse_address: bool,
+}
 
-    let global_tid = global_linear_tid(func);
-    let fiber = func.add_u64_register();
-    func.add_inst(Inst::div_u64(
-        fiber.clone(),
-        global_tid.clone(),
-        Operand::imm_u64(thread_count),
-    ));
-    let outside = func.add_predicate_register();
-    func.add_inst(Inst::setp_ge_u64(
-        outside.clone(),
-        fiber.clone(),
-        Operand::imm_u64(region.output_shape.iter().product::<usize>() as u64),
-    ));
-    func.add_inst(Inst::Bra {
-        condition: outside,
-        target: ctx.return_label,
-    });
-
-    let warp_base = func.add_u64_register();
-    func.add_inst(Inst::mul_u64(
-        warp_base.clone(),
-        fiber.clone(),
-        Operand::imm_u64(thread_count),
-    ));
-    let lane = func.add_u64_register();
-    func.add_inst(Inst::sub_u64(lane.clone(), global_tid, warp_base));
-
-    let input_strides = contiguous_strides(&region.input_shape);
-    let output_strides = contiguous_strides(&region.output_shape);
-    let base_offset = func.add_u64_register();
-    func.add_inst(Inst::mov_u64(base_offset.clone(), Operand::imm_u64(0)));
-    for dimension in 0..region.output_shape.len() {
-        if dimension == region.axis {
-            continue;
-        }
-        let coordinate = decode_coordinate(
-            func,
-            fiber.clone(),
-            output_strides[dimension],
-            region.output_shape[dimension],
-        );
-        let contribution = func.add_u64_register();
-        func.add_inst(Inst::mul_u64(
-            contribution.clone(),
-            coordinate,
-            Operand::imm_u64(input_strides[dimension] as u64),
-        ));
-        func.add_inst(Inst::add_u64(
-            base_offset.clone(),
-            base_offset.clone(),
-            contribution,
-        ));
-    }
-
-    let accumulator = func.add_f32_register();
-    let identity = region.op.identity_f32();
-    func.add_inst(Inst::mov_f32(
-        accumulator.clone(),
-        Operand::imm_f32(identity),
-    ));
-
-    let counter = func.add_u64_register();
-    func.add_inst(Inst::mov_u64(counter.clone(), lane.clone()));
-    let loop_start = next_label(ctx, "warp_reduction_loop");
-    let loop_end = next_label(ctx, "warp_reduction_end");
-    func.add_inst(Inst::Label(loop_start));
-    let done = func.add_predicate_register();
-    func.add_inst(Inst::setp_ge_u64(
-        done.clone(),
-        counter.clone(),
-        Operand::imm_u64(region.input_shape[region.axis] as u64),
-    ));
-    func.add_inst(Inst::Bra {
-        condition: done,
-        target: loop_end,
-    });
-
-    let contribution = func.add_u64_register();
-    func.add_inst(Inst::mul_u64(
-        contribution.clone(),
-        counter.clone(),
-        Operand::imm_u64(input_strides[region.axis] as u64),
-    ));
-    let input_offset = func.add_u64_register();
-    func.add_inst(Inst::add_u64(
-        input_offset.clone(),
-        base_offset.clone(),
-        contribution,
-    ));
-    let mut values = HashMap::new();
-    for (index, input) in region.inputs.iter().enumerate() {
-        if input.domain == ReductionInputDomain::Full {
-            let offset = reduction_region_input_offset(
-                func,
-                input,
-                &region.input_shape,
-                input_offset.clone(),
-            );
-            let value = load_param_f32_at(func, ctx, &format!("input_{index}"), offset);
-            values.insert(input.value, value);
-        }
-    }
-    for operation in &region.producer_operations {
-        emit_region_op(func, operation, &mut values);
-    }
-    for (index, output) in region.outputs.iter().enumerate() {
-        if region.output_domain(output) == ReductionInputDomain::Full
-            && values.contains_key(&output.value)
-        {
-            store_param_f32_at(
-                func,
-                ctx,
-                &format!("output_{index}"),
-                input_offset.clone(),
-                values[&output.value].clone(),
-            );
-        }
-    }
-    let reduction_value = values
-        .get(&region.reduction_input)
-        .expect("reduction region input SSA value is unavailable")
-        .clone();
-    match region.op {
-        crate::tensor::ReduceOp::Sum | crate::tensor::ReduceOp::Mean => func.add_inst(
-            Inst::add_f32(accumulator.clone(), accumulator.clone(), reduction_value),
-        ),
-        crate::tensor::ReduceOp::Max => func.add_inst(Inst::max_f32(
-            accumulator.clone(),
-            accumulator.clone(),
-            reduction_value,
-        )),
-    }
-    func.add_inst(Inst::add_u64(
-        counter.clone(),
-        counter,
-        Operand::imm_u64(thread_count),
-    ));
-    func.add_inst(Inst::BraUni { target: loop_start });
-    func.add_inst(Inst::Label(loop_end));
-
-    let reduced_accumulator = func.add_f32_register();
-    if tree_reduce {
-        let reduced = block_reduce_f32(
-            func,
-            ctx,
-            accumulator.clone(),
-            lane.clone(),
-            thread_count,
-            region.op,
-        );
-        func.add_inst(Inst::mov_f32(reduced_accumulator.clone(), reduced));
-    } else {
-        assert_eq!(
-            thread_count, 32,
-            "PTX subgroup reductions require one CUDA warp"
-        );
-        for offset in [1, 2, 4, 8, 16] {
-            let accumulator_bits = func.add_b32_register();
-            func.add_inst(Inst::mov_b32(accumulator_bits.clone(), accumulator.clone()));
-            let shuffled_bits = func.add_b32_register();
-            let valid = func.add_predicate_register();
-            func.add_inst(Inst::shfl_sync_down_b32(
-                shuffled_bits.clone(),
-                valid.clone(),
-                accumulator_bits,
-                offset,
+impl SharedTree {
+    fn emit<'a>(
+        &self,
+        func: &mut Function<'a>,
+        ctx: &mut LoweringContext<'a>,
+        acc: &Operand<'a, F32>,
+        lane: Operand<'a, U64>,
+        local: Operand<'a, U64>,
+        base: Operand<'a, U64>,
+    ) {
+        let own = shared_address_for_lane(func, base.clone(), local.clone());
+        func.add_inst(Inst::store_shared_scalar_f32(own.clone(), acc.clone()));
+        func.add_inst(Inst::BarSync { barrier_id: 0 });
+        let mut stride = self.lanes / 2;
+        while stride > 0 {
+            let skip = next_label(ctx, self.join);
+            let inactive = func.add_predicate_register();
+            func.add_inst(Inst::setp_ge_u64(
+                inactive.clone(),
+                lane.clone(),
+                Operand::imm_u64(stride),
             ));
-            let shuffled = func.add_f32_register();
-            func.add_inst(Inst::mov_f32_b32(shuffled.clone(), shuffled_bits));
-            let peer = func.add_f32_register();
-            func.add_inst(Inst::selp_f32(
+            func.add_inst(Inst::Bra {
+                condition: inactive,
+                target: skip,
+            });
+            let peer = func.add_u64_register();
+            func.add_inst(Inst::add_u64(
                 peer.clone(),
-                shuffled,
-                Operand::imm_f32(identity),
-                valid,
+                local.clone(),
+                Operand::imm_u64(stride * self.spacing),
             ));
-            match region.op {
-                crate::tensor::ReduceOp::Sum | crate::tensor::ReduceOp::Mean => func.add_inst(
-                    Inst::add_f32(accumulator.clone(), accumulator.clone(), peer),
-                ),
-                crate::tensor::ReduceOp::Max => func.add_inst(Inst::max_f32(
-                    accumulator.clone(),
-                    accumulator.clone(),
-                    peer,
-                )),
-            }
+            let addr = shared_address_for_lane(func, base.clone(), peer);
+            let value = read_shared(func, addr);
+            reduction::fold(func, self.op, acc, value);
+            let address = if self.reuse_address {
+                own.clone()
+            } else {
+                shared_address_for_lane(func, base.clone(), local.clone())
+            };
+            func.add_inst(Inst::store_shared_scalar_f32(address, acc.clone()));
+            func.add_inst(Inst::Label(skip));
+            func.add_inst(Inst::BarSync { barrier_id: 0 });
+            stride /= 2;
         }
-
-        // Every surviving warp owns a complete fiber. Broadcast its leader's
-        // value in registers so neighboring warps never share state or barriers.
-        let leader_bits = func.add_b32_register();
-        func.add_inst(Inst::mov_b32(leader_bits.clone(), accumulator));
-        let reduced_bits = func.add_b32_register();
-        func.add_inst(Inst::ShflSyncIdxB32 {
-            dst: reduced_bits.clone(),
-            src: leader_bits,
-            lane: 0,
-        });
-        func.add_inst(Inst::mov_f32_b32(reduced_accumulator.clone(), reduced_bits));
-    }
-
-    let reduced =
-        if region.op == crate::tensor::ReduceOp::Mean && region.input_shape[region.axis] != 0 {
-            let value = func.add_f32_register();
-            func.add_inst(Inst::div_f32(
-                value.clone(),
-                reduced_accumulator,
-                Operand::imm_f32(region.input_shape[region.axis] as f32),
-            ));
-            value
-        } else {
-            reduced_accumulator
-        };
-    if region.input_shape != region.output_shape {
-        values.clear();
-    }
-    values.insert(region.reduced_value, reduced);
-    for (index, input) in region.inputs.iter().enumerate() {
-        if input.domain == ReductionInputDomain::Reduced {
-            let offset =
-                reduction_region_input_offset(func, input, &region.output_shape, fiber.clone());
-            let value = load_param_f32_at(func, ctx, &format!("input_{index}"), offset);
-            values.insert(input.value, value);
-        }
-    }
-    for operation in &region.epilogue_operations {
-        emit_region_op(func, operation, &mut values);
-    }
-    let reduced_values = values.clone();
-
-    let skip_store = next_label(ctx, "warp_reduction_skip_store");
-    let not_leader = func.add_predicate_register();
-    func.add_inst(Inst::setp_ne_u64(
-        not_leader.clone(),
-        lane.clone(),
-        Operand::imm_u64(0),
-    ));
-    func.add_inst(Inst::Bra {
-        condition: not_leader,
-        target: skip_store,
-    });
-    for (index, output) in region.outputs.iter().enumerate() {
-        if region.output_domain(output) == ReductionInputDomain::Reduced {
-            let value = values
-                .get(&output.value)
-                .expect("reduction region output SSA value is unavailable")
-                .clone();
-            store_param_f32_at(func, ctx, &format!("output_{index}"), fiber.clone(), value);
-        }
-    }
-    func.add_inst(Inst::Label(skip_store));
-
-    if !region.full_epilogue_operations.is_empty() {
-        let full_counter = func.add_u64_register();
-        func.add_inst(Inst::mov_u64(full_counter.clone(), lane));
-        let full_start = next_label(ctx, "cooperative_full_epilogue_loop");
-        let full_end = next_label(ctx, "cooperative_full_epilogue_end");
-        func.add_inst(Inst::Label(full_start));
-        let done = func.add_predicate_register();
-        func.add_inst(Inst::setp_ge_u64(
-            done.clone(),
-            full_counter.clone(),
-            Operand::imm_u64(region.input_shape[region.axis] as u64),
-        ));
-        func.add_inst(Inst::Bra {
-            condition: done,
-            target: full_end,
-        });
-        let contribution = func.add_u64_register();
-        func.add_inst(Inst::mul_u64(
-            contribution.clone(),
-            full_counter.clone(),
-            Operand::imm_u64(input_strides[region.axis] as u64),
-        ));
-        let full_offset = func.add_u64_register();
-        func.add_inst(Inst::add_u64(
-            full_offset.clone(),
-            base_offset,
-            contribution,
-        ));
-        values.clear();
-        values.extend(reduced_values);
-        for (index, input) in region.inputs.iter().enumerate() {
-            if input.domain == ReductionInputDomain::Full {
-                let offset = reduction_region_input_offset(
-                    func,
-                    input,
-                    &region.input_shape,
-                    full_offset.clone(),
-                );
-                let value = load_param_f32_at(func, ctx, &format!("input_{index}"), offset);
-                values.insert(input.value, value);
-            }
-        }
-        for operation in &region.producer_operations {
-            emit_region_op(func, operation, &mut values);
-        }
-        for operation in &region.full_epilogue_operations {
-            emit_region_op(func, operation, &mut values);
-        }
-        for (index, output) in region.outputs.iter().enumerate() {
-            if region.output_domain(output) == ReductionInputDomain::Full {
-                let value = values
-                    .get(&output.value)
-                    .expect("full reduction epilogue output SSA value is unavailable")
-                    .clone();
-                store_param_f32_at(
-                    func,
-                    ctx,
-                    &format!("output_{index}"),
-                    full_offset.clone(),
-                    value,
-                );
-            }
-        }
-        func.add_inst(Inst::add_u64(
-            full_counter.clone(),
-            full_counter,
-            Operand::imm_u64(thread_count),
-        ));
-        func.add_inst(Inst::BraUni { target: full_start });
-        func.add_inst(Inst::Label(full_end));
     }
 }
 
@@ -4153,117 +3442,11 @@ fn store_param_f32_at<'a>(
 }
 
 fn emit_exp<'a>(func: &mut Function<'a>, value: Operand<'a, F32>) -> Operand<'a, F32> {
-    let scaled = func.add_f32_register();
-    func.add_inst(Inst::mul_f32(
-        scaled.clone(),
-        value,
-        Operand::imm_f32(std::f32::consts::LOG2_E),
-    ));
-    let exponential = func.add_f32_register();
-    func.add_inst(Inst::ex2_f32(exponential.clone(), scaled));
-    exponential
+    scalar::unary(func, crate::tensor::UnaryOp::Exp, None, value)
 }
 
 fn emit_log<'a>(func: &mut Function<'a>, value: Operand<'a, F32>) -> Operand<'a, F32> {
-    let logarithm_base_two = func.add_f32_register();
-    func.add_inst(Inst::lg2_f32(logarithm_base_two.clone(), value));
-    let logarithm = func.add_f32_register();
-    func.add_inst(Inst::mul_f32(
-        logarithm.clone(),
-        logarithm_base_two,
-        Operand::imm_f32(std::f32::consts::LN_2),
-    ));
-    logarithm
-}
-
-fn emit_row_softmax_stats<'a>(
-    func: &mut Function<'a>,
-    ctx: &mut LoweringContext<'a>,
-    row_start: Operand<'a, U64>,
-    vocabulary: usize,
-) -> (Operand<'a, F32>, Operand<'a, F32>) {
-    let maximum = func.add_f32_register();
-    func.add_inst(Inst::mov_f32(
-        maximum.clone(),
-        Operand::imm_f32(f32::NEG_INFINITY),
-    ));
-    let maximum_column = func.add_u64_register();
-    func.add_inst(Inst::mov_u64(maximum_column.clone(), Operand::imm_u64(0)));
-    let maximum_loop =
-        bumpalo::format!(in ctx.arena, "ce_max_{}", ctx.label_counter).into_bump_str();
-    let maximum_end =
-        bumpalo::format!(in ctx.arena, "ce_max_end_{}", ctx.label_counter).into_bump_str();
-    ctx.label_counter += 1;
-    func.add_inst(Inst::Label(maximum_loop));
-    let maximum_done = func.add_predicate_register();
-    func.add_inst(Inst::setp_ge_u64(
-        maximum_done.clone(),
-        maximum_column.clone(),
-        Operand::imm_u64(vocabulary as u64),
-    ));
-    func.add_inst(Inst::Bra {
-        condition: maximum_done,
-        target: maximum_end,
-    });
-    let offset = func.add_u64_register();
-    func.add_inst(Inst::add_u64(
-        offset.clone(),
-        row_start.clone(),
-        maximum_column.clone(),
-    ));
-    let value = load_param_f32_at(func, ctx, "logits", offset);
-    func.add_inst(Inst::max_f32(maximum.clone(), maximum.clone(), value));
-    func.add_inst(Inst::add_u64(
-        maximum_column.clone(),
-        maximum_column.clone(),
-        Operand::imm_u64(1),
-    ));
-    func.add_inst(Inst::BraUni {
-        target: maximum_loop,
-    });
-    func.add_inst(Inst::Label(maximum_end));
-
-    let exponential_sum = func.add_f32_register();
-    func.add_inst(Inst::mov_f32(
-        exponential_sum.clone(),
-        Operand::imm_f32(0.0),
-    ));
-    let sum_column = func.add_u64_register();
-    func.add_inst(Inst::mov_u64(sum_column.clone(), Operand::imm_u64(0)));
-    let sum_loop = bumpalo::format!(in ctx.arena, "ce_sum_{}", ctx.label_counter).into_bump_str();
-    let sum_end =
-        bumpalo::format!(in ctx.arena, "ce_sum_end_{}", ctx.label_counter).into_bump_str();
-    ctx.label_counter += 1;
-    func.add_inst(Inst::Label(sum_loop));
-    let sum_done = func.add_predicate_register();
-    func.add_inst(Inst::setp_ge_u64(
-        sum_done.clone(),
-        sum_column.clone(),
-        Operand::imm_u64(vocabulary as u64),
-    ));
-    func.add_inst(Inst::Bra {
-        condition: sum_done,
-        target: sum_end,
-    });
-    let offset = func.add_u64_register();
-    func.add_inst(Inst::add_u64(offset.clone(), row_start, sum_column.clone()));
-    let value = load_param_f32_at(func, ctx, "logits", offset);
-    let shifted = func.add_f32_register();
-    func.add_inst(Inst::sub_f32(shifted.clone(), value, maximum.clone()));
-    let exponential = emit_exp(func, shifted);
-    func.add_inst(Inst::add_f32(
-        exponential_sum.clone(),
-        exponential_sum.clone(),
-        exponential,
-    ));
-    func.add_inst(Inst::add_u64(
-        sum_column.clone(),
-        sum_column,
-        Operand::imm_u64(1),
-    ));
-    func.add_inst(Inst::BraUni { target: sum_loop });
-    func.add_inst(Inst::Label(sum_end));
-    (maximum, exponential_sum)
+    scalar::unary(func, crate::tensor::UnaryOp::Log, None, value)
 }
 
 fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
@@ -4460,46 +3643,12 @@ fn emit_region_op<'a>(
     };
     let output = func.add_f32_register();
     match operation.kind {
-        RegionOpKind::Unary { op, input } => match op {
-            crate::tensor::UnaryOp::Neg => func.add_inst(Inst::neg_f32(output.clone(), get(input))),
-            crate::tensor::UnaryOp::Exp => {
-                let scaled = func.add_f32_register();
-                func.add_inst(Inst::mul_f32(
-                    scaled.clone(),
-                    get(input),
-                    Operand::imm_f32(std::f32::consts::LOG2_E),
-                ));
-                func.add_inst(Inst::ex2_f32(output.clone(), scaled));
-            }
-            crate::tensor::UnaryOp::Log => {
-                let logarithm = func.add_f32_register();
-                func.add_inst(Inst::lg2_f32(logarithm.clone(), get(input)));
-                func.add_inst(Inst::mul_f32(
-                    output.clone(),
-                    logarithm,
-                    Operand::imm_f32(std::f32::consts::LN_2),
-                ));
-            }
-            crate::tensor::UnaryOp::Relu => func.add_inst(Inst::max_f32(
-                output.clone(),
-                get(input),
-                Operand::imm_f32(0.0),
-            )),
-        },
-        RegionOpKind::Binary { op, lhs, rhs } => match op {
-            crate::tensor::BinaryOp::Add => {
-                func.add_inst(Inst::add_f32(output.clone(), get(lhs), get(rhs)))
-            }
-            crate::tensor::BinaryOp::Sub => {
-                func.add_inst(Inst::sub_f32(output.clone(), get(lhs), get(rhs)))
-            }
-            crate::tensor::BinaryOp::Mul => {
-                func.add_inst(Inst::mul_f32(output.clone(), get(lhs), get(rhs)))
-            }
-            crate::tensor::BinaryOp::Div => {
-                func.add_inst(Inst::div_f32(output.clone(), get(lhs), get(rhs)))
-            }
-        },
+        RegionOpKind::Unary { op, input } => {
+            scalar::unary(func, op, Some(output.clone()), get(input));
+        }
+        RegionOpKind::Binary { op, lhs, rhs } => {
+            func.add_inst(scalar::arithmetic(op, output.clone(), get(lhs), get(rhs)))
+        }
         RegionOpKind::Gt { lhs, rhs } => {
             let predicate = func.add_predicate_register();
             func.add_inst(Inst::setp_gt_f32(predicate.clone(), get(lhs), get(rhs)));
@@ -4585,12 +3734,12 @@ pub(crate) fn bf16_ldmatrix_nn_provider_expr(fragment: usize, k: usize) -> (Expr
     (c(k) + low + r, wc * 4usize + c(fragment * 16) + high)
 }
 
-/// Shared host-side schedule used by the test lowering and its network oracle.
-pub(crate) fn explicit_bf16_mma_transpose_pairs() -> Vec<(u32, usize, usize)> {
-    (0..3)
+/// Butterfly exchange pairs for the coalesced BF16 store and its network oracle.
+pub(crate) fn explicit_bf16_mma_transpose_pairs(stages: u32) -> Vec<(u32, usize, usize)> {
+    (0..stages)
         .flat_map(|bit| {
             let q = 1usize << bit;
-            (0..8)
+            (0..(1usize << stages))
                 .filter(move |j| j & q == 0)
                 .map(move |j| (4u32 << bit, j, j ^ q))
         })

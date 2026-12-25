@@ -1,51 +1,12 @@
 //! Tile IR for gradient accumulation, Adam and AdamW.
 pub mod muon;
 pub mod quantized;
-use crate::tile::ir::MatrixLayout;
+use crate::linear::{layout, linear, load, load_at, reg, store, store_at};
 use crate::tile::{
     Block, DType, Dim, Expr, RegionInput, RegionValue, ScalarExpr, ScalarMemory, ScalarPredicate,
     Stmt, TileIR, TileIRBuilder, TileVar,
 };
-use anyhow::{Context, Result, ensure};
-fn linear() -> Expr {
-    Expr::Mul(
-        Box::new(Expr::BlockIdx(Dim::X)),
-        Box::new(Expr::BlockDim(Dim::X)),
-    ) + Expr::ThreadIdx(Dim::X)
-}
-fn reg(b: &mut TileIRBuilder) -> TileVar {
-    b.alloc_register(DType::F32, 1, 1)
-}
-fn load(b: &mut TileIRBuilder, name: &str, index: Expr, len: usize) -> TileVar {
-    let dest = reg(b);
-    b.load_global_predicated(
-        dest,
-        name,
-        index.clone(),
-        Expr::Const(0),
-        index,
-        MatrixLayout {
-            rows: 1,
-            cols: len,
-            row_stride: len,
-        },
-    );
-    dest
-}
-fn store(b: &mut TileIRBuilder, name: &str, value: TileVar, len: usize) {
-    b.store_global_indexed(
-        name,
-        value,
-        linear(),
-        (Expr::Const(0), linear()),
-        MatrixLayout {
-            rows: 1,
-            cols: len,
-            row_stride: len,
-        },
-    );
-}
-
+use anyhow::{Result, ensure};
 pub fn accumulate_view(
     view: &crate::tile::VirtualTensor,
     source_shape: &[usize],
@@ -68,19 +29,7 @@ pub fn accumulate_view(
         source_shape: source_shape.to_vec(),
     };
     let index = crate::tile::region::input_element_index(&descriptor, &view.shape, &linear())?;
-    let incoming = reg(&mut b);
-    b.load_global_predicated(
-        incoming,
-        "gradient",
-        index,
-        Expr::Const(0),
-        linear(),
-        MatrixLayout {
-            rows: 1,
-            cols: len,
-            row_stride: len,
-        },
-    );
+    let incoming = load_at(&mut b, "gradient", index, linear(), len);
     let old = if overwrite {
         let zero = reg(&mut b);
         b.zero(zero);
@@ -134,11 +83,7 @@ impl HealthScratch {
             element_index: destination.clone(),
             row: Expr::Const(0),
             col: destination,
-            layout: MatrixLayout {
-                rows: 1,
-                cols: total,
-                row_stride: total,
-            },
+            layout: layout(total),
         };
         Ok(vec![
             Stmt::WarpReduce {
@@ -211,109 +156,79 @@ pub fn adam(len: usize) -> Result<TileIR> {
     adam_with_decay(len, false)
 }
 
-pub fn adam_with_decay(len: usize, decoupled: bool) -> Result<TileIR> {
-    ensure!(len > 0, "Adam parameter must be nonempty");
-    let mut b = TileIRBuilder::new();
-    b.start_kernel("resident_adam");
-    for name in ["weight", "gradient", "moment", "variance", "settings"] {
-        b.add_param(name, DType::F32, true);
-    }
-    for name in ["next_weight", "next_moment", "next_variance", "health"] {
-        b.add_param(name, DType::F32, false);
-    }
+/// All lanes, including inactive tail lanes, participate in the reduction.
+fn reduce(
+    mut b: TileIRBuilder,
+    len: usize,
+    body: impl FnOnce(&mut TileIRBuilder, TileVar),
+) -> Result<TileIR> {
+    crate::extent(&[len])?;
+    b.add_param("health", DType::F32, false);
     let scratch = HealthScratch::new(&mut b);
-    let health = reg(&mut b);
-    b.zero(health);
-    let extent = i64::try_from(len)?;
+    let value = reg(&mut b);
+    b.zero(value);
     b.if_then(
         ScalarPredicate::IndexLt {
             lhs: linear(),
-            rhs: Expr::Const(extent),
+            rhs: Expr::Const(i64::try_from(len)?),
         },
-        |b| {
-            adam_body(
-                b,
-                ("weight", "next_weight"),
-                linear(),
-                len,
-                len,
-                health,
-                decoupled,
-            );
-        },
+        |b| body(b, value),
     );
-    let mut ir = b.finish();
     let groups = len.div_ceil(HEALTH_GROUP_SIZE);
-    ir.body
-        .stmts
-        .extend(scratch.statements(health, 0, groups, groups)?);
+    b.extend_body(scratch.statements(value, 0, groups, groups)?);
+    Ok(b.finish())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdamVariant {
+    Adam,
+    AdamW,
+    Bf16First,
+}
+impl AdamVariant {
+    fn with_decay(decoupled: bool) -> Self {
+        if decoupled { Self::AdamW } else { Self::Adam }
+    }
+}
+
+pub fn adam_with_decay(len: usize, decoupled: bool) -> Result<TileIR> {
+    standalone_adam(len, AdamVariant::with_decay(decoupled))
+}
+
+/// Read a BF16 gradient directly and reproduce first accumulation in FP32.
+pub fn adam_bf16_first(len: usize) -> Result<TileIR> {
+    let ir = standalone_adam(len, AdamVariant::Bf16First)?;
+    ir.validate_layouts()?;
     Ok(ir)
 }
 
-/// Separate standalone source variant. Build the exact legacy Adam body, then
-/// reconstruct the first-accumulation checkpoint directly after its one typed
-/// gradient load. The already-initialized health scalar is still positive zero
-/// here and is not modified until the original final health calculation.
-pub fn adam_bf16_first(len: usize) -> Result<TileIR> {
-    let mut ir = adam(len)?;
-    ir.kernel_name = "resident_adam_bf16_first".into();
-    let parameter = ir
-        .params
-        .iter_mut()
-        .find(|p| p.name == "gradient")
-        .context("legacy Adam gradient parameter absent")?;
-    ensure!(
-        parameter.dtype == DType::F32 && parameter.is_input,
-        "unexpected legacy gradient ABI"
-    );
-    parameter.dtype = DType::BF16;
-    let zeros = ir
-        .body
-        .stmts
-        .iter()
-        .filter_map(|s| match s {
-            Stmt::Zero { tile } => Some(*tile),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let [zero] = zeros.as_slice() else {
-        anyhow::bail!("legacy standalone positive-zero health initializer changed");
+fn standalone_adam(len: usize, variant: AdamVariant) -> Result<TileIR> {
+    ensure!(len > 0, "Adam parameter must be nonempty");
+    let mut b = TileIRBuilder::new();
+    let (name, gradient) = match variant {
+        AdamVariant::Bf16First => ("resident_adam_bf16_first", DType::BF16),
+        _ => ("resident_adam", DType::F32),
     };
-    fn patch(block: &mut Block, zero: TileVar) -> usize {
-        let mut out = Vec::new();
-        let mut count = 0;
-        for mut statement in std::mem::take(&mut block.stmts) {
-            if let Stmt::If { body, .. } = &mut statement {
-                count += patch(body, zero);
-            }
-            let gradient = match &statement {
-                Stmt::LoadGlobalPredicated {
-                    dest, src_param, ..
-                } if src_param == "gradient" => Some(*dest),
-                _ => None,
-            };
-            out.push(statement);
-            if let Some(g) = gradient {
-                out.push(Stmt::SetScalar {
-                    dest: g,
-                    value: ScalarExpr::binary(
-                        crate::tile::ScalarBinaryOp::AddRn,
-                        ScalarExpr::Var(zero),
-                        ScalarExpr::Var(g),
-                    ),
-                });
-                count += 1;
-            }
-        }
-        block.stmts = out;
-        count
+    b.start_kernel(name);
+    b.add_param("weight", DType::F32, true);
+    b.add_param("gradient", gradient, true);
+    for name in ["moment", "variance", "settings"] {
+        b.add_param(name, DType::F32, true);
     }
-    ensure!(
-        patch(&mut ir.body, *zero) == 1,
-        "legacy standalone gradient load count changed"
-    );
-    ir.validate_layouts()?;
-    Ok(ir)
+    for name in ["next_weight", "next_moment", "next_variance"] {
+        b.add_param(name, DType::F32, false);
+    }
+    reduce(b, len, |b, health| {
+        adam_body(
+            b,
+            ("weight", "next_weight"),
+            linear(),
+            len,
+            len,
+            health,
+            variant,
+        )
+    })
 }
 
 /// Bounded horizontal fusion. Each grid-Y lane owns one independent parameter;
@@ -380,8 +295,14 @@ pub fn adam_batch_with_decay(
     let scratch = HealthScratch::new(&mut b);
     let health = reg(&mut b);
     b.zero(health);
-    let mut members = Vec::new();
+    let variant = AdamVariant::with_decay(decoupled);
     for (i, &(offset, len, health_offset)) in parameters.iter().enumerate() {
+        let reduction = scratch.statements(
+            health,
+            health_offset,
+            len.div_ceil(HEALTH_GROUP_SIZE),
+            health_len,
+        )?;
         let lower = i64::try_from(i)?;
         let upper = i64::try_from(i + 1)?;
         let offset = i64::try_from(offset)?;
@@ -411,53 +332,18 @@ pub fn adam_batch_with_decay(
                                     len,
                                     flat_len,
                                     health,
-                                    decoupled,
+                                    variant,
                                 );
                             },
                         );
+                        // Uniform member scope keeps inactive tail lanes at every barrier.
+                        b.extend_body(reduction);
                     },
                 );
             },
         );
-        members.push(scratch.statements(
-            health,
-            health_offset,
-            len.div_ceil(HEALTH_GROUP_SIZE),
-            health_len,
-        )?);
     }
-    let mut ir = b.finish();
-    let mut statements = members.into_iter();
-    for stmt in &mut ir.body.stmts {
-        if let Stmt::If { body, .. } = stmt
-            && let Some(Stmt::If { body: member, .. }) = body.stmts.first_mut()
-        {
-            member.stmts.extend(
-                statements
-                    .next()
-                    .context("Adam health member body missing")?,
-            );
-        }
-    }
-    ensure!(
-        statements.next().is_none(),
-        "Adam health member count mismatch"
-    );
-    Ok(ir)
-}
-
-fn store_at(b: &mut TileIRBuilder, name: &str, value: TileVar, index: Expr, len: usize) {
-    b.store_global_indexed(
-        name,
-        value,
-        index.clone(),
-        (Expr::Const(0), index),
-        MatrixLayout {
-            rows: 1,
-            cols: len,
-            row_stride: len,
-        },
-    );
+    Ok(b.finish())
 }
 
 fn adam_body(
@@ -467,10 +353,18 @@ fn adam_body(
     len: usize,
     flat_len: usize,
     health: TileVar,
-    decoupled: bool,
+    variant: AdamVariant,
 ) {
     let w = load(b, weight_name, linear(), len);
     let g = load(b, "gradient", flat.clone(), flat_len);
+    if variant == AdamVariant::Bf16First {
+        // Health still holds positive zero. Keep the RN add for signed zero
+        // and nonfinite inputs, just as in standalone first accumulation.
+        b.extend_body([Stmt::SetScalar {
+            dest: g,
+            value: ScalarExpr::binary(crate::tile::ScalarBinaryOp::AddRn, health, g),
+        }]);
+    }
     let m = load(b, "moment", flat.clone(), flat_len);
     let v = load(b, "variance", flat.clone(), flat_len);
     // lr, beta1, beta2, 1-beta1, 1-beta2, correction1, correction2, eps, decay, clip scale.
@@ -482,7 +376,7 @@ fn adam_body(
     let decay = reg(b);
     b.mul(decay, w, c[8]);
     // Select the equation when building Tile IR, with no runtime branch.
-    let (g, base) = if decoupled {
+    let (g, base) = if variant == AdamVariant::AdamW {
         let shrink = reg(b);
         b.mul(shrink, decay, c[0]);
         let base = reg(b);
@@ -538,6 +432,53 @@ fn adam_body(
 #[cfg(test)]
 mod accumulation_tests {
     use super::*;
+
+    #[test]
+    fn adam_first_gradient_rounds_immediately_after_the_bf16_load() -> Result<()> {
+        let ir = adam_bf16_first(513)?;
+        assert_eq!(
+            ir.params
+                .iter()
+                .find(|p| p.name == "gradient")
+                .unwrap()
+                .dtype,
+            DType::BF16
+        );
+        let zero = ir
+            .body
+            .stmts
+            .iter()
+            .find_map(|s| match s {
+                Stmt::Zero { tile } => Some(*tile),
+                _ => None,
+            })
+            .unwrap();
+        let mut checked = 0;
+        for stmt in &ir.body.stmts {
+            let Stmt::If { body, .. } = stmt else {
+                continue;
+            };
+            for pair in body.stmts.windows(2) {
+                if let Stmt::LoadGlobalPredicated {
+                    dest, src_param, ..
+                } = &pair[0]
+                    && src_param == "gradient"
+                {
+                    let Stmt::SetScalar { dest: out, value } = &pair[1] else {
+                        panic!("missing first accumulation")
+                    };
+                    assert_eq!(out, dest);
+                    assert_eq!(
+                        *value,
+                        ScalarExpr::binary(crate::tile::ScalarBinaryOp::AddRn, zero, *dest)
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 1);
+        Ok(())
+    }
 
     #[test]
     fn first_accumulation_uses_positive_zero_add_without_destination_read() {

@@ -6,158 +6,16 @@
 //! block the additive mask is evaluated even for nonfinite scores. No zero,
 //! empty-row or nonfinite shortcut is taken. This must only execute as part of
 //! the separately qualified complete forward/backward pair.
-use super::{
-    ReadLayout, Shape, Transport,
-    common::{Stage, finish_staging, key_base, key_tiles, masked_score, stage_with_transport},
-};
+pub use super::common::SHARED_BYTES;
+use super::{ReadLayout, Shape, Transport, common::*};
 use crate::{
-    tensor::{BinaryOp, ReduceOp, UnaryOp},
+    tensor::{BinaryOp, ReduceOp},
     tile::*,
 };
 use anyhow::Result;
 
-const TILE: usize = 64;
-const SEQUENCE: usize = 512;
-const THREADS: usize = 256;
-pub const SHARED_BYTES: usize = 48 * 1024;
-fn ix(n: usize) -> Expr {
-    Expr::Const(n as i64)
-}
-fn div(x: Expr, n: usize) -> Expr {
-    Expr::FloorDiv(Box::new(x), n)
-}
-fn rem(x: Expr, n: usize) -> Expr {
-    Expr::Mod(Box::new(x), n)
-}
-fn global(n: &str) -> ScalarMemory {
-    ScalarMemory::Global(n.into())
-}
-fn sm(v: TileVar) -> ScalarMemory {
-    ScalarMemory::Shared(v)
-}
-fn expr(op: ScalarBinaryOp, a: impl Into<ScalarExpr>, b: impl Into<ScalarExpr>) -> ScalarExpr {
-    ScalarExpr::binary(op, a, b)
-}
-fn rn(
-    b: &mut ScalarBuilder,
-    op: ScalarBinaryOp,
-    a: impl Into<ScalarExpr>,
-    c: impl Into<ScalarExpr>,
-) -> TileVar {
-    b.value(expr(op, a, c))
-}
-fn exp(b: &mut ScalarBuilder, a: TileVar, c: TileVar) -> TileVar {
-    let d = rn(b, ScalarBinaryOp::SubRn, a, c);
-    b.value(ScalarExpr::unary(UnaryOp::Exp, d))
-}
-fn view(
-    b: &mut ScalarBuilder,
-    arena: TileVar,
-    offset: usize,
-    dtype: DType,
-    layout: SharedLayout,
-) -> TileVar {
-    let dest = b.var();
-    b.stmts.push(Stmt::ViewSharedArena {
-        dest,
-        arena,
-        byte_offset: offset,
-        dtype,
-        rows: TILE,
-        cols: TILE,
-        layout,
-    });
-    dest
-}
-fn schedule(a: SharedLayout, rhs: SharedLayout) -> MatMulSchedule {
-    let tile = MatMulTile {
-        m: TILE,
-        n: TILE,
-        k: TILE,
-    };
-    MatMulSchedule {
-        plan: MatMulPlan::TensorCoreBF16,
-        logical_shape: tile,
-        grid_group_m: 1,
-        block_tile: tile,
-        instruction_tile: MatMulTile {
-            m: 16,
-            n: 16,
-            k: 16,
-        },
-        block_threads: (32, 8, 1),
-        warp_topology: (4, 2),
-        warp_fragments: (1, 2),
-        accumulator_exchange: MatMulAccumulatorExchange::FullTile,
-        fragment_load: MatMulFragmentLoad::PreloadAll,
-        operand_layouts: (a, rhs),
-        pipeline_stages: 1,
-        reuse_shared_memory: false,
-        copy_bytes: 0,
-        async_operands: (false, false),
-        operand_dtype: DType::BF16,
-        storage_dtype: DType::BF16,
-        accumulator_layout: MatMulAccumulatorLayout::WarpFragment,
-    }
-}
-fn fragment(b: &mut ScalarBuilder, s: MatMulSchedule) -> TileVar {
-    let var = b.var();
-    b.stmts.push(Stmt::AllocTile {
-        var,
-        space: MemorySpace::Fragment,
-        layout: s.accumulator_tile_layout(),
-        dtype: DType::F32,
-        rows: TILE,
-        cols: TILE,
-    });
-    var
-}
-fn convert(b: &mut ScalarBuilder, dest: TileVar, src: TileVar) {
-    b.stmts.push(Stmt::ConvertLayout {
-        dest,
-        src,
-        coordinates: None,
-    });
-}
-fn mma(b: &mut ScalarBuilder, dest: TileVar, a: TileVar, rhs: TileVar, schedule: MatMulSchedule) {
-    b.stmts.push(Stmt::MatMul {
-        dest,
-        a,
-        b: rhs,
-        layout: MatMulLayout::NN,
-        schedule,
-    });
-}
-fn distribute(
-    b: &mut ScalarBuilder,
-    prefix: &str,
-    f: impl FnOnce(&mut ScalarBuilder, Expr) -> Result<()>,
-) -> Result<()> {
-    let name = b.loop_name(prefix);
-    b.fold(name, ix(TILE * TILE / THREADS), vec![], |b, r| {
-        f(
-            b,
-            r * THREADS + Expr::ThreadIdx(Dim::Y) * 32usize + Expr::ThreadIdx(Dim::X),
-        )
-    })
-}
-/// Read canonical Q/K/V storage; K's logical transpose was normalized by leaf::prove.
-fn input_index(shape: Shape, layout: ReadLayout, row: Expr, col: Expr) -> Expr {
-    let bh = Expr::BlockIdx(Dim::Y);
-    match layout {
-        ReadLayout::HeadMajor => (bh * shape.sequence + row) * TILE + col,
-        ReadLayout::SequenceMajor => {
-            (div(bh.clone(), shape.heads) * shape.sequence + row) * (shape.heads * TILE)
-                + rem(bh, shape.heads) * TILE
-                + col
-        }
-    }
-}
 fn stats_index(query: Expr) -> Expr {
-    stats_index_at(SEQUENCE, query)
-}
-fn stats_index_at(sequence: usize, query: Expr) -> Expr {
-    (Expr::BlockIdx(Dim::Y) * sequence + query) * 3usize
+    statistics_index(SEQUENCE, query)
 }
 fn reduce(b: &mut ScalarBuilder, v: TileVar, op: ReduceOp) -> TileVar {
     let leader = b.warp_reduce(v, op);
@@ -174,17 +32,9 @@ pub fn ir(shape: Shape, layout: ReadLayout) -> Result<TileIR> {
 pub fn ir_with_transport(shape: Shape, layout: ReadLayout, transport: Transport) -> Result<TileIR> {
     shape.validate()?;
     let mut b = ScalarBuilder::default();
-    let arena = b.var();
-    b.stmts.push(Stmt::AllocSharedArena {
-        arena,
-        bytes: SHARED_BYTES,
-    });
+    let arena = arena(&mut b);
     let row = SharedLayout::row_major(TILE);
-    let key = SharedLayout {
-        row_stride: TILE,
-        column_major: true,
-        xor_mask: 0,
-    };
+    let key = column(TILE);
     let q = view(&mut b, arena, 0, DType::BF16, row);
     let k = view(&mut b, arena, 8192, DType::BF16, key);
     let v = view(&mut b, arena, 8192, DType::BF16, row);
@@ -244,7 +94,7 @@ pub fn ir_with_transport(shape: Shape, layout: ReadLayout, transport: Transport)
                 rhs: ix(1),
             },
             |b| {
-                let index = stats_index_at(shape.sequence, query_base.clone() + row);
+                let index = statistics_index(shape.sequence, query_base.clone() + row);
                 let neg = b.value(ScalarExpr::Constant(f32::NEG_INFINITY));
                 let zero = b.value(ScalarExpr::Constant(0.));
                 b.store(global("statistics"), index.clone(), neg);
@@ -258,31 +108,19 @@ pub fn ir_with_transport(shape: Shape, layout: ReadLayout, transport: Transport)
     let keys = b.loop_name("causal_keys");
     b.fold(keys, key_tiles(shape), vec![], |b, tile| {
         let key_base = key_base(shape, tile);
-        if transport == Transport::Scalar {
-            distribute(b, "stage_key", |b, i| {
-                let key_row = key_base.clone() + div(i.clone(), TILE);
-                let value = b.load(
-                    global("key"),
-                    input_index(shape, layout, key_row, rem(i.clone(), TILE)),
-                );
-                b.store(sm(k), i, value);
-                Ok(())
-            })?;
-        } else {
-            stage_with_transport(
-                b,
-                shape,
-                layout,
-                Stage {
-                    prefix: "stage_key",
-                    source: "key",
-                    row_base: key_base.clone(),
-                    dest: k,
-                    column_major: true,
-                },
-                transport,
-            )?;
-        }
+        stage_with_transport(
+            b,
+            shape,
+            layout,
+            Stage {
+                prefix: "stage_key",
+                source: "key",
+                row_base: key_base.clone(),
+                dest: k,
+                column_major: true,
+            },
+            transport,
+        )?;
         finish_staging(b, transport);
         b.barrier();
         b.stmts.push(Stmt::Zero { tile: qk });
@@ -300,7 +138,7 @@ pub fn ir_with_transport(shape: Shape, layout: ReadLayout, transport: Transport)
                 let col = lane.clone() + ix(group * 32);
                 let raw = b.load(sm(score), row.clone() * TILE + col.clone());
                 let s = masked_score(b, raw, query.clone(), key_base.clone() + col, shape);
-                b.set(maximum, expr(ScalarBinaryOp::Max, maximum, s));
+                b.set(maximum, ScalarExpr::binary(ScalarBinaryOp::Max, maximum, s));
                 scores.push(s);
             }
             // Explicit WAR phase boundary: every warp loads both F32 score
@@ -317,7 +155,7 @@ pub fn ir_with_transport(shape: Shape, layout: ReadLayout, transport: Transport)
                     rhs: ix(1),
                 },
                 |b| {
-                    let index = stats_index_at(shape.sequence, query.clone());
+                    let index = statistics_index(shape.sequence, query.clone());
                     let m = b.load(global("statistics"), index.clone());
                     let l = b.load(global("statistics"), index + ix(1));
                     b.set(old_m, m);
@@ -327,12 +165,12 @@ pub fn ir_with_transport(shape: Shape, layout: ReadLayout, transport: Transport)
             )?;
             let old_m = b.warp_broadcast_leader(old_m);
             let old_l = b.warp_broadcast_leader(old_l);
-            let next = b.value(expr(ScalarBinaryOp::Max, old_m, block_max));
-            let alpha = exp(b, old_m, next);
+            let next = b.value(ScalarExpr::binary(ScalarBinaryOp::Max, old_m, block_max));
+            let alpha = exp_difference(b, old_m, next);
             let sum = b.value(ScalarExpr::Constant(0.));
             for (group, s) in scores.into_iter().enumerate() {
-                let weight = exp(b, s, next);
-                b.set(sum, expr(ScalarBinaryOp::AddRn, sum, weight));
+                let weight = exp_difference(b, s, next);
+                b.set(sum, ScalarExpr::binary(ScalarBinaryOp::AddRn, sum, weight));
                 b.store(
                     sm(p),
                     row.clone() * 128usize + lane.clone() + ix(group * 32),
@@ -352,7 +190,7 @@ pub fn ir_with_transport(shape: Shape, layout: ReadLayout, transport: Transport)
                     rhs: ix(1),
                 },
                 |b| {
-                    let index = stats_index_at(shape.sequence, query);
+                    let index = statistics_index(shape.sequence, query);
                     b.store(global("statistics"), index.clone(), next);
                     b.store(global("statistics"), index + ix(1), next_l);
                     Ok(())
@@ -360,31 +198,19 @@ pub fn ir_with_transport(shape: Shape, layout: ReadLayout, transport: Transport)
             )?;
             Ok(())
         })?;
-        if transport == Transport::Scalar {
-            distribute(b, "stage_value", |b, i| {
-                let key_row = key_base.clone() + div(i.clone(), TILE);
-                let value = b.load(
-                    global("value"),
-                    input_index(shape, layout, key_row, rem(i.clone(), TILE)),
-                );
-                b.store(sm(v), i, value);
-                Ok(())
-            })?;
-        } else {
-            stage_with_transport(
-                b,
-                shape,
-                layout,
-                Stage {
-                    prefix: "stage_value",
-                    source: "value",
-                    row_base: key_base.clone(),
-                    dest: v,
-                    column_major: false,
-                },
-                transport,
-            )?;
-        }
+        stage_with_transport(
+            b,
+            shape,
+            layout,
+            Stage {
+                prefix: "stage_value",
+                source: "value",
+                row_base: key_base.clone(),
+                dest: v,
+                column_major: false,
+            },
+            transport,
+        )?;
         finish_staging(b, transport);
         b.barrier(); // publishes P, V and rescaled numerator to all MMA warps.
         convert(b, pv, numerator);
@@ -398,9 +224,13 @@ pub fn ir_with_transport(shape: Shape, layout: ReadLayout, transport: Transport)
         let num = b.load(sm(numerator), i.clone());
         let den = b.load(
             global("statistics"),
-            stats_index_at(shape.sequence, query.clone()) + ix(1),
+            statistics_index(shape.sequence, query.clone()) + ix(1),
         );
-        let output = b.value(expr(ScalarBinaryOp::Arithmetic(BinaryOp::Div), num, den));
+        let output = b.value(ScalarExpr::binary(
+            ScalarBinaryOp::Arithmetic(BinaryOp::Div),
+            num,
+            den,
+        ));
         b.store(
             global("output_0"),
             (Expr::BlockIdx(Dim::Y) * shape.sequence + query) * TILE + rem(i, TILE),
@@ -416,20 +246,13 @@ pub fn ir_with_transport(shape: Shape, layout: ReadLayout, transport: Transport)
                 ReadLayout::SequenceMajor => "bshd",
             }
         )),
-        params: [
-            ("query", DType::BF16, true),
-            ("key", DType::BF16, true),
-            ("value", DType::BF16, true),
-            ("output_0", DType::BF16, false),
-            ("statistics", DType::F32, false),
-        ]
-        .into_iter()
-        .map(|(name, dtype, is_input)| KernelParam {
-            name: name.into(),
-            dtype,
-            is_input,
-        })
-        .collect(),
+        params: vec![
+            param("query", DType::BF16, true),
+            param("key", DType::BF16, true),
+            param("value", DType::BF16, true),
+            param("output_0", DType::BF16, false),
+            param("statistics", DType::F32, false),
+        ],
         body: Block { stmts: b.stmts },
         shared_mem_bytes: SHARED_BYTES,
     })
@@ -451,10 +274,7 @@ pub fn ir_with_statistics(
     transport: Transport,
     statistics: StatisticsStorage,
 ) -> Result<TileIR> {
-    let global = match transport {
-        Transport::Scalar => ir(shape, layout)?,
-        Transport::Async16 => ir_with_transport(shape, layout, transport)?,
-    };
+    let global = ir_with_transport(shape, layout, transport)?;
     match statistics {
         StatisticsStorage::Global => Ok(global),
         StatisticsStorage::Registers => register_stats::transform(global),

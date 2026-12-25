@@ -390,3 +390,77 @@ fn actual_s128_b2_templates_preserve_all_nine_closed_pairs() {
         }
     }
 }
+
+/// Exact offline PTX from the hand-written kernels at 27edddf. To reproduce,
+/// apply this test alone to that revision and run it with --nocapture.
+/// Each row lists forward, separate F32/BF16 and pointwise F32/BF16.
+#[test]
+fn layer_norm_pre_refactor_ptx() {
+    fn digest(ir: crate::tile::TileIR, incoming: Option<DType>) -> u64 {
+        // PTX does not encode all launch metadata, including input/output roles.
+        let (names, inputs): (&[&str], usize) = if incoming.is_some() {
+            (&["z", "gamma", "incoming", "mean", "a", "r", "dz"], 6)
+        } else {
+            (
+                &["z", "gamma", "beta", "y", "normalized", "mean", "a", "r"],
+                3,
+            )
+        };
+        assert_eq!(ir.params.len(), names.len());
+        for (i, (param, &name)) in ir.params.iter().zip(names).enumerate() {
+            assert_eq!(param.name, name);
+            assert_eq!(param.is_input, i < inputs);
+            let dtype = if name == "incoming" {
+                incoming.unwrap()
+            } else {
+                DType::F32
+            };
+            assert_eq!(param.dtype, dtype);
+        }
+        assert_eq!(ir.shared_mem_bytes, 3 * 128 * size_of::<f32>());
+
+        // FNV-1a over all bytes, independent of the Rust version's default hasher.
+        render_ptx(ir).bytes().fold(0xcbf29ce484222325, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        })
+    }
+
+    let mut results = Vec::new();
+    for (width, heads) in [(512, 8), (1024, 16)] {
+        let (graph, _) = decoder_with_shape(2, width, heads, 128, 31)
+            .training_graph()
+            .unwrap();
+        let pair = recognize(&graph).unwrap().remove(0);
+        let mut hashes = vec![digest(kernel::forward(&pair).unwrap(), None)];
+        for tail in [
+            kernel::TailBoundary::SeparateMeanTerm,
+            kernel::TailBoundary::OriginalPointwiseOpportunity,
+        ] {
+            for dtype in [DType::F32, DType::BF16] {
+                let ir = kernel::backward(&pair, tail, dtype).unwrap();
+                hashes.push(digest(ir, Some(dtype)));
+            }
+        }
+        println!("W{width} {hashes:#018x?}");
+        results.push(hashes);
+    }
+    assert_eq!(
+        results,
+        [
+            [
+                0x019f61aeb6d6247e_u64,
+                0x06a72866b0e5b690,
+                0xb83891ca505d7647,
+                0x0bcd5e854cab9cd3,
+                0xba3b883c80bb9a4e,
+            ],
+            [
+                0xd553da1d706f465a,
+                0x3de9483115e5d9e7,
+                0x76a23c90d542231e,
+                0x92e2cc91ce10c38b,
+                0xfafa701898f0df6e,
+            ],
+        ]
+    );
+}

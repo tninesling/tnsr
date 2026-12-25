@@ -10,6 +10,7 @@ pub mod alloc;
 pub mod data;
 pub mod graph;
 pub mod parameters;
+pub mod quantization;
 pub mod tensor;
 
 /// Available execution backends.
@@ -382,6 +383,21 @@ where
         for (pos, node_idx) in order.iter().enumerate() {
             let node = &graph[*node_idx];
             let result = match node {
+                TensorGraphNode::FakeQuantize { format, shape } => {
+                    let [rows, width] = shape.as_slice() else {
+                        anyhow::bail!("fake quantization requires a matrix")
+                    };
+                    let ins = graph.inputs(*node_idx);
+                    let x = self.values.get(&ins[0]).context("missing weight matrix")?;
+                    anyhow::ensure!(
+                        std::any::TypeId::of::<D>() == std::any::TypeId::of::<f32>()
+                            && rows.checked_mul(*width) == Some(x.len()),
+                        "fake quantization requires a complete FP32 matrix"
+                    );
+                    let mut out = self.pool.take(x.len());
+                    x.with(|src| quantization::simulate_into(src, &mut out, *width, *format))?;
+                    Value::Owned(out)
+                }
                 TensorGraphNode::Cast { .. } => {
                     let ins = graph.inputs(*node_idx);
                     let x = self

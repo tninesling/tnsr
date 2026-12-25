@@ -321,6 +321,9 @@ impl TileGraph {
         schedule: Option<MatMulSchedule>,
     ) -> TileIR {
         match node {
+            TensorGraphNode::FakeQuantize { .. } => {
+                unreachable!("weight fake quantization requires CPU execution")
+            }
             TensorGraphNode::Linear { .. } | TensorGraphNode::Cast { .. } => {
                 panic!("mixed casts require MixedExecutor")
             }

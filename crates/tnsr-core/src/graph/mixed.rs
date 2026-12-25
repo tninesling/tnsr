@@ -23,7 +23,8 @@ pub fn value_dtypes<D, G>(graph: &TensorGraph<D, G>) -> HashMap<NodeIndex, Value
         }
         let dtype = match &graph[node] {
             TensorGraphNode::Cast { dtype, .. } => *dtype,
-            TensorGraphNode::Constant { .. }
+            TensorGraphNode::FakeQuantize { .. }
+            | TensorGraphNode::Constant { .. }
             | TensorGraphNode::Input { .. }
             | TensorGraphNode::Parameter { .. } => ValueDType::F32,
             _ => {

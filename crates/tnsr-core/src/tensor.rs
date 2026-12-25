@@ -1,5 +1,6 @@
 use crate::graph;
 use crate::graph::TensorGraphNode;
+use crate::quantization::WeightFormat;
 use petgraph::graph::NodeIndex;
 use std::collections::HashMap;
 use std::ops::{Add, Div, Mul, Sub};
@@ -296,6 +297,24 @@ impl TensorExpr<f32> {
         })))
     }
 
+    /// Simulate a packed weight matrix in FP32, with an identity
+    /// straight-through derivative for the master weights. Apply before
+    /// transpose and BF16 casts. FP32 leaves the expression unchanged.
+    pub fn fake_quantize(self, format: WeightFormat) -> anyhow::Result<Self> {
+        if format == WeightFormat::F32 {
+            return Ok(self);
+        }
+        anyhow::ensure!(
+            matches!(self.shape().as_slice(), [rows, width] if *rows > 0 &&
+                *width > 0 && width.is_multiple_of(32) && rows.checked_mul(*width).is_some()),
+            "fake quantization needs a matrix with complete 32-weight blocks per row"
+        );
+        Ok(Self(Arc::new(ExprNode {
+            shape: self.shape().clone(),
+            kind: ExprKind::FakeQuantize { x: self, format },
+        })))
+    }
+
     /// Cast in a mixed graph. BF16 narrows with round-to-nearest-even;
     /// F32 promotes the already rounded value. Neither cast is cancelled.
     pub fn cast(self, dtype: ValueDType) -> Self {
@@ -325,7 +344,8 @@ impl<D: DType> TensorExpr<D> {
             *child = next;
         };
         match &mut kind {
-            ExprKind::Cast { x, .. }
+            ExprKind::FakeQuantize { x, .. }
+            | ExprKind::Cast { x, .. }
             | ExprKind::Unary { x, .. }
             | ExprKind::Transpose { x }
             | ExprKind::Reshape { x }
@@ -420,7 +440,7 @@ impl<D: DType> TensorExpr<D> {
     /// Returns references to child expressions for tree traversal.
     pub fn children(&self) -> Vec<&TensorExpr<D>> {
         match &self.0.kind {
-            ExprKind::Cast { x, .. } => vec![x],
+            ExprKind::Cast { x, .. } | ExprKind::FakeQuantize { x, .. } => vec![x],
             ExprKind::Unary { x, .. } => vec![x],
             ExprKind::Binary { a, b, .. } => vec![a, b],
             ExprKind::MatMul { a, b } => vec![a, b],
@@ -517,6 +537,10 @@ pub enum ExprKind<D: DType> {
         x: TensorExpr<D>,
         weight: TensorExpr<D>,
         bias: TensorExpr<D>,
+    },
+    FakeQuantize {
+        x: TensorExpr<D>,
+        format: WeightFormat,
     },
     /// An observable rounding boundary; optimizers must retain its identity.
     Cast {
@@ -1480,6 +1504,15 @@ impl<D: DType> TensorExpr<D> {
             }
 
             let node_idx = match &expr.0.kind {
+                ExprKind::FakeQuantize { x, format } => {
+                    let input = lower_rec(x, g, memo);
+                    let node = g.graph.add_node(TensorGraphNode::FakeQuantize {
+                        format: *format,
+                        shape: expr.shape().clone(),
+                    });
+                    g.graph.add_edge(input, node, 0);
+                    node
+                }
                 ExprKind::Cast { x, dtype } => {
                     let input = lower_rec(x, g, memo);
                     let node = g.graph.add_node(TensorGraphNode::Cast {

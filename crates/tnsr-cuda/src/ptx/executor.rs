@@ -928,6 +928,13 @@ impl<D: CudaDType> PtxExecutor<D> {
         storage: &HashMap<crate::graph::NodeIndex, crate::tile::DType>,
     ) -> Result<()> {
         anyhow::ensure!(
+            !graph
+                .graph
+                .node_weights()
+                .any(|n| matches!(n, TensorGraphNode::FakeQuantize { .. })),
+            "weight fake quantization requires CPU execution"
+        );
+        anyhow::ensure!(
             !graph.graph.node_weights().any(|n| matches!(
                 n,
                 TensorGraphNode::Cast { .. } | TensorGraphNode::Linear { .. }
@@ -1714,6 +1721,9 @@ impl<D: CudaDType> PtxExecutor<D> {
                 continue;
             }
             let result = match node {
+                TensorGraphNode::FakeQuantize { .. } => {
+                    anyhow::bail!("weight fake quantization requires CPU execution")
+                }
                 TensorGraphNode::Linear { .. } | TensorGraphNode::Cast { .. } => {
                     anyhow::bail!("mixed casts require MixedExecutor")
                 }
@@ -2911,6 +2921,10 @@ fn graph_compilation_signature<D: crate::tile::TileDType, G>(
         signature_usize(&mut signature, node_index.index());
         signature_str(&mut signature, node.name());
         match node {
+            TensorGraphNode::FakeQuantize { format, .. } => {
+                signature.push(35);
+                signature_str(&mut signature, &format!("{format:?}"));
+            }
             TensorGraphNode::Linear { .. } => signature.push(34),
             TensorGraphNode::Cast { dtype, .. } => {
                 signature.push(33);

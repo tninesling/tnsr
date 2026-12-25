@@ -49,11 +49,10 @@ pub struct PtxGraph {
     // SAFETY INVARIANT: Functions contain references into `arena` whose lifetimes are
     // forged to 'static. `graph` is private, is declared before `arena` so it drops
     // first, and no API may return an owned Function or a borrow not tied to `&self`.
-    graph: Graph<Function<'static>, usize>,
+    graph: Graph<Option<Function<'static>>, usize>,
     region_functions: Vec<(usize, Function<'static>)>,
     reduction_region_functions: Vec<(usize, Function<'static>)>,
     matmul_region_functions: Vec<(usize, Function<'static>)>,
-    physical_nodes: Option<HashSet<NodeIndex>>,
     target: PtxTarget,
     conv_weight_threads: HashMap<NodeIndex, u32>,
     indexed_loss_rows: HashMap<NodeIndex, indexed_loss::RowSchedule>,
@@ -95,13 +94,8 @@ impl PtxGraph {
 
     fn emitted_functions(&self) -> impl Iterator<Item = &Function<'static>> {
         self.graph
-            .node_indices()
-            .filter(|node| {
-                self.physical_nodes
-                    .as_ref()
-                    .is_none_or(|nodes| nodes.contains(node))
-            })
-            .map(|node| &self.graph[node])
+            .node_weights()
+            .flatten()
             .chain(self.region_functions.iter().map(|(_, function)| function))
             .chain(
                 self.reduction_region_functions
@@ -137,6 +131,7 @@ impl PtxGraph {
     pub(crate) fn kernel_name(&self, node: NodeIndex) -> Option<&str> {
         self.graph
             .node_weight(node)
+            .and_then(Option::as_ref)
             .map(|function| self.canonical_name(function.name))
     }
 
@@ -203,15 +198,7 @@ impl PtxGraph {
     fn cooperative_nodes(&self, pass: indexed_loss::Pass) -> Vec<NodeIndex> {
         self.indexed_loss_rows
             .iter()
-            .filter_map(|(&node, s)| {
-                (s.cooperative
-                    && s.pass == pass
-                    && self
-                        .physical_nodes
-                        .as_ref()
-                        .is_none_or(|nodes| nodes.contains(&node)))
-                .then_some(node)
-            })
+            .filter_map(|(&node, s)| (s.cooperative && s.pass == pass).then_some(node))
             .collect()
     }
 
@@ -292,8 +279,13 @@ impl From<TileGraph> for PtxGraph {
             matmul_region_kernels,
             physical_nodes,
         } = tile_graph;
+        // Keep the graph indices used by launch plans and region suffixes, but
+        // skip standalone code generation for nodes owned by fused regions.
+        let physical =
+            |node: &NodeIndex| physical_nodes.as_ref().is_none_or(|set| set.contains(node));
         let conv_weight_threads = tile_nodes
             .node_indices()
+            .filter(physical)
             .filter_map(|node| {
                 tile_nodes[node]
                     .body
@@ -307,6 +299,7 @@ impl From<TileGraph> for PtxGraph {
             .collect();
         let indexed_loss_rows = tile_nodes
             .node_indices()
+            .filter(physical)
             .filter_map(|node| indexed_loss::schedule_for_ir(&tile_nodes[node]).map(|s| (node, s)))
             .collect();
         let graph = tile_nodes.map_owned(
@@ -317,7 +310,8 @@ impl From<TileGraph> for PtxGraph {
                 let arena_ref: &'static bumpalo::Bump =
                     unsafe { &*(arena.as_ref() as *const bumpalo::Bump) };
 
-                tile_ir_to_function(tile_ir, arena_ref, node_idx.index())
+                physical(&node_idx)
+                    .then(|| tile_ir_to_function(tile_ir, arena_ref, node_idx.index()))
             },
             |_, weight| weight,
         );
@@ -374,7 +368,6 @@ impl From<TileGraph> for PtxGraph {
             region_functions,
             reduction_region_functions,
             matmul_region_functions,
-            physical_nodes,
             target: PtxTarget::sm80(),
             conv_weight_threads,
             indexed_loss_rows,
@@ -3760,6 +3753,28 @@ mod tests {
         Block, DType, KernelParam, MatMulPipeline, MatMulPrecision, MatMulSharedLayout,
         MemorySpace, Stmt, TileIR,
     };
+
+    #[test]
+    fn nonphysical_nodes_skip_lowering_and_preserve_region_names() -> anyhow::Result<()> {
+        let x = TensorExpr::<f32>::input("x", vec![16, 8192]);
+        let graph: TensorGraph<f32> = (x.clone() * x).reduce_sum(1).into();
+        let plan = tnsr_compiler::ExecutionPlan::build(&graph)?;
+        let mut tiles = plan.lower(&graph)?;
+        let expected = PtxGraph::from(tiles.clone()).to_ptx();
+        let n = tiles.graph.node_indices().last().unwrap();
+        assert!(!tiles.physical_nodes.as_ref().unwrap().contains(&n));
+        // This would require a missing argument if the discarded body were lowered.
+        tiles.graph[n].body.stmts.push(Stmt::LoadIndex {
+            name: "absent".into(),
+            source: "absent".into(),
+            index: Expr::Const(0),
+        });
+        let graph = PtxGraph::from(tiles);
+        assert!(graph.kernel_name(n).is_none());
+        assert!(expected.contains(graph.reduction_region_kernel_name(0).unwrap()));
+        assert_eq!(expected, graph.to_ptx());
+        Ok(())
+    }
 
     #[test]
     fn identical_raw_kernels_share_entries_but_operations_stay_distinct() {

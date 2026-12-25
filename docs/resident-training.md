@@ -89,3 +89,40 @@ The forty-five CUDA trainer uses this owner by default. The CPU path retains the
 host optimizer. Full shared/separate-critic two-step PPO comparisons pass, as do
 182 CPU / 354 all-feature CUDA-required tests and clippy. Focused lifecycle tests
 also pass after the module split. See [measurements](training-resident-performance.md).
+
+## 8-bit optimizer state
+
+The CUDA trainer and decoder probe accept `--packed-moments` with AdamW
+or Muon. It can be combined with [native FP8](fp8-training.md) for eligible
+projections. Keep the flags unchanged on resume. The default uses FP32
+state. Compare memory and tokens per second on the target model because
+packing, unpacking and scratch storage have a cost.
+
+Each tensor starts a new block of 256 elements. AdamW stores signed int8
+first moments and unsigned uint8 variances, with a separate FP32 scale
+for each block of each moment. A full block takes 520 bytes instead of
+2,048. A partial block pays for scales and word padding. Muon uses only
+the signed velocity for its selected parameters. Master weights and
+update math stay FP32. The update uses the new moments before rounding
+them for the next step. The native checkpoint stores the exact U32 words
+and FP32 scales so restart adds no rounding.
+
+For a CPU graph, use `tnsr::optimizer::AdamW8bit`. Zero weight decay gives
+Adam. Construct it once per model and reuse it across steps.
+
+```rust
+use tnsr::training::{AdamGroup, AdamW8bit};
+
+let mut optimizer = AdamW8bit::with_group(AdamGroup {
+    weight_decay: 0.01,
+    ..AdamGroup::new(0.001)
+})?;
+// After computing gradients for each step
+let update = optimizer.step_clipped(&graph, &gradients, 1.0)?;
+let moment_bytes = optimizer.storage_bytes();
+```
+
+Use `step` to omit clipping. The CPU optimizer stages the whole update
+before publishing. The reported bytes cover resident codes and scales
+only. See [CPU QAT](quantization-aware-training.md) for checkpointed
+training with packed Adam.

@@ -1,3 +1,5 @@
+mod adamw8bit;
+pub use adamw8bit::AdamW8bit;
 use std::collections::{HashMap, HashSet};
 
 use tnsr_core::graph::{TensorGraph, TensorGraphNode};

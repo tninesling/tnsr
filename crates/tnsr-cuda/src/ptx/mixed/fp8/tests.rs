@@ -253,6 +253,16 @@ fn native_fp8_graph_forward_gradients_and_replay_match_cpu() -> Result<()> {
 #[test]
 #[ignore = "requires SM89+ GPU"]
 fn native_fp8_resident_updates_validation_and_cold_restart() -> Result<()> {
+    check_resident_restart(false)
+}
+
+#[test]
+#[ignore = "requires SM89+ GPU"]
+fn native_fp8_packed_adam_cold_restart() -> Result<()> {
+    check_resident_restart(true)
+}
+
+fn check_resident_restart(packed: bool) -> Result<()> {
     use crate::ptx::resident::AdamMoments;
     let (x, w) = matrices();
     let (graph, loss) = train(&x, &w, true);
@@ -263,10 +273,13 @@ fn native_fp8_resident_updates_validation_and_cold_restart() -> Result<()> {
         ..Default::default()
     };
     let make = |x: &Parameter<f32>, w: &Parameter<f32>| {
-        ResidentAdam::new_with_graph_replay(
-            vec![(x.clone(), 0), (w.clone(), 0)],
-            vec![AdamGroup::new(0.001)],
-        )
+        let params = vec![(x.clone(), 0), (w.clone(), 0)];
+        let groups = vec![AdamGroup::new(0.001)];
+        if packed {
+            ResidentAdam::new_packed_with_graph_replay(params, groups, None)
+        } else {
+            ResidentAdam::new_with_graph_replay(params, groups)
+        }
     };
     let mut owner = make(&x, &w)?;
     owner.begin_step()?;
@@ -287,19 +300,31 @@ fn native_fp8_resident_updates_validation_and_cold_restart() -> Result<()> {
     owner.accumulate_mixed(&mut full, &graph, HashMap::new(), HashMap::new())?;
     assert_eq!(full.read(loss)?[0].to_bits(), initial.to_bits());
     owner.step(1.)?;
-    let moments = owner.moments()?;
+
     let x2 = Parameter::new(x.values()?, vec![32, 64]);
     let w2 = Parameter::new(w.values()?, vec![96, 64]);
     let (graph2, loss2) = train(&x2, &w2, true);
     let mut restarted = make(&x2, &w2)?;
-    let copy = |id| AdamMoments {
-        first: moments[&id].first.clone(),
-        second: moments[&id].second.clone(),
-    };
-    restarted.restore_moments(
-        1,
-        &HashMap::from([(x2.id(), copy(x.id())), (w2.id(), copy(w.id()))]),
-    )?;
+    if packed {
+        let moments = owner.packed_moments()?;
+        restarted.restore_packed_moments(
+            1,
+            &HashMap::from([
+                (x2.id(), moments[&x.id()].clone()),
+                (w2.id(), moments[&w.id()].clone()),
+            ]),
+        )?;
+    } else {
+        let moments = owner.moments()?;
+        let copy = |id| AdamMoments {
+            first: moments[&id].first.clone(),
+            second: moments[&id].second.clone(),
+        };
+        restarted.restore_moments(
+            1,
+            &HashMap::from([(x2.id(), copy(x.id())), (w2.id(), copy(w.id()))]),
+        )?;
+    }
     restarted.begin_step()?;
     let mut replay =
         restarted.mixed_executor_with_options(&graph2, MatMulPrecision::Tf32x3, options)?;
@@ -315,6 +340,12 @@ fn native_fp8_resident_updates_validation_and_cold_restart() -> Result<()> {
         );
         assert_eq!(x.values()?, x2.values()?);
         assert_eq!(w.values()?, w2.values()?);
+        if packed {
+            let (a, b) = (owner.packed_moments()?, restarted.packed_moments()?);
+            assert_eq!(a[&x.id()], b[&x2.id()]);
+            assert_eq!(a[&w.id()], b[&w2.id()]);
+            continue;
+        }
         let (a, b) = (owner.moments()?, restarted.moments()?);
         for (id, other) in [(x.id(), x2.id()), (w.id(), w2.id())] {
             assert_eq!(a[&id].first, b[&other].first);

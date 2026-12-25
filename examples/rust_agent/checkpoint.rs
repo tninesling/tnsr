@@ -77,7 +77,7 @@ fn bundle(state: &State, model: &RotaryDecoder, moments: Moments) -> Result<Bund
     );
     let is_muon = |id| ids.contains(&id);
     let optimizer = match moments {
-        Moments::Packed(values) => packed::snapshot(model, values, is_muon)?,
+        Moments::Packed(values) => tnsr_io::packed::snapshot(model.parameters(), values, is_muon)?,
         Moments::Dense(values) => Snapshot::capture(&encode(model, values, is_muon)?)?,
     };
     Ok(Bundle {
@@ -141,7 +141,11 @@ pub(super) fn resume(path: &Path) -> Result<(State, RotaryDecoder, Moments)> {
     let is_muon = |id| ids.contains(&id);
     let moments = if let Some(archive) = native {
         if packed {
-            Moments::Packed(packed::restore(&model, &archive, is_muon)?)
+            Moments::Packed(tnsr_io::packed::restore(
+                model.parameters(),
+                &archive,
+                is_muon,
+            )?)
         } else {
             Moments::Dense(decode(&model, &archive.load_weights()?, is_muon)?)
         }

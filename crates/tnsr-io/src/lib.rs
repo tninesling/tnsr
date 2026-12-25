@@ -5,6 +5,8 @@ mod bundle;
 mod codec;
 pub mod gguf;
 mod json;
+#[cfg(feature = "optimizer")]
+pub mod packed;
 mod parameters;
 
 use anyhow::Result;

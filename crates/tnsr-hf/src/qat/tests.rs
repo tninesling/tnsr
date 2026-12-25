@@ -35,6 +35,7 @@ fn fixture_with_width(root: &Path, application: &str, width: usize) -> Result<Ar
     }
     .publish(&source)?;
     Ok(Args {
+        packed_moments: false,
         init_from: Some(source),
         resume: None,
         data,
@@ -130,6 +131,10 @@ fn rejects_changed_settings_data_and_corrupt_resume() -> Result<()> {
     args.init_from = None;
     args.output = root.join("rejected");
     for change in [
+        Args {
+            packed_moments: true,
+            ..args.clone()
+        },
         Args {
             precision: Some(Precision::Bf16),
             ..args.clone()
@@ -274,5 +279,74 @@ fn rejects_silent_fallback_to_fully_dense_training() -> Result<()> {
     args.matrices = Some(WeightFormat::F32);
     args.embedding = Some(WeightFormat::F32);
     run(&args)?;
+    Ok(())
+}
+
+#[test]
+fn packed_bf16_restart_preserves_every_byte_and_rejects_invalid_codes() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mut args = fixture(root, "rust-lm")?;
+    args.precision = Some(Precision::Bf16);
+    args.packed_moments = true;
+    let full = run(&args)?;
+    args.steps = 1;
+    args.output = root.join("one");
+    assert_eq!(run(&args)?["metrics"][0], full["metrics"][0]);
+    // The first update uses full precision moments before the first packing.
+    let dense = Args {
+        packed_moments: false,
+        output: root.join("dense"),
+        ..args.clone()
+    };
+    run(&dense)?;
+    assert_eq!(
+        fs::read(args.output.join("model.safetensors"))?,
+        fs::read(dense.output.join("model.safetensors"))?
+    );
+    let bytes = |dir: &Path| fs::metadata(dir.join("optimizer.safetensors")).map(|m| m.len());
+    assert!(bytes(&args.output)? < bytes(&dense.output)?);
+    let mut bundle = Bundle::resume(&args.output, "rust-qat")?;
+    let archive = bundle.optimizer.as_mut().unwrap();
+    let key = "first.words.token.weight";
+    let words = &archive.tensors[key];
+    assert_eq!(words.dtype(), tnsr_io::Dtype::U32);
+    assert_eq!(
+        archive.tensors["second.scales.token.weight"].dtype(),
+        tnsr_io::Dtype::F32
+    );
+    let mut codes = words.to_u32()?;
+    codes[0] = (codes[0] & !255) | 128;
+    archive.tensors.insert(
+        key.into(),
+        tnsr_io::TensorView::from_u32(words.shape().to_vec(), &codes)?,
+    );
+    bundle.publish(&root.join("corrupt"))?;
+    args.init_from = None;
+    args.resume = Some(args.output.clone());
+    args.packed_moments = false;
+    args.precision = None;
+    args.output = root.join("resumed");
+    args.steps = 3;
+    assert!(
+        run(&Args {
+            resume: Some(root.join("corrupt")),
+            ..args.clone()
+        })
+        .is_err()
+    );
+    let resumed = run(&args)?;
+    assert_eq!(
+        resumed["metrics"],
+        json!(full["metrics"].as_array().unwrap()[1..])
+    );
+    assert_eq!(resumed["identity"], full["identity"]);
+    for file in fs::read_dir(root.join("full"))? {
+        let file = file?;
+        assert_eq!(
+            fs::read(file.path())?,
+            fs::read(args.output.join(file.file_name()))?
+        );
+    }
     Ok(())
 }

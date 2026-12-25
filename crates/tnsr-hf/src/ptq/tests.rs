@@ -278,6 +278,11 @@ fn qat_inherits_checkpoint_policy_unless_overridden() -> Result<()> {
 
 #[test]
 fn train_export_and_score_share_one_rounding_policy() -> Result<()> {
+    train_export_and_score(false)?;
+    train_export_and_score(true)
+}
+
+fn train_export_and_score(packed_moments: bool) -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
     let mut export = fixture(root)?;
@@ -286,6 +291,7 @@ fn train_export_and_score_share_one_rounding_policy() -> Result<()> {
     fs::write(&train, "[[1,2,3,4],[3,2,4,1]]")?;
     fs::write(&held_out, "[[102,110,268,0,9,8],[23,5,3]]")?;
     let args = crate::qat::Args {
+        packed_moments,
         init_from: Some(export.source.clone()),
         resume: None,
         data: train,

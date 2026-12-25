@@ -240,6 +240,15 @@ mod tests {
         assert!(same.metadata().get("native_fp8").is_none());
         assert_eq!(enabled.metadata()["native_fp8"], "dynamic_e4m3_e5m2_v1");
         enabled.check_resume(&mut enabled.metadata())?;
+        let packed = parse(&[
+            "--native-fp8",
+            "--forward-only-validation",
+            "--packed-moments",
+        ])?;
+        assert_eq!(packed.metadata()["moments"], "block256_i8_u8_v1");
+        packed.check_resume(&mut packed.metadata())?;
+        assert!(enabled.check_resume(&mut packed.metadata()).is_err());
+        assert!(packed.check_resume(&mut enabled.metadata()).is_err());
         assert!(same.check_resume(&mut enabled.metadata()).is_err());
         assert!(enabled.check_resume(&mut same.metadata()).is_err());
         Ok(())

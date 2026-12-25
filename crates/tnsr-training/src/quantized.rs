@@ -1,7 +1,7 @@
 //! Opt-in reference for blockwise 8-bit optimizer state.
 //!
-//! Each parameter starts a fresh block. The CPU reference temporarily expands
-//! one parameter to f32 and publishes weights and compressed state together.
+//! Each parameter starts a fresh block. AdamW expands one block of moments
+//! at a time. Muon materializes one parameter's velocity for its matrix update.
 //! It does not change the resident optimizer's default precision.
 use crate::{AdamGroup, AdamMoments, MuonConfig, resident::AdamUpdate};
 use anyhow::{Result, ensure};
@@ -36,6 +36,27 @@ impl MomentKind {
         }
     }
 
+    fn encode_block(self, block: &[f32], words: &mut Vec<u32>) -> Result<f32> {
+        debug_assert!(block.len() <= BLOCK_SIZE);
+        let mut peak = 0_f32;
+        for &v in block {
+            ensure!(v.is_finite(), "nonfinite moment");
+            ensure!(self == MomentKind::First || v >= 0., "negative variance");
+            peak = peak.max(v.abs());
+        }
+        let scale = peak / self.limit();
+        ensure!(peak == 0. || scale > 0., "moment scale underflow");
+
+        for chunk in block.chunks(4) {
+            let mut codes = [0; 4];
+            for (byte, &value) in codes.iter_mut().zip(chunk) {
+                *byte = self.code(value, scale);
+            }
+            words.push(u32::from_le_bytes(codes));
+        }
+        Ok(scale)
+    }
+
     fn value(self, byte: u8) -> f32 {
         match self {
             Self::First => f32::from(i8::from_le_bytes([byte])),
@@ -67,22 +88,7 @@ impl QuantizedMoment {
         let mut words = Vec::with_capacity(values.len().div_ceil(4));
         let mut scales = Vec::with_capacity(values.len().div_ceil(BLOCK_SIZE));
         for block in values.chunks(BLOCK_SIZE) {
-            let mut peak = 0_f32;
-            for &v in block {
-                ensure!(v.is_finite(), "nonfinite moment");
-                ensure!(kind == MomentKind::First || v >= 0., "negative variance");
-                peak = peak.max(v.abs());
-            }
-            let scale = peak / kind.limit();
-            ensure!(peak == 0. || scale > 0., "moment scale underflow");
-            scales.push(scale);
-            for chunk in block.chunks(4) {
-                let mut codes = [0; 4];
-                for (byte, &value) in codes.iter_mut().zip(chunk) {
-                    *byte = kind.code(value, scale);
-                }
-                words.push(u32::from_le_bytes(codes));
-            }
+            scales.push(kind.encode_block(block, &mut words)?);
         }
         Self::from_parts(kind, values.len(), words, scales)
     }
@@ -133,6 +139,11 @@ impl QuantizedMoment {
         (self.words.len() + self.scales.len()) * 4
     }
 
+    fn value_at(&self, i: usize) -> f32 {
+        let code = self.words[i / 4].to_le_bytes()[i % 4];
+        self.kind.value(code) * self.scales[i / BLOCK_SIZE]
+    }
+
     pub fn decode(&self) -> Vec<f32> {
         self.words
             .iter()
@@ -152,6 +163,30 @@ pub struct QuantizedMoments {
 }
 
 impl QuantizedMoments {
+    /// Initialize both Adam buffers directly in packed form.
+    pub fn zeros(len: usize) -> Result<Self> {
+        ensure!(len > 0, "empty Adam state");
+        let moment = |kind| QuantizedMoment {
+            kind,
+            len,
+            words: vec![0; len.div_ceil(4)],
+            scales: vec![0.; len.div_ceil(BLOCK_SIZE)],
+        };
+        Ok(Self {
+            first: moment(MomentKind::First),
+            second: Some(moment(MomentKind::Second)),
+        })
+    }
+
+    /// Code and scale payload, excluding the host containers.
+    pub fn storage_bytes(&self) -> usize {
+        self.first.storage_bytes()
+            + self
+                .second
+                .as_ref()
+                .map_or(0, QuantizedMoment::storage_bytes)
+    }
+
     pub fn encode(m: &AdamMoments) -> Result<Self> {
         let first = QuantizedMoment::encode(MomentKind::First, &m.first)?;
         let second = if m.second.is_empty() {
@@ -203,31 +238,56 @@ impl QuantizedMoments {
         group: &AdamGroup,
         update: &AdamUpdate,
     ) -> Result<()> {
+        let (next, state) = self.adamw_candidate(weights, gradients, group, update)?;
+        *self = state;
+        weights.copy_from_slice(&next);
+        Ok(())
+    }
+
+    /// Prepare an update without changing either the master or its state.
+    pub(crate) fn adamw_candidate(
+        &self,
+        weights: &[f32],
+        gradients: &[f32],
+        group: &AdamGroup,
+        update: &AdamUpdate,
+    ) -> Result<(Vec<f32>, Self)> {
         group.validate()?;
+        let Some(variance) = &self.second else {
+            anyhow::bail!("missing AdamW variance")
+        };
+        let len = weights.len();
         ensure!(
-            self.second.is_some()
-                && weights.len() == self.first.len
-                && gradients.len() == weights.len(),
+            len == self.first.len && gradients.len() == len,
             "AdamW moment layout mismatch"
         );
         let [lr, b1, b2, a1, a2, c1, c2, eps, decay, clip] = update.settings(group);
         ensure!((0.0..=1.0).contains(&clip), "invalid clip scale");
-        let mut m = self.decode();
-        let mut next = Vec::with_capacity(weights.len());
-        for (i, (&w, &grad)) in weights.iter().zip(gradients).enumerate() {
-            let g = grad * clip;
-            let first = m.first[i] * b1 + g * a1;
-            let second = m.second[i] * b2 + g * a2 * g;
-            let delta = lr * (first / c1) / ((second / c2).sqrt() + eps);
-            let value = (w - w * decay * lr) - delta;
-            ensure!(value.is_finite(), "nonfinite AdamW weight at {i}");
-            next.push(value);
-            m.first[i] = first;
-            m.second[i] = second;
+        let mut next = Vec::with_capacity(len);
+        let mut m_words = Vec::with_capacity(len.div_ceil(4));
+        let mut v_words = Vec::with_capacity(len.div_ceil(4));
+        let mut m_scales = Vec::with_capacity(len.div_ceil(BLOCK_SIZE));
+        let mut v_scales = Vec::with_capacity(len.div_ceil(BLOCK_SIZE));
+        let mut m = [0.; BLOCK_SIZE];
+        let mut v = [0.; BLOCK_SIZE];
+        for (block, grads) in gradients.chunks(BLOCK_SIZE).enumerate() {
+            for (j, &grad) in grads.iter().enumerate() {
+                let i = block * BLOCK_SIZE + j;
+                let w = weights[i];
+                let g = grad * clip;
+                m[j] = self.first.value_at(i) * b1 + g * a1;
+                v[j] = variance.value_at(i) * b2 + g * a2 * g;
+                let delta = lr * (m[j] / c1) / ((v[j] / c2).sqrt() + eps);
+                let value = (w - w * decay * lr) - delta;
+                ensure!(value.is_finite(), "nonfinite AdamW weight at {i}");
+                next.push(value);
+            }
+            m_scales.push(MomentKind::First.encode_block(&m[..grads.len()], &mut m_words)?);
+            v_scales.push(MomentKind::Second.encode_block(&v[..grads.len()], &mut v_words)?);
         }
-        *self = Self::encode(&m)?;
-        weights.copy_from_slice(&next);
-        Ok(())
+        let first = QuantizedMoment::from_parts(MomentKind::First, len, m_words, m_scales)?;
+        let second = QuantizedMoment::from_parts(MomentKind::Second, len, v_words, v_scales)?;
+        Ok((next, Self::from_parts(first, Some(second))?))
     }
 
     /// Retain only compressed momentum between full-precision Muon updates.

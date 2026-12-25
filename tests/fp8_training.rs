@@ -13,6 +13,15 @@ use tnsr_lm::{Attention, Decoder, ModelConfig};
 
 #[test]
 fn fp8_decoder_training_preserves_checkpoint_gradients_and_learns() -> Result<()> {
+    train_decoder(None)
+}
+
+#[test]
+fn fp8_decoder_learns_with_packed_adam() -> Result<()> {
+    train_decoder(Some(tnsr::optimizer::AdamW8bit::new(0.001)?))
+}
+
+fn train_decoder(mut adam: Option<tnsr::optimizer::AdamW8bit>) -> Result<()> {
     let model = Decoder::new(
         ModelConfig {
             base: RotaryDecoderConfig {
@@ -74,6 +83,13 @@ fn fp8_decoder_training_preserves_checkpoint_gradients_and_learns() -> Result<()
             assert_eq!(cpu.get_value(loss).unwrap()[0].to_bits(), value.to_bits());
             assert_eq!(cpu.get_gradients(&checkpoint), gradients);
         }
+        if let Some(adam) = &mut adam {
+            adam.step_clipped(&graph, &gradients, 1.)?;
+            assert_eq!(adam.timestep(), step + 1);
+            let dense_bytes = gradients.values().map(|g| g.len() * 8).sum::<usize>();
+            assert!(adam.storage_bytes() < dense_bytes / 3);
+            continue;
+        }
         for (name, named) in model.parameters().iter() {
             let parameter = &named.parameter;
             let grad = &gradients[&parameter.id()];
@@ -86,7 +102,8 @@ fn fp8_decoder_training_preserves_checkpoint_gradients_and_learns() -> Result<()
             parameter.set_values(master)?;
         }
     }
-    eprintln!("decoder initial BF16 loss={baseline:.6}, FP8 losses={losses:?}");
+    let optimizer = if adam.is_some() { "8-bit Adam" } else { "SGD" };
+    eprintln!("{optimizer} decoder initial BF16 loss={baseline:.6}, FP8 losses={losses:?}");
     assert!(losses[3] < losses[0]);
     Ok(())
 }

@@ -15,7 +15,35 @@ use tnsr_core::{
     quantization::WeightFormat,
     tensor::{IndexTensor, TensorExpr, ValueDType},
 };
-use tnsr_training::Adam;
+use tnsr_training::{Adam, AdamW8bit};
+
+enum Optimizer {
+    Dense(Adam),
+    Packed(AdamW8bit),
+}
+
+impl Optimizer {
+    fn timestep(&self) -> usize {
+        match self {
+            Self::Dense(a) => a.timestep(),
+            Self::Packed(a) => a.timestep(),
+        }
+    }
+
+    fn step<G>(
+        &mut self,
+        graph: &TensorGraph<f32, G>,
+        gradients: &HashMap<usize, Vec<f32>>,
+    ) -> Result<()> {
+        match self {
+            Self::Dense(a) => a.step(graph, gradients),
+            Self::Packed(a) => {
+                a.step(graph, gradients)?;
+            }
+        }
+        Ok(())
+    }
+}
 
 /// CPU compute rounding is independent of the deployment weight encoding.
 #[derive(
@@ -48,7 +76,10 @@ pub struct Args {
     /// Adam learning rate (initial default 0.0001).
     #[arg(long)]
     pub lr: Option<f32>,
-    /// Compute rounding (initial default f32). Adam and master weights stay FP32.
+    /// Store Adam moments in 8-bit blocks. Resume inherits the saved encoding.
+    #[arg(long)]
+    pub packed_moments: bool,
+    /// Compute rounding (initial default f32). Update math and master weights stay FP32.
     #[arg(long, value_enum)]
     pub precision: Option<Precision>,
     /// Aligned projection rows (f32, q4_0 [default], q8_0).
@@ -91,7 +122,7 @@ pub fn run(args: &Args) -> Result<Value> {
     };
     let metrics = train(&model, &mut adam, &rows, end, state.qat, precision)?;
     state.step = adam.timestep();
-    let identity = checkpoint::save(&args.output, &model, &adam, &state)?;
+    let identity = checkpoint::save(&args.output, &model, adam, &state)?;
     Ok(json!({
         "step": state.step, "qat": state.qat, "settings": state.settings,
         "data_sha256": state.data_sha256, "tokenizer_sha256": state.tokenizer_sha256,
@@ -101,7 +132,7 @@ pub fn run(args: &Args) -> Result<Value> {
 
 fn train(
     model: &tnsr_lm::Decoder,
-    adam: &mut Adam,
+    adam: &mut Optimizer,
     rows: &[Vec<u32>],
     end: usize,
     schedule: tnsr_core::quantization::QatSchedule,
@@ -160,7 +191,7 @@ fn train(
                 loss.is_finite() && squared.is_finite(),
                 "nonfinite QAT loss or gradient"
             );
-            adam.step(&graph, &gradients);
+            adam.step(&graph, &gradients)?;
             metrics.push(json!({
                 "step": adam.timestep(), "row": index, "policy": policy,
                 "loss": loss, "gradient_norm": squared.sqrt(),

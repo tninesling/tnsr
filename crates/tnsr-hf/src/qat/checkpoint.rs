@@ -1,13 +1,15 @@
 //! rust-qat v1 persists the FP32 master parameters and Adam state. Packed
 //! weights are inference exports and never stand in for a trainable master.
-use super::{Args, Precision, WeightFormat};
+use super::{Args, Optimizer, Precision, WeightFormat};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use tnsr_core::quantization::{QatSchedule, WeightPolicy};
 use tnsr_io::{Bundle, Identity, Snapshot, TensorView};
 use tnsr_lm::Decoder;
-use tnsr_training::Adam;
+use tnsr_training::{Adam, AdamW8bit};
+
+const PACKED: &str = "adam_block256_i8_u8_v1";
 
 const APPLICATION: &str = "rust-qat";
 
@@ -52,7 +54,7 @@ fn destination(path: &Path, source: &Path) -> Result<()> {
     anyhow::bail!("missing checkpoint parent")
 }
 
-pub(super) fn load(args: &Args, data_hash: &str) -> Result<(Decoder, State, Adam)> {
+pub(super) fn load(args: &Args, data_hash: &str) -> Result<(Decoder, State, Optimizer)> {
     let (bundle, state) = match (&args.init_from, &args.resume) {
         (Some(path), None) => {
             destination(&args.output, path)?;
@@ -81,7 +83,7 @@ pub(super) fn load(args: &Args, data_hash: &str) -> Result<(Decoder, State, Adam
                 },
                 settings: Settings {
                     backend: "cpu".into(),
-                    optimizer: "adam".into(),
+                    optimizer: if args.packed_moments { PACKED } else { "adam" }.into(),
                     lr: args.lr.unwrap_or(1e-4),
                     precision: args.precision.unwrap_or_default(),
                 },
@@ -96,7 +98,8 @@ pub(super) fn load(args: &Args, data_hash: &str) -> Result<(Decoder, State, Adam
             ensure!(state.step > 0, "invalid QAT resume step");
             ensure!(state.data_sha256 == data_hash, "QAT training data changed");
             ensure!(
-                args.lr.is_none_or(|lr| lr == state.settings.lr)
+                (!args.packed_moments || state.settings.optimizer == PACKED)
+                    && args.lr.is_none_or(|lr| lr == state.settings.lr)
                     && args.precision.is_none_or(|p| p == state.settings.precision)
                     && args
                         .start_step
@@ -114,7 +117,7 @@ pub(super) fn load(args: &Args, data_hash: &str) -> Result<(Decoder, State, Adam
     ensure!(
         state.version == 1
             && state.settings.backend == "cpu"
-            && state.settings.optimizer == "adam"
+            && matches!(state.settings.optimizer.as_str(), "adam" | PACKED)
             && state.settings.lr.is_finite()
             && state.settings.lr > 0.
             && i32::try_from(state.qat.start_step).is_ok(),
@@ -146,6 +149,26 @@ pub(super) fn load(args: &Args, data_hash: &str) -> Result<(Decoder, State, Adam
             }),
         "no matrices eligible for the requested QAT policy"
     );
+    if state.settings.optimizer == PACKED {
+        let mut adam = AdamW8bit::new(state.settings.lr)?;
+        if let Some(archive) = bundle.optimizer {
+            let mut map = tnsr_io::packed::restore(model.parameters(), &archive, |_| false)?;
+            let entries = model
+                .parameters()
+                .iter()
+                .map(|(name, entry)| {
+                    let p = &entry.parameter;
+                    Ok((
+                        p,
+                        map.remove(&p.id())
+                            .with_context(|| format!("missing packed Adam state for {name}"))?,
+                    ))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            adam.restore_moments(state.step, entries)?;
+        }
+        return Ok((model, state, Optimizer::Packed(adam)));
+    }
     let mut adam = Adam::new(state.settings.lr);
     if let Some(archive) = bundle.optimizer {
         ensure!(
@@ -173,10 +196,10 @@ pub(super) fn load(args: &Args, data_hash: &str) -> Result<(Decoder, State, Adam
         }
         adam.restore_moments(state.step, moments)?;
     }
-    Ok((model, state, adam))
+    Ok((model, state, Optimizer::Dense(adam)))
 }
 
-pub(super) fn save(path: &Path, model: &Decoder, adam: &Adam, state: &State) -> Result<Identity> {
+fn dense_snapshot(model: &Decoder, adam: &Adam) -> Result<Snapshot> {
     let mut archive = Snapshot {
         tensors: Default::default(),
         layout: Default::default(),
@@ -196,6 +219,21 @@ pub(super) fn save(path: &Path, model: &Decoder, adam: &Adam, state: &State) -> 
             archive.tensors.insert(key, tensor);
         }
     }
+    Ok(archive)
+}
+
+pub(super) fn save(
+    path: &Path,
+    model: &Decoder,
+    adam: Optimizer,
+    state: &State,
+) -> Result<Identity> {
+    let archive = match adam {
+        Optimizer::Dense(a) => dense_snapshot(model, &a)?,
+        Optimizer::Packed(a) => {
+            tnsr_io::packed::snapshot(model.parameters(), a.into_moments(), |_| false)?
+        }
+    };
     Bundle {
         application: APPLICATION.into(),
         config: serde_json::to_value(model.config())?,

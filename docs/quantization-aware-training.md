@@ -37,6 +37,11 @@ printf '%s\n' '[[351, 1737, 8401, 7283, 2194, 93], [2222, 80, 3033, 11104, 120, 
   fresh Adam state. `--start-step N` leaves weights dense for the first N
   updates of this run. The default is zero. `--precision bf16` optionally
   simulates BF16 compute rounding independently of the storage policy.
+- Add `--packed-moments` to `qat --init-from` to store Adam state in
+  [8-bit blocks](resident-training.md#8-bit-optimizer-state). This works
+  with either compute precision and any weight policy. Resume inherits
+  the saved optimizer encoding. A dense resume rejects `--packed-moments`.
+  The GGUF exporter reads the master weights and ignores optimizer state.
 - Each invocation publishes a new `rust-qat` bundle outside the source.
   It saves FP32 master parameters, Adam moments, completed step, settings,
   schedule, source identity and tokenizer and data digests. Resume inherits
@@ -87,8 +92,10 @@ FP32 masters using the exporter's rounding function. Reconstruction uses
 the stored FP16 scale. The backward pass uses an identity straight-through
 estimator, including at saturated codes. The decoder exposes
 `qat_forward`, `qat_weighted_loss` and `qat_chunked_weighted_loss`.
-The CPU reference path materializes rounded FP32 weights and retains FP32
-optimizer state. Budget memory for both plus gradients and activations.
+The CPU reference materializes rounded FP32 weights and uses FP32 Adam
+state by default. Packed Adam expands 256 moment pairs at a time for FP32
+arithmetic. It stages new weights and packed state for the entire update,
+so peak memory also includes these buffers, gradients and activations.
 The `tnsr-hf qat` command runs on CPU. CUDA graph execution is experimental
 and awaits device verification.
 

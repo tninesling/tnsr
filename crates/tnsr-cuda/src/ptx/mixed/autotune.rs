@@ -1,4 +1,4 @@
-//! Constructor-local schedule search. Cache executable choices, never bindings.
+//! Measured schedule search. Only the decision can outlive this executor.
 //! No device pointers from a training step enter a profiling launch.
 use super::*;
 use crate::{
@@ -8,17 +8,29 @@ use crate::{
 use cudarc::driver::CudaFunction;
 use tnsr_compiler::row::{RowKernel, RowMode, RowSearch, WarpLoads};
 
+mod cache;
 mod measure;
 
-#[derive(PartialEq)]
+pub(super) use xxhash_rust::xxh3::xxh3_128 as fingerprint;
+
+#[derive(Debug, PartialEq)]
 enum Key {
     // Includes physical input maps, epilogue and the original schedule.
-    Gemm(Box<MatMulRegion>, DType),
+    Gemm(Box<MatMulRegion>, DType, u128),
     // The row count is a launch property outside the original PTX.
     Rows(String, u32),
 }
+struct Candidate {
+    source: String,
+    entry: String,
+    config: LaunchConfig,
+    description: String,
+}
+
 #[derive(Clone)]
 struct Choice {
+    // One-based index into the original candidate list, before JIT resource checks.
+    slot: usize,
     function: CudaFunction,
     config: LaunchConfig,
     description: String,
@@ -27,6 +39,7 @@ pub(super) struct Tuner {
     pub(super) matmul: bool,
     pub(super) softmax: bool,
     cache: Vec<(Key, Option<Choice>)>,
+    directory: Option<std::path::PathBuf>,
 }
 impl Tuner {
     pub(super) fn new(o: MixedOptions) -> Self {
@@ -34,6 +47,11 @@ impl Tuner {
             matmul: o.autotune_matmuls,
             softmax: o.autotune_softmax,
             cache: vec![],
+            directory: (o.autotune_matmuls || o.autotune_softmax)
+                .then(|| std::env::var_os("TNSR_AUTOTUNE_CACHE_DIR"))
+                .flatten()
+                .filter(|dir| !dir.is_empty())
+                .map(Into::into),
         }
     }
     pub(super) fn clear(&mut self) {
@@ -77,7 +95,14 @@ impl Tuner {
             return Ok(());
         };
         bindings.push(program.output);
-        self.gemm(stream, info, &region, &bindings, kernel)
+        self.gemm(
+            stream,
+            info,
+            &region,
+            &bindings,
+            kernel,
+            fingerprint(program.ptx.as_bytes()),
+        )
     }
 
     pub(super) fn gemm(
@@ -87,6 +112,7 @@ impl Tuner {
         r: &MatMulRegion,
         bindings: &[Binding],
         kernel: &mut Kernel,
+        incumbent: u128,
     ) -> Result<()> {
         let Some((output, inputs)) = bindings.split_last() else {
             return Ok(());
@@ -118,7 +144,7 @@ impl Tuner {
         for input in &mut descriptor.inputs {
             input.tensor.source = input.node;
         }
-        let key = Key::Gemm(Box::new(descriptor), dtype);
+        let key = Key::Gemm(Box::new(descriptor), dtype, incumbent);
         self.select(stream, info, key, bindings, kernel, |target| {
             let mut choices = vec![];
             let Ok(schedules) =
@@ -163,7 +189,7 @@ impl Tuner {
                     ),
                     schedule.async_operands
                 );
-                if let Ok(c) = compile(stream, target, ir, bindings, config, desc) {
+                if let Ok(c) = lower(target, ir, bindings, config, desc) {
                     choices.push(c)
                 }
             }
@@ -213,8 +239,7 @@ impl Tuner {
                             grid_dim: s.grid,
                             shared_mem_bytes: 0,
                         };
-                        compile(
-                            stream,
+                        lower(
                             target,
                             s.ir,
                             bindings,
@@ -235,7 +260,7 @@ impl Tuner {
         key: Key,
         bindings: &[Binding],
         kernel: &mut Kernel,
-        build: impl FnOnce(PtxTarget) -> Result<Vec<Choice>>,
+        build: impl FnOnce(PtxTarget) -> Result<Vec<Candidate>>,
     ) -> Result<()> {
         if !measure::within_budget(bindings)
             || kernel.zero_before.is_some()
@@ -252,15 +277,36 @@ impl Tuner {
             result.clone()
         } else {
             let (label, input_count) = match &key {
-                Key::Gemm(r, dtype) => (
+                Key::Gemm(r, dtype, _) => (
                     format!("GEMM {}x{}x{} -> {dtype:?}", r.m, r.k, r.n),
                     r.inputs.len(),
                 ),
                 Key::Rows(_, rows) => (format!("{} rows={rows}", kernel.label), 2),
             };
             let target = PtxTarget::from_context(stream.context())?;
-            let choices = build(target)?;
-            let (choice, report) = measure::pick(stream, kernel, choices, bindings, input_count)?;
+            let candidates = build(target)?;
+            let entry = self.directory.as_ref().and_then(|dir| {
+                let device = cache::Device::query(stream, target).ok()?;
+                Some(cache::Entry::new(
+                    dir,
+                    device,
+                    &key,
+                    kernel.config,
+                    bindings,
+                    &candidates,
+                ))
+            });
+            let (choice, mut report) = cache::select(
+                entry.as_ref(),
+                stream,
+                kernel,
+                &candidates,
+                bindings,
+                input_count,
+            )?;
+            if self.directory.is_some() && entry.is_none() {
+                report.push_str(" disk=unavailable");
+            }
             info.autotune_reports.push(format!("{label} {report}"));
             self.cache.push((key, choice.clone()));
             choice
@@ -277,14 +323,13 @@ impl Tuner {
     }
 }
 
-fn compile(
-    stream: &Arc<CudaStream>,
+fn lower(
     target: PtxTarget,
     ir: TileIR,
     bindings: &[Binding],
     config: LaunchConfig,
     description: String,
-) -> Result<Choice> {
+) -> Result<Candidate> {
     ensure!(
         ir.params
             .iter()
@@ -295,27 +340,38 @@ fn compile(
     let mut tiles = TileGraph::from_kernels([ir])?;
     tiles.optimize_indices()?;
     let graph = PtxGraph::from(tiles).with_target(target);
-    let module = stream
-        .context()
-        .load_module(Ptx::from_src(graph.to_ptx()))?;
-    let function = module.load_function(
-        graph
+    Ok(Candidate {
+        source: graph.to_ptx(),
+        entry: graph
             .kernel_name(NodeIndex::new(0))
-            .context("missing tuning entry")?,
-    )?;
-    let (x, y, z) = config.block_dim;
-    let threads = x * y * z;
-    ensure!(
-        threads <= u32::try_from(function.max_threads_per_block()?)?
-            && function.local_size_bytes()? == 0
-            && function.occupancy_max_active_blocks_per_multiprocessor(threads, 0, None)? > 0,
-        "candidate resources"
-    );
-    Ok(Choice {
-        function,
+            .context("missing tuning entry")?
+            .to_owned(),
         config,
         description,
     })
+}
+
+impl Candidate {
+    fn load(&self, stream: &Arc<CudaStream>, slot: usize) -> Result<Option<Choice>> {
+        let module = stream
+            .context()
+            .load_module(Ptx::from_src(self.source.clone()))?;
+        let function = module.load_function(&self.entry)?;
+        let (x, y, z) = self.config.block_dim;
+        let threads = x * y * z;
+        if threads > u32::try_from(function.max_threads_per_block()?)?
+            || function.local_size_bytes()? != 0
+            || function.occupancy_max_active_blocks_per_multiprocessor(threads, 0, None)? == 0
+        {
+            return Ok(None);
+        }
+        Ok(Some(Choice {
+            slot,
+            function,
+            config: self.config,
+            description: self.description.clone(),
+        }))
+    }
 }
 
 #[cfg(test)]

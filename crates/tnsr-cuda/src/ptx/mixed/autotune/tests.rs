@@ -91,20 +91,18 @@ fn replay(softmax: bool) -> Result<()> {
         assert_eq!(info.autotune_reports.is_empty(), !enabled);
         if enabled {
             assert!(info.autotune_cache_hits > 0);
-            assert!(
-                info.autotune_reports
-                    .iter()
-                    .any(|s| s.contains("-> BF16 verified="))
-            );
-            assert!(
-                info.autotune_reports
-                    .iter()
-                    .any(|s| s.contains("-> F32 verified="))
-            );
+            let qualified = |s: &str| s.contains("verified=") || s.ends_with("retained disk=hit");
+            for dtype in ["BF16", "F32"] {
+                assert!(
+                    info.autotune_reports
+                        .iter()
+                        .any(|s| s.contains(&format!("-> {dtype} ")) && qualified(s))
+                );
+            }
             assert_eq!(
                 info.autotune_reports
                     .iter()
-                    .filter(|s| s.contains("softmax") && s.contains("verified="))
+                    .filter(|s| s.contains("softmax") && qualified(s))
                     .count(),
                 if softmax { 2 } else { 0 }
             );

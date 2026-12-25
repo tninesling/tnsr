@@ -49,14 +49,27 @@ pub(super) fn within_budget(bindings: &[Binding]) -> bool {
         .is_some_and(|n| n <= 128 * 1024 * 1024)
 }
 
+pub(super) struct Trial {
+    pub(super) choice: Option<Choice>,
+    pub(super) report: String,
+    pub(super) measured: bool,
+}
+
 pub(super) fn pick(
     stream: &Arc<CudaStream>,
     baseline: &Kernel,
     choices: Vec<Choice>,
     bindings: &[Binding],
     inputs: usize,
-) -> Result<(Option<Choice>, String)> {
-    let fallback = |why: &str| Ok((None, why.to_string()));
+    replay: bool,
+) -> Result<Trial> {
+    let fallback = |why: &str| {
+        Ok(Trial {
+            choice: None,
+            report: why.to_string(),
+            measured: false,
+        })
+    };
     if choices.is_empty() {
         return fallback("no eligible alternative");
     }
@@ -114,6 +127,17 @@ pub(super) fn pick(
     if count == 1 {
         return fallback("all alternatives failed parity");
     }
+    if replay {
+        ensure!(
+            choices.len() == 1,
+            "replay requires one qualified candidate"
+        );
+        return Ok(Trial {
+            report: format!("verified=2/2 {}", choices[0].description),
+            choice: choices.into_iter().next(),
+            measured: false,
+        });
+    }
     let samples = crate::ptx::timing::graph_samples(stream, count, ROUNDS, LAUNCHES, 3, |i| {
         kernels[order[i]].run(stream)
     })?;
@@ -131,7 +155,11 @@ pub(super) fn pick(
             |(ratio, c)| format!("{ratio:.3}x {}", c.description)
         )
     );
-    Ok((best.map(|(_, c)| c.clone()), report))
+    Ok(Trial {
+        choice: best.map(|(_, c)| c.clone()),
+        report,
+        measured: true,
+    })
 }
 
 #[test]

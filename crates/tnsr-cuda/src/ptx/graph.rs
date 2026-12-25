@@ -1512,34 +1512,9 @@ fn lower_stmt<'a>(func: &mut Function<'a>, ctx: &mut LoweringContext<'a>, stmt: 
             index_count: _,
         } => {
             let tid = global_linear_tid(func);
-            let width = (*width).max(1);
-            let index_position = func.add_u64_register();
-            func.add_inst(Inst::div_u64(
-                index_position.clone(),
-                tid.clone(),
-                Operand::imm_u64(width as u64),
-            ));
-            let row_start = func.add_u64_register();
-            func.add_inst(Inst::mul_u64(
-                row_start.clone(),
-                index_position.clone(),
-                Operand::imm_u64(width as u64),
-            ));
-            let column = func.add_u64_register();
-            func.add_inst(Inst::sub_u64(column.clone(), tid, row_start));
-
-            let index = load_index_at(func, ctx, "indices", index_position);
-            let source_row = func.add_u64_register();
-            func.add_inst(Inst::mul_u64(
-                source_row.clone(),
-                index,
-                Operand::imm_u64(width as u64),
-            ));
-            let source_offset = func.add_u64_register();
-            func.add_inst(Inst::add_u64(source_offset.clone(), source_row, column));
+            let source_offset = indexed_row_offset(func, ctx, tid.clone(), *width);
             let value = load_param_f32_at(func, ctx, "weight", source_offset);
-            let output_offset = global_linear_tid(func);
-            store_param_f32_at(func, ctx, "output", output_offset, value);
+            store_param_f32_at(func, ctx, "output", tid, value);
         }
         Stmt::EmbeddingBackward {
             vocabulary: _,
@@ -1551,34 +1526,7 @@ fn lower_stmt<'a>(func: &mut Function<'a>, ctx: &mut LoweringContext<'a>, stmt: 
                 return;
             }
             let tid = global_linear_tid(func);
-            let width = (*width).max(1);
-            let index_position = func.add_u64_register();
-            func.add_inst(Inst::div_u64(
-                index_position.clone(),
-                tid.clone(),
-                Operand::imm_u64(width as u64),
-            ));
-            let row_start = func.add_u64_register();
-            func.add_inst(Inst::mul_u64(
-                row_start.clone(),
-                index_position.clone(),
-                Operand::imm_u64(width as u64),
-            ));
-            let column = func.add_u64_register();
-            func.add_inst(Inst::sub_u64(column.clone(), tid.clone(), row_start));
-            let index = load_index_at(func, ctx, "indices", index_position);
-            let destination_row = func.add_u64_register();
-            func.add_inst(Inst::mul_u64(
-                destination_row.clone(),
-                index,
-                Operand::imm_u64(width as u64),
-            ));
-            let destination_offset = func.add_u64_register();
-            func.add_inst(Inst::add_u64(
-                destination_offset.clone(),
-                destination_row,
-                column,
-            ));
+            let destination_offset = indexed_row_offset(func, ctx, tid.clone(), *width);
             let gradient = load_param_f32_at(func, ctx, "grad_output", tid);
             let output_ptr = ctx
                 .param_ptrs
@@ -3380,6 +3328,25 @@ fn element_address<'a>(
 
 /// Indexed arguments load and widen integer bits directly. Legacy floating
 /// indices keep their separately validated conversion path.
+// Legacy numeric indices and atomic scatter share the same row map.
+fn indexed_row_offset<'a>(
+    func: &mut Function<'a>,
+    ctx: &LoweringContext<'a>,
+    tid: Operand<'a, U64>,
+    width: usize,
+) -> Operand<'a, U64> {
+    let width = width.max(1);
+    let position = quotient_u64(func, tid.clone(), width);
+    let start = multiply_u64(func, position.clone(), width);
+    let column = func.add_u64_register();
+    func.add_inst(Inst::sub_u64(column.clone(), tid, start));
+    let row = load_index_at(func, ctx, "indices", position);
+    let offset = multiply_u64(func, row, width);
+    let result = func.add_u64_register();
+    func.add_inst(Inst::add_u64(result.clone(), offset, column));
+    result
+}
+
 fn load_index_at<'a>(
     func: &mut Function<'a>,
     ctx: &LoweringContext<'a>,

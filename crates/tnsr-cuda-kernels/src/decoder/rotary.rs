@@ -5,7 +5,7 @@ use super::{index, math};
 use crate::tensor::{BinaryOp::*, ReduceOp, UnaryOp};
 use crate::tile::{
     Block, DType, Dim, Expr, KernelParam, LoopCarry, ScalarBuilder, ScalarExpr as S, ScalarMemory,
-    ScalarPredicate, Stmt, TileIR, TileVar,
+    ScalarPredicate, TileIR, TileVar,
     normalized_schedule::{NormalizedScan, ScanOutput, lower_scan},
 };
 use anyhow::{Result, ensure};
@@ -24,14 +24,6 @@ fn div(i: Expr, n: usize) -> Expr {
 }
 fn rem(i: Expr, n: usize) -> Expr {
     Expr::Mod(Box::new(i), n)
-}
-fn idx(b: &mut ScalarBuilder, name: &str, source: &str, i: Expr) -> Expr {
-    b.stmts.push(Stmt::LoadIndex {
-        name: name.into(),
-        source: source.into(),
-        index: i,
-    });
-    Expr::Var(name.into())
 }
 fn kernel(name: &str, inputs: &[&str], outputs: &[&str], b: ScalarBuilder) -> TileIR {
     let params = inputs
@@ -128,7 +120,7 @@ impl RotaryStep {
     pub fn embedding(&self) -> Result<TileIR> {
         self.validate()?;
         let mut b = ScalarBuilder::default();
-        let token = idx(&mut b, "token", "meta", index(1) + row() * 2usize);
+        let token = b.load_index("token", "meta", index(1) + row() * 2usize);
         for j in (0..self.width).step_by(128) {
             let c = lane() + index(j);
             b.when(
@@ -137,7 +129,7 @@ impl RotaryStep {
                     rhs: index(self.width),
                 },
                 |b| {
-                    let v = b.load(global("weight"), token.clone() * self.width + c.clone());
+                    let v = b.gather(global("weight"), token.clone(), self.width, c.clone());
                     b.store(global("output"), row() * self.width + c, v);
                     Ok(())
                 },
@@ -169,13 +161,13 @@ impl RotaryStep {
         let kv = d * self.kv_heads;
         let r = div(row(), self.heads);
         let h = rem(row(), self.heads);
-        let pos = idx(&mut b, "pos", "meta", index(0));
+        let pos = b.load_index("pos", "meta", index(0));
         let (pos, slot) = if chunk {
             (pos + r.clone(), index(0))
         } else {
             (
                 pos,
-                idx(&mut b, "slot", "meta", index(2) + r.clone() * 2usize),
+                b.load_index("slot", "meta", index(2) + r.clone() * 2usize),
             )
         };
         let angle = pos.clone() * d + lane() * 2usize;
@@ -337,7 +329,7 @@ impl Scan<'_> {
 impl NormalizedScan for Scan<'_> {
     fn keys(&self, b: &mut ScalarBuilder, fiber: &Expr) -> Result<Expr> {
         let Some(window) = self.window else {
-            let base = idx(b, "pos", "meta", index(0));
+            let base = b.load_index("pos", "meta", index(0));
             if self.parts > 1 {
                 let p = rem(fiber.clone(), self.parts);
                 return Ok(Expr::Sub(
@@ -348,12 +340,12 @@ impl NormalizedScan for Scan<'_> {
             return Ok(base + div(fiber.clone(), self.step.heads) + index(1));
         };
         let row = index(1 + 2 * self.step.batch) + div(fiber.clone(), self.step.heads) * 3usize;
-        idx(b, "base", "meta", row.clone());
-        idx(b, "stride", "meta", row.clone() + index(1));
-        idx(b, "bias", "meta", row + index(2));
+        b.load_index("base", "meta", row.clone());
+        b.load_index("stride", "meta", row.clone() + index(1));
+        b.load_index("bias", "meta", row + index(2));
         let offset = 1 + 5 * self.step.batch + 2 * window;
-        idx(b, "start", "meta", index(offset));
-        Ok(idx(b, "count", "meta", index(offset + 1)))
+        b.load_index("start", "meta", index(offset));
+        Ok(b.load_index("count", "meta", index(offset + 1)))
     }
     fn score(&self, b: &mut ScalarBuilder, fiber: Expr, key: Expr) -> Result<TileVar> {
         let d = self.step.width / self.step.heads;

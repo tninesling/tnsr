@@ -91,3 +91,33 @@ fn standalone_layout_cuda_matches_source_offsets() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn typed_embedding_uses_indexed_scalar_loads() -> anyhow::Result<()> {
+    use crate::tensor::IndexTensor;
+    for width in [1, 7, 64] {
+        let weights = TensorExpr::<f32>::input("w", vec![12, width]);
+        for typed in [false, true] {
+            let expr = if typed {
+                weights
+                    .clone()
+                    .embedding_indices(IndexTensor::constant(vec![5, 0, 5], vec![3])?)
+            } else {
+                weights.clone().embedding(TensorExpr::input("ids", vec![3]))
+            };
+            let graph: TensorGraph<f32> = expr.into();
+            let mut tiles = TileGraph::from_graph(&graph);
+            tiles.optimize_indices()?;
+            let out = graph.toposort().pop().unwrap();
+            let body = &tiles.graph[out].body.stmts;
+            assert_eq!(
+                body.iter().any(|s| matches!(s, Stmt::LoadIndex { .. })),
+                typed
+            );
+            let src = PtxGraph::from(tiles).to_ptx();
+            assert_eq!(src.contains("ld.global.u32"), typed);
+            assert!(src.contains("st.global.f32"));
+        }
+    }
+    Ok(())
+}

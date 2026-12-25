@@ -174,6 +174,28 @@ impl ScalarBuilder {
         dest
     }
 
+    /// Bind a U32 index in this scope. Dependent reads must remain after the load.
+    pub fn load_index(&mut self, name: &str, source: &str, index: Expr) -> Expr {
+        self.stmts.push(super::Stmt::LoadIndex {
+            name: name.into(),
+            source: source.into(),
+            index,
+        });
+        Expr::Var(name.into())
+    }
+
+    /// Read one column of an indirectly addressed dense row. The caller
+    /// checks the row range and predicates any incomplete final columns.
+    pub fn gather(
+        &mut self,
+        source: ScalarMemory,
+        row: Expr,
+        width: usize,
+        column: Expr,
+    ) -> TileVar {
+        self.load(source, row * width + column)
+    }
+
     pub fn load(&mut self, source: ScalarMemory, index: Expr) -> TileVar {
         let dest = self.var();
         self.stmts.push(super::Stmt::LoadScalar {

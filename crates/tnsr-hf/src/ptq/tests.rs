@@ -310,6 +310,10 @@ fn train_export_and_score_share_one_rounding_policy() -> Result<()> {
     };
     let result = score(&scoring)?;
     assert_eq!(result["targets"], 7);
+    let rows = result["row_loss_nats"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    let weighted = (rows[0].as_f64().unwrap() * 5. + rows[1].as_f64().unwrap() * 2.) / 7.;
+    assert!((result["loss_nats"].as_f64().unwrap() - weighted).abs() < 1e-12);
     assert_eq!(result["revision"], report["sha256"]);
     assert_eq!(result["policy"], report["policy"]);
     assert!(result["perplexity"].as_f64().unwrap() > 1.);

@@ -79,6 +79,7 @@ pub fn score(args: &Score) -> Result<Value> {
     let mut cpu = SimpleExecutor::new();
     let mut targets = 0usize;
     let mut nll = 0.;
+    let mut row_loss_nats = Vec::with_capacity(rows.len());
     let mut squared = 0.;
     let mut peak = 0_f64;
     for row in &rows {
@@ -97,6 +98,7 @@ pub fn score(args: &Score) -> Result<Value> {
         } else {
             None
         };
+        let mut row_nll = 0.;
         for (i, pair) in row.windows(2).enumerate() {
             let scores = session.append(&pair[..1])?;
             ensure!(
@@ -108,7 +110,9 @@ pub fn score(args: &Score) -> Result<Value> {
                 .iter()
                 .map(|&v| (f64::from(v) - max).exp())
                 .sum::<f64>();
-            nll += (max - f64::from(scores[usize::try_from(pair[1])?])) + z.ln();
+            let loss = (max - f64::from(scores[usize::try_from(pair[1])?])) + z.ln();
+            nll += loss;
+            row_nll += loss;
             targets += 1;
             if let Some(all) = &expected {
                 let start = i * config.vocab;
@@ -119,6 +123,7 @@ pub fn score(args: &Score) -> Result<Value> {
                 }
             }
         }
+        row_loss_nats.push(row_nll / steps as f64);
     }
     let loss = nll / targets as f64;
     let perplexity = loss.exp();
@@ -133,6 +138,6 @@ pub fn score(args: &Score) -> Result<Value> {
     Ok(
         json!({"revision":revision,"data_sha256":sha(&data),"policy":policy,
         "rows":rows.len(),"targets":targets,"loss_nats":loss,"perplexity":perplexity,
-        "logit_error":parity}),
+        "row_loss_nats":row_loss_nats,"logit_error":parity}),
     )
 }

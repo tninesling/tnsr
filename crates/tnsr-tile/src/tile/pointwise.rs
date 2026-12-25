@@ -175,25 +175,6 @@ pub struct Step {
     pub round_bf16: bool,
 }
 
-fn scratch(b: &mut ScalarBuilder, dtype: DType, threads: usize) -> TileVar {
-    let var = b.var();
-    b.stmts.push(Stmt::AllocTile {
-        var,
-        space: super::MemorySpace::Shared,
-        layout: super::TileLayout::Shared(super::SharedLayout::row_major(threads)),
-        dtype,
-        rows: 1,
-        cols: threads,
-    });
-    var
-}
-
-fn checkpoint(b: &mut ScalarBuilder, slot: TileVar, value: TileVar) -> TileVar {
-    let lane = Expr::ThreadIdx(Dim::X);
-    b.store(ScalarMemory::Shared(slot), lane.clone(), value);
-    b.load(ScalarMemory::Shared(slot), lane)
-}
-
 /// Emit one thread per element, without reordering operands or eliding
 /// checkpoints. Callers prove input contiguity and own output lifetimes.
 pub fn lower(
@@ -225,14 +206,14 @@ pub fn lower(
                 "invalid pointwise block width"
             );
             let slots = (
-                scratch(&mut b, DType::BF16, threads),
-                scratch(&mut b, DType::F32, threads),
+                b.shared(1, threads, DType::BF16),
+                b.shared(1, threads, DType::F32),
             );
             (
                 DType::BF16,
                 Expr::BlockIdx(Dim::X) * threads + Expr::ThreadIdx(Dim::X),
                 Some(slots),
-                threads * 6,
+                threads * (DType::BF16.size_bytes() + DType::F32.size_bytes()),
             )
         }
     };
@@ -265,15 +246,13 @@ pub fn lower(
             },
         };
         if step.checkpoint_f32 {
-            value = checkpoint(
-                &mut b,
+            value = b.lane_checkpoint(
                 slots.context("FP32 checkpoint requires lane storage")?.1,
                 value,
             );
         }
         if step.round_bf16 {
-            value = checkpoint(
-                &mut b,
+            value = b.lane_checkpoint(
                 slots.context("BF16 checkpoint requires lane storage")?.0,
                 value,
             );

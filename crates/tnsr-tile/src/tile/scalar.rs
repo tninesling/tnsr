@@ -1,6 +1,6 @@
 //! General scalar expressions and explicit loop-carried state for scheduled kernels.
 //! These constructs describe execution, not new tensor operations.
-use super::{Block, Expr, TileVar};
+use super::{Block, DType, Dim, Expr, MemorySpace, SharedLayout, Stmt, TileLayout, TileVar};
 use crate::tensor::{BinaryOp, ReduceOp, UnaryOp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +172,37 @@ impl ScalarBuilder {
             condition,
         });
         dest
+    }
+
+    /// Allocate a dense row-major shared tile. The kernel owns byte accounting.
+    pub fn shared(&mut self, rows: usize, cols: usize, dtype: DType) -> TileVar {
+        self.shared_layout(rows, cols, dtype, SharedLayout::row_major(cols))
+    }
+    pub fn shared_layout(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        dtype: DType,
+        physical: SharedLayout,
+    ) -> TileVar {
+        let var = self.var();
+        self.stmts.push(Stmt::AllocTile {
+            var,
+            space: MemorySpace::Shared,
+            layout: TileLayout::Shared(physical),
+            dtype,
+            rows,
+            cols,
+        });
+        var
+    }
+
+    /// Private round-trip through a shared slot in a one-dimensional block.
+    /// A lane must own the same slot for both accesses.
+    pub fn lane_checkpoint(&mut self, slot: TileVar, value: TileVar) -> TileVar {
+        let lane = Expr::ThreadIdx(Dim::X);
+        self.store(ScalarMemory::Shared(slot), lane.clone(), value);
+        self.load(ScalarMemory::Shared(slot), lane)
     }
 
     /// Bind a U32 index in this scope. Dependent reads must remain after the load.

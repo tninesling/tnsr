@@ -4,7 +4,7 @@
 //! online softmax statistics and the running numerator stay f32; MMA operands
 //! (including unnormalized probabilities) and the final output are BF16.
 use super::AttentionScan;
-use crate::mma::{fragment, mma};
+use crate::mma::{exchange, fragment, mma};
 use crate::tensor::{BinaryOp, UnaryOp};
 use crate::tile::*;
 use anyhow::{Context, Result, ensure};
@@ -48,27 +48,6 @@ fn sm(v: TileVar) -> ScalarMemory {
 fn constant(x: f32) -> ScalarExpr {
     ScalarExpr::Constant(x)
 }
-fn shared(b: &mut ScalarBuilder, rows: usize, cols: usize, dtype: DType) -> TileVar {
-    shared_layout(b, rows, cols, dtype, SharedLayout::row_major(cols))
-}
-fn shared_layout(
-    b: &mut ScalarBuilder,
-    rows: usize,
-    cols: usize,
-    dtype: DType,
-    physical: SharedLayout,
-) -> TileVar {
-    let var = b.var();
-    b.stmts.push(Stmt::AllocTile {
-        var,
-        space: MemorySpace::Shared,
-        layout: TileLayout::Shared(physical),
-        dtype,
-        rows,
-        cols,
-    });
-    var
-}
 fn schedule(m: usize, n: usize, k: usize) -> MatMulSchedule {
     crate::mma::schedule(
         MatMulTile { m, n, k },
@@ -77,9 +56,6 @@ fn schedule(m: usize, n: usize, k: usize) -> MatMulSchedule {
         (1, 1),
         (SharedLayout::row_major(k), SharedLayout::row_major(n)),
     )
-}
-fn to_shared(b: &mut ScalarBuilder, dest: TileVar, src: TileVar) {
-    crate::mma::exchange(b, dest, src);
 }
 // Every thread participates in barriers; predicates only surround scalar memory.
 fn distribute(
@@ -166,15 +142,15 @@ pub fn ir(scan: &AttentionScan) -> Result<TileIR> {
     let head = rem(Expr::BlockIdx(Dim::Y), scan.heads);
     let query_base = Expr::BlockIdx(Dim::X) * queries;
     let tid = Expr::ThreadIdx(Dim::Y) * 32usize + Expr::ThreadIdx(Dim::X);
-    let q = shared(&mut b, queries, padded, DType::BF16);
+    let q = b.shared(queries, padded, DType::BF16);
     let key_layout = SharedLayout {
         row_stride: padded,
         column_major: true,
         xor_mask: 0,
     };
-    let k = shared_layout(&mut b, padded, keys, DType::BF16, key_layout);
-    let scores = shared(&mut b, queries, keys, DType::F32);
-    let p = shared(&mut b, queries, keys, DType::BF16);
+    let k = b.shared_layout(padded, keys, DType::BF16, key_layout);
+    let scores = b.shared(queries, keys, DType::F32);
+    let p = b.shared(queries, keys, DType::BF16);
     let v = b.var();
     b.stmts.push(Stmt::AliasShared {
         dest: v,
@@ -196,12 +172,12 @@ pub fn ir(scan: &AttentionScan) -> Result<TileIR> {
         });
         var
     } else {
-        shared(&mut b, queries, padded, DType::F32)
+        b.shared(queries, padded, DType::F32)
     };
-    let maximum = shared(&mut b, 1, queries, DType::F32);
-    let denominator = shared(&mut b, 1, queries, DType::F32);
-    let rescale = shared(&mut b, 1, queries, DType::F32);
-    let changed = shared(&mut b, 1, 1, DType::F32);
+    let maximum = b.shared(1, queries, DType::F32);
+    let denominator = b.shared(1, queries, DType::F32);
+    let rescale = b.shared(1, queries, DType::F32);
+    let changed = b.shared(1, 1, DType::F32);
     let mut qk_schedule = schedule(queries, keys, padded);
     qk_schedule.operand_layouts.1 = key_layout;
     let pv_schedule = schedule(queries, padded, keys);
@@ -280,7 +256,7 @@ pub fn ir(scan: &AttentionScan) -> Result<TileIR> {
             })?;
             b.barrier();
             mma(b, qk, q, k, qk_schedule);
-            to_shared(b, scores, qk);
+            exchange(b, scores, qk);
             let rows = b.loop_name("softmax_rows");
             b.fold(rows, ix(queries / WARPS), vec![], |b, i| {
                 let row = i * WARPS + Expr::ThreadIdx(Dim::Y);
@@ -401,7 +377,7 @@ pub fn ir(scan: &AttentionScan) -> Result<TileIR> {
                         rhs: constant(1.),
                     },
                     |b| {
-                        to_shared(b, numerator, pv);
+                        exchange(b, numerator, pv);
                         distribute(b, queries * padded, threads, |b, i| {
                             let alpha = b.load(sm(rescale), div(i.clone(), padded));
                             let old = b.load(sm(numerator), i.clone());
@@ -426,7 +402,7 @@ pub fn ir(scan: &AttentionScan) -> Result<TileIR> {
             Ok(())
         })
     })?;
-    to_shared(&mut b, numerator, pv);
+    exchange(&mut b, numerator, pv);
     distribute(&mut b, queries * padded, threads, |b, i| {
         let row = div(i.clone(), padded);
         let col = rem(i.clone(), padded);

@@ -17,6 +17,12 @@ backward schedules because a cheaper forward pass can make backward costlier.
 
 ## Shared lowering and remaining specializations
 
+The PTX backend skips standalone bodies for nodes owned by fused regions.
+It retains their graph indices so region names stay stable. Strict standalone
+reductions use a counted loop with the same fiber indexing and FP32 fold as
+reduction regions. A bare mean still divides by the axis length even when
+empty, while the region path retains its existing zero result.
+
 The compiler can choose a reduction schedule independently of the pointwise
 expressions around it. Some kernels still require explicit layout and storage
 decisions. Keep those choices separate from the arithmetic they reuse.
@@ -91,6 +97,12 @@ let (forward, backward) = plan.lower("swiglu_forward", "swiglu_backward")?;
    wrapper uses the same extraction and lowering with a fixed recomputation
    schedule. The mixed BF16 matcher shares the trace helper and keeps its
    own rounding, selection and replay rules.
+
+The [pointwise emitter](../crates/tnsr-tile/src/tile/pointwise.rs) also
+accepts BF16 buffers with explicit per-value rounding and saved FP32
+checkpoints. The mixed SwiGLU matcher still proves contiguity, identifies
+saved primals and decides which values need rounding. Private per-lane
+checkpoint storage uses the same builder as the row kernels.
 
 The planner covers contiguous FP32 pointwise expressions and scalar
 constants. It rejects reductions and mixed storage. It preserves primitive

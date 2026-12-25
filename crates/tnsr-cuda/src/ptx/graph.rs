@@ -3530,7 +3530,7 @@ mod tests {
         let plan = tnsr_compiler::ExecutionPlan::build(&graph)?;
         let mut tiles = plan.lower(&graph)?;
         let expected = PtxGraph::from(tiles.clone()).to_ptx();
-        let n = tiles.graph.node_indices().last().unwrap();
+        let n = tiles.graph.node_indices().next_back().unwrap();
         assert!(!tiles.physical_nodes.as_ref().unwrap().contains(&n));
         // This would require a missing argument if the discarded body were lowered.
         tiles.graph[n].body.stmts.push(Stmt::LoadIndex {

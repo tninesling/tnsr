@@ -334,3 +334,45 @@ previous weight-gradient choices 11th of 18 in all three cases. A top-five
 cut would miss them. For the first device pass, measure the full set with
 matched output precision, validate results and collect timing, register
 and spill data before deciding how to prune.
+
+### Benchmarking the discovered GEMMs
+
+The [launcher](../benches/gemm-discovery.sh) needs Bash, Cargo, jq and
+GNU coreutils. Run the preparation step on the CPU in a fresh directory.
+It saves a release test executable, the revision and worktree status,
+and a checksummed CSV from the host sweep. The device step uses that
+same executable and the same [candidate generator](../crates/tnsr-cuda/src/ptx/graph/bf16_tuning/discovery.rs).
+
+```sh
+benches/gemm-discovery.sh prepare target/gemm-benchmark
+# After training finishes, pass the existing lock shared by both jobs.
+benches/gemm-discovery.sh run target/gemm-benchmark "$GPU_LOCK"
+```
+
+The device step requires the SM 8.9 profile used during discovery.
+It holds an exclusive flock through worker exit. It returns 75 before
+launch if the lock is busy, a sibling `forty-five.waiting` marker exists,
+or either of two nvidia-smi checks five seconds apart finds compute clients.
+A failed GPU query also stops the launch. Reuse the prepared directory
+after a busy exit. Each actual run needs a fresh results directory.
+
+The benchmark retains BF16 inputs and outputs, including the four separate
+split-K partitions for weight gradients. It checks sampled incumbent dots
+against an independent CPU reference with BF16 rounding and compares each
+candidate's entire output against the incumbent. Unwritten outputs start
+as NaNs. Only passing candidates enter CUDA graph timing. Each round
+times eight launches per candidate using CUDA events. The order rotates
+and reverses over 48 rounds. The denominator for speedup is the candidate
+time in the same round as its incumbent.
+
+`results/report.json` is replaced atomically after each case. It contains
+raw per-launch microseconds, medians, percentiles, median paired speedups,
+static estimates, compiled register counts, local and shared bytes,
+occupancy limits and rejection reasons. Local bytes alone cannot establish
+spill counts. The worker returns an error unless all 162 pass. Inspect
+the individual PTX files and `results/summary.csv` before considering a
+dispatch change. To summarize a partial report, run the following command.
+
+```sh
+benches/gemm-discovery.sh summary target/gemm-benchmark/results/report.json
+```

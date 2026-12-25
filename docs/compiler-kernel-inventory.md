@@ -283,3 +283,54 @@ registers and spills alongside the static features. A learned ranker can
 later use those observations to choose a shortlist. Any cached selection
 needs to distinguish the program, numerical contract, device and compiler
 version. Keep the original schedule available for fallback.
+
+## Discovering matrix schedules offline
+
+[MatMulSearch::discover](../crates/tnsr-compiler/src/matmul.rs) takes a planned
+matrix region, explicit target limits and a scoring function. Each result
+contains a standalone region-zero kernel and its features. Compile the
+candidates separately. Neither search nor its ranking runs during training
+or inference.
+
+1. [Enumerate schedules](../crates/tnsr-tile/src/tile/matmul_search.rs) for
+   the existing arithmetic plan. Ordinary full-tile accumulator exchange
+   supports contiguous, padded and swizzled shared layouts. Each input must
+   independently prove its physical copy groups for asynchronous staging.
+   The search keeps existing split-K and broadcast maps.
+2. Try BF16 block tiles of 32×32×32, 32×32×64 and 64×64×32, including
+   eight computing warps where supported. Output tails are predicated.
+   Changing the K tile must preserve the number and order of 16-wide
+   instructions, including padding. Scalar F32 can also try register tiling.
+   Other arithmetic plans keep their original geometry.
+3. Keep distinct schedules that fit the existing conservative two-block
+   budget. This leaves at most 30 candidates per region. Lower and validate
+   each one, then score once. Lower scores come first. Ties preserve
+   enumeration order with the incumbent first when admitted.
+
+| Feature | Unit and scope | What it leaves out |
+| --- | --- | --- |
+| [Register pressure](../crates/tnsr-compiler/src/registers.rs) | Peak live 32-bit words per thread in lowered row or matrix code, including matrix operand fragments | Address arithmetic, predicates, unnamed temporaries, physical register allocation and spills |
+| [Memory traffic](../crates/tnsr-compiler/src/traffic.rs) | Logical bytes across the entire GEMM grid for dense homogeneous storage, including staging, fragment reads, exchange and epilogue | Extra masks, cache reuse, memory transactions and bank conflicts |
+| Shared allocation | Bytes reserved per block by the schedule | Occupancy limits imposed by compiled code |
+
+The [host sweep](../crates/tnsr-cuda/src/ptx/graph/bf16_tuning.rs) uses a
+synthetic SM 8.9 target. This command emits PTX without creating a device
+context. The separate ignored timing experiment requires a GPU.
+
+```sh
+cargo test --locked -p tnsr-compiler -p tnsr-tile --lib
+cargo test --locked -p tnsr-cuda --features cuda,decoder-test-support --lib -- \
+  gemm_discovery_sweep --nocapture --test-threads=1 | sed -n 's/^.*GEMM,//p' > gemm-search.csv
+```
+
+The eight projection cases yielded 162 schedules, including 75 using
+asynchronous copies. All six tile, warp, padding and staging combinations
+selected in the [earlier sweep](benchmarks/training-parity/bf16-gemm-idle-acceptance.json)
+were present. That sweep stored F32 outputs and varied index sharing.
+The host sweep keeps BF16 outputs and the compiler's index policy.
+
+Sorting by global bytes, shared traffic and then live words placed the
+previous weight-gradient choices 11th of 18 in all three cases. A top-five
+cut would miss them. For the first device pass, measure the full set with
+matched output precision, validate results and collect timing, register
+and spill data before deciding how to prune.

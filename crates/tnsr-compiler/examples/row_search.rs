@@ -40,17 +40,18 @@ fn main() -> Result<()> {
     let ranked = kernel.discover(RowMode::Streamed(&[DType::F32]), limits, |f| {
         (f.barriers, f.shared_bytes)
     })?;
-    println!("rank,lanes,items_per_lane,scratch,barriers,shared_bytes");
+    println!("rank,lanes,items_per_lane,scratch,barriers,shared_bytes,peak_words");
     for (i, c) in ranked.iter().enumerate() {
         let f = c.features;
         println!(
-            "{},{},{},{:?},{},{}",
+            "{},{},{},{:?},{},{},{}",
             i + 1,
             f.lanes,
             f.items_per_lane,
             f.scratch,
             f.barriers,
-            f.shared_bytes
+            f.shared_bytes,
+            f.registers.peak_words
         );
     }
     Ok(())

@@ -1,5 +1,6 @@
 //! Bounded search over row schedules. Ranking is independent of legality.
 use super::{RowKernel, RowOp, schedule};
+use crate::registers::{self, RegisterPressure};
 use crate::tensor::ReduceOp;
 use crate::tile::{DType, Stmt, TileIR, row_tree::RowTree};
 use anyhow::{Result, ensure};
@@ -49,6 +50,7 @@ pub struct RowFeatures {
     pub scratch: Scratch,
     pub shared_bytes: usize,
     pub barriers: usize,
+    pub registers: RegisterPressure,
 }
 
 pub struct RowCandidate {
@@ -110,6 +112,7 @@ impl RowKernel<'_> {
                     items_per_lane,
                     scratch,
                     shared_bytes: ir.shared_mem_bytes,
+                    registers: registers::estimate(&ir)?,
                     barriers: ir
                         .body
                         .stmts

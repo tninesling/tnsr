@@ -10,13 +10,17 @@ mod plan;
 pub use plan::*;
 pub mod fusion_cost;
 mod lowering;
+pub mod matmul;
 mod pointwise;
 pub mod registers;
 pub mod row;
 pub mod traffic;
 pub use fusion_cost::{AnalyticalFusionScorer, FusionCost, FusionFeatures, FusionScorer};
 pub use pointwise::PointwisePlan;
-pub use tile::{DType, MatMulCapabilities, MatMulPrecision, MatMulSchedule, ReductionSchedule};
+pub use tile::{
+    DType, MatMulCapabilities, MatMulPrecision, MatMulRegion, MatMulResources, MatMulSchedule,
+    ReductionSchedule,
+};
 
 /// Constraints that affect graph partitioning before kernels are scheduled.
 /// A target can limit the number of matrices dispatched by one region and

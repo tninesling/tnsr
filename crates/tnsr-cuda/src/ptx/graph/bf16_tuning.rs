@@ -1,4 +1,4 @@
-//! Opt-in GPU schedule experiment. Never runs as part of the ordinary test suite.
+//! Host-only discovery and a separate, opt-in GPU schedule experiment.
 //! TNSR_BF16_TUNE_OUTPUT must name a fresh directory; all samples and generated
 //! kernels are retained. This measures GEMMs, not complete training throughput.
 use std::path::PathBuf;
@@ -29,6 +29,166 @@ struct Kernel {
     normalized_only: bool,
 }
 
+type Case = (&'static str, usize, usize, usize, usize, bool, bool);
+const CASES: [Case; 8] = [
+    ("qkv-wgrad", 256, 4096, 768, 4, true, false),
+    ("down-wgrad", 683, 4096, 256, 4, true, false),
+    ("gate-wgrad", 256, 4096, 683, 4, true, false),
+    ("qkv-forward", 4096, 256, 768, 1, false, true),
+    ("down-forward", 4096, 683, 256, 1, false, true),
+    ("qkv-input-grad", 4096, 768, 256, 1, false, false),
+    ("gate-input-grad", 4096, 683, 256, 1, false, false),
+    ("gate-forward", 4096, 256, 683, 1, false, true),
+];
+
+// Full physical operands, including the interleaved split-K transpose used
+// by the real weight-gradient path.
+fn projection((_, m, k, n, split, transpose_lhs, transpose_rhs): Case) -> Result<MatMulRegion> {
+    let kp = k / split;
+    let mut graph = TensorGraph::<bf16>::new();
+    let lhs = graph.graph.add_node(TensorGraphNode::Input {
+        name: "a",
+        shape: vec![split, m, kp],
+    });
+    let rhs = graph.graph.add_node(TensorGraphNode::Input {
+        name: "b",
+        shape: vec![split, kp, n],
+    });
+    let root = graph.graph.add_node(TensorGraphNode::MatMul {
+        shape: vec![split, m, n],
+    });
+    graph.graph.add_edge(lhs, root, 0);
+    graph.graph.add_edge(rhs, root, 1);
+    let mut region = MatMulRegion::from_graph(&graph, root, vec![], vec![root])?;
+    let lhs_shape = if transpose_lhs {
+        vec![k, m]
+    } else {
+        vec![m, k]
+    };
+    let rhs_shape = if transpose_rhs {
+        vec![n, k]
+    } else {
+        vec![k, n]
+    };
+    let a = VirtualTensor::identity(lhs, lhs_shape.clone(), DType::BF16);
+    let b = VirtualTensor::identity(rhs, rhs_shape.clone(), DType::BF16);
+    region.inputs[0].tensor = (if transpose_lhs {
+        a.permute(&[1, 0])?
+    } else {
+        a
+    })
+    .reshape(vec![m, split, kp])?
+    .permute(&[1, 0, 2])?;
+    region.inputs[0].source_shape = lhs_shape;
+    region.inputs[1].tensor = (if transpose_rhs {
+        b.permute(&[1, 0])?
+    } else {
+        b
+    })
+    .reshape(vec![split, kp, n])?;
+    region.inputs[1].source_shape = rhs_shape;
+    Ok(region)
+}
+
+#[test]
+fn gemm_discovery_sweep() -> Result<()> {
+    use tnsr_compiler::matmul::MatMulSearch;
+    // Synthetic limits only. Never probe or attach to a CUDA device here.
+    let mut target = PtxTarget::sm80();
+    target.compute_capability = (8, 9);
+    target.matmul_resources.shared_bytes_per_sm = 100 * 1024;
+    target.matmul_resources.threads_per_sm = 1536;
+    let search = MatMulSearch {
+        resources: target.matmul_resources,
+        supports_async: target.supports_async_copy(),
+    };
+    println!(
+        "GEMM,case,rank,incumbent,tile_m,tile_n,tile_k,warps_m,warps_n,stages,async_a,async_b,stride_a,stride_b,xor_a,xor_b,column_a,column_b,shared_per_block,peak_words,global_bytes,shared_bytes"
+    );
+    for case in CASES {
+        let label = case.0;
+        let mut region = projection(case)?;
+        region.schedule = MatMulSchedule::select_with_resources(
+            region.m,
+            region.n,
+            region.k,
+            DType::BF16,
+            target.matmul_capabilities(),
+            MatMulPrecision::NativeHalf,
+            search.resources,
+        );
+        // A deterministic order for profiling, not a latency estimate.
+        let ranked = search
+            .discover(&region, |f| {
+                (
+                    f.traffic.global_bytes,
+                    f.traffic.shared_bytes,
+                    f.registers.peak_words,
+                )
+            })
+            .with_context(|| format!("searching {label}"))?;
+        // Geometry, padding and staging from bf16-gemm-idle-acceptance.json.
+        // That experiment used F32 outputs and varied index sharing separately.
+        let previous = match label {
+            "qkv-wgrad" | "down-wgrad" | "gate-wgrad" => Some((32, 64, 1)),
+            "qkv-forward" | "down-forward" => Some((64, 32, 1)),
+            "qkv-input-grad" => Some((64, 32, 2)),
+            _ => None,
+        };
+        assert!(
+            ranked
+                .iter()
+                .any(|c| c.features.schedule == region.schedule)
+        );
+        if let Some((side, depth, stages)) = previous {
+            assert!(
+                ranked.iter().any(|c| {
+                    let s = c.features.schedule;
+                    let t = s.block_tile;
+                    let (a, b) = s.operand_layouts;
+                    (t.m, t.n, t.k) == (side, side, depth)
+                        && s.warp_topology == (2, 2)
+                        && s.pipeline_stages == stages
+                        && (a.row_stride, b.row_stride) == (depth + 8, side + 8)
+                        && !a.column_major
+                        && !b.column_major
+                }),
+                "missing historical schedule for {label}"
+            );
+        }
+        for (i, candidate) in ranked.into_iter().enumerate() {
+            let f = candidate.features;
+            let s = f.schedule;
+            let MatMulTile { m, n, k } = s.block_tile;
+            let (wm, wn) = s.warp_topology;
+            let (a, b) = s.operand_layouts;
+            let (aa, ab) = s.async_operands;
+            assert_eq!(candidate.ir.shared_mem_bytes, s.shared_mem_bytes());
+            let tiles = TileGraph::from_kernels([candidate.ir])?;
+            let source = PtxGraph::from(tiles).with_target(target).to_ptx();
+            assert!(source.contains("wmma.mma.sync"), "{label} {s:?}");
+            assert_eq!(source.contains("cp.async."), aa || ab, "{label} {s:?}");
+            println!(
+                "GEMM,{label},{},{},{m},{n},{k},{wm},{wn},{},{aa},{ab},{},{},{},{},{},{},{},{},{},{}",
+                i + 1,
+                s == region.schedule,
+                s.pipeline_stages,
+                a.row_stride,
+                b.row_stride,
+                a.xor_mask,
+                b.xor_mask,
+                a.column_major,
+                b.column_major,
+                s.shared_mem_bytes(),
+                f.registers.peak_words,
+                f.traffic.global_bytes,
+                f.traffic.shared_bytes
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 #[ignore = "opt-in CUDA performance experiment; requires a fresh output directory"]
 fn bf16_schedule_sweep() -> Result<()> {
@@ -38,64 +198,12 @@ fn bf16_schedule_sweep() -> Result<()> {
     let stream = device.new_stream()?;
     let target = PtxTarget::from_context(&device)?;
     let mut rows = Vec::new();
-    // Full physical operands, including the interleaved split-K transpose used
-    // by the real weight-gradient path, rather than independent packed batches.
-    for (label, m, k, n, split, transpose_lhs, transpose_rhs) in [
-        ("qkv-wgrad", 256, 4096, 768, 4, true, false),
-        ("down-wgrad", 683, 4096, 256, 4, true, false),
-        ("gate-wgrad", 256, 4096, 683, 4, true, false),
-        ("qkv-forward", 4096, 256, 768, 1, false, true),
-        ("down-forward", 4096, 683, 256, 1, false, true),
-        ("qkv-input-grad", 4096, 768, 256, 1, false, false),
-        ("gate-input-grad", 4096, 683, 256, 1, false, false),
-        ("gate-forward", 4096, 256, 683, 1, false, true),
-    ] {
+    for case @ (label, m, k, n, split, transpose_lhs, transpose_rhs) in CASES {
         if std::env::var("TNSR_BF16_TUNE_CASE").is_ok_and(|wanted| wanted != label) {
             continue;
         }
         let kp = k / split;
-        let mut graph = TensorGraph::<bf16>::new();
-        let lhs = graph.graph.add_node(TensorGraphNode::Input {
-            name: "a",
-            shape: vec![split, m, kp],
-        });
-        let rhs = graph.graph.add_node(TensorGraphNode::Input {
-            name: "b",
-            shape: vec![split, kp, n],
-        });
-        let root = graph.graph.add_node(TensorGraphNode::MatMul {
-            shape: vec![split, m, n],
-        });
-        graph.graph.add_edge(lhs, root, 0);
-        graph.graph.add_edge(rhs, root, 1);
-        let mut region = MatMulRegion::from_graph(&graph, root, vec![], vec![root])?;
-        let lhs_shape = if transpose_lhs {
-            vec![k, m]
-        } else {
-            vec![m, k]
-        };
-        let rhs_shape = if transpose_rhs {
-            vec![n, k]
-        } else {
-            vec![k, n]
-        };
-        let a = VirtualTensor::identity(lhs, lhs_shape.clone(), DType::BF16);
-        let b = VirtualTensor::identity(rhs, rhs_shape.clone(), DType::BF16);
-        region.inputs[0].tensor = (if transpose_lhs {
-            a.permute(&[1, 0])?
-        } else {
-            a
-        })
-        .reshape(vec![m, split, kp])?
-        .permute(&[1, 0, 2])?;
-        region.inputs[0].source_shape = lhs_shape;
-        region.inputs[1].tensor = (if transpose_rhs {
-            b.permute(&[1, 0])?
-        } else {
-            b
-        })
-        .reshape(vec![split, kp, n])?;
-        region.inputs[1].source_shape = rhs_shape;
+        let mut region = projection(case)?;
         let values = |extent: usize, seed: u32| -> Vec<bf16> {
             (0..extent)
                 .map(|i| {

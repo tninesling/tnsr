@@ -149,13 +149,14 @@ impl MatMulSchedule {
             }
         }
         if self.plan == MatMulPlan::TensorCoreBF16 && self.storage_dtype == DType::BF16 {
-            // Full tiles only for new BF16 geometries. Staging K in groups
-            // of 32 or 64 preserves the order of 16-wide instructions.
+            // M/N tails are predicated. Keep the exact number of 16-wide K
+            // instructions, including any zero padding on the last step.
             let shape = self.logical_shape;
             for (side, k) in [(32, 32), (32, 64), (64, 32)] {
-                if shape.m.is_multiple_of(side)
-                    && shape.n.is_multiple_of(side)
-                    && shape.k.is_multiple_of(k)
+                if shape.m >= side
+                    && shape.n >= side
+                    && shape.k.div_ceil(k) * (k / 16)
+                        == shape.k.div_ceil(self.block_tile.k) * (self.block_tile.k / 16)
                 {
                     let square = Self {
                         block_tile: MatMulTile {
@@ -356,6 +357,16 @@ mod tests {
                 .any(|s| s.async_operands == (true, false) && s.operand_layouts.0.column_major)
         );
         assert!(schedules.iter().all(|s| !s.async_operands.1));
+        assert!(schedules.iter().any(|s| s.block_tile.k == 64));
+        Ok(())
+    }
+
+    #[test]
+    fn preserve_padded_instruction_count_when_k_has_a_tail() -> Result<()> {
+        let r = region::<half::bf16>(4096, 256, 641, MatMulPrecision::NativeHalf)?;
+        let candidates = check_all(&r)?;
+        assert!(candidates.iter().any(|s| s.block_tile.m == 32));
+        assert!(candidates.iter().all(|s| s.block_tile.k == 32));
         Ok(())
     }
 

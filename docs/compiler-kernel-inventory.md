@@ -228,3 +228,58 @@ cargo test --locked -p tnsr-cuda --features cuda,decoder-test-support --lib -- \
   emitted_row_ir_preserves_full_tree_and_nonfinite_ieee_arithmetic \
   backward_emitted_ir_zero_nonfinite_rows_and_bf16_rounding
 ```
+
+## Discovering row schedules offline
+
+[RowKernel::discover](../crates/tnsr-compiler/src/row/search.rs) takes an
+extracted row program, an arithmetic and storage contract, resource limits,
+and a function that ranks the legal candidates. Each result pairs actual
+Tile IR with its launch width and resource counts. The list is stable on
+ties, with the original kernel first when it fits. An empty search returns
+an error. The existing training and inference paths keep their schedules.
+
+Try the [softmax example](../crates/tnsr-compiler/examples/row_search.rs)
+without a CUDA build. The example ranks by the number of block barriers,
+breaking ties by shared bytes. This determines what to measure first.
+It cannot predict latency or occupancy.
+
+```sh
+cargo run --locked -p tnsr-compiler --example row_search
+cargo run --locked -p tnsr-compiler --example row_search -- --shared-bytes=512
+cargo run --locked -p tnsr-compiler --example row_search -- --allow-tree-change
+```
+
+| 512-column softmax, 128 lanes | Shared bytes per block | Block barriers |
+| --- | ---: | ---: |
+| Original streamed lowering | 512 | 18 |
+| Reuse one buffer | 512 | 17 |
+| Alternate two buffers | 1,024 | 16 |
+
+The last broadcast can retire without a fence when no lane writes the
+buffer again. A single buffer needs a fence between consecutive reductions.
+Alternating buffers lets the first barrier of the intervening tree protect
+the previous read before reuse. Rounding checkpoints always have private
+storage. For ordered LayerNorm, using one tree buffer instead of two
+reduces total shared storage from 1,536 to 1,024 bytes at the cost of
+one extra barrier. Keeping the default lane count preserves the reduction
+tree. Exploring other widths requires explicit permission because the
+grouping of floating-point sums changes.
+
+The offline tests build kernels from the actual softmax and LayerNorm
+matchers. Softmax also runs in the host interpreter with a reference tree
+for each width, including fully masked rows, infinities and NaNs.
+
+```sh
+cargo test --locked -p tnsr-compiler --lib -- row::search
+cargo test --locked -p tnsr-cuda --features cuda,decoder-test-support --lib -- \
+  row_discovery softmax_pre_refactor_ptx layer_norm_pre_refactor_ptx
+```
+
+For device qualification, start with the three fixed-width softmax variants.
+Compile each candidate separately using its own launch geometry. Check
+compiled resource limits and compare results with the original before timing.
+Interleave warmed trials using the same inputs and record timing spread,
+registers and spills alongside the static features. A learned ranker can
+later use those observations to choose a shortlist. Any cached selection
+needs to distinguish the program, numerical contract, device and compiler
+version. Keep the original schedule available for fallback.

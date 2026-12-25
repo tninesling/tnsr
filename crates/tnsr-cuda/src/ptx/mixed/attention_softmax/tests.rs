@@ -258,8 +258,9 @@ struct RowMachine {
     row: usize,
     registers: Vec<HashMap<TileVar, f32>>,
     global: HashMap<String, Vec<f32>>,
-    shared: Vec<f32>,
-    pending: HashMap<usize, f32>,
+    shared: HashMap<(TileVar, usize), f32>,
+    pending: HashMap<(TileVar, usize), f32>,
+    reads: HashSet<(TileVar, usize)>,
 }
 impl RowMachine {
     fn index(&self, e: &Expr, lane: usize) -> usize {
@@ -307,9 +308,8 @@ impl RowMachine {
             }
             if matches!(stmt, Stmt::Barrier) {
                 assert!(active.iter().all(|x| *x));
-                for (i, v) in self.pending.drain() {
-                    self.shared[i] = v;
-                }
+                self.shared.extend(self.pending.drain());
+                self.reads.clear();
                 continue;
             }
             if let Stmt::If {
@@ -317,7 +317,7 @@ impl RowMachine {
                 body,
             } = stmt
             {
-                let enabled: Vec<_> = (0..THREADS)
+                let enabled: Vec<_> = (0..active.len())
                     .map(|l| active[l] && self.index(lhs, l) < self.index(rhs, l))
                     .collect();
                 self.block(body, &enabled);
@@ -340,7 +340,15 @@ impl RowMachine {
                         let i = self.index(index, lane);
                         let v = match source {
                             ScalarMemory::Global(name) => self.global[name][i],
-                            ScalarMemory::Shared(_) => self.shared[i],
+                            ScalarMemory::Shared(tile) => {
+                                let key = (*tile, i);
+                                assert!(
+                                    !self.pending.contains_key(&key),
+                                    "unpublished shared read"
+                                );
+                                self.reads.insert(key);
+                                self.shared[&key]
+                            }
                         };
                         self.registers[lane].insert(*dest, v);
                     }
@@ -352,8 +360,14 @@ impl RowMachine {
                         let i = self.index(index, lane);
                         let mut v = self.registers[lane][value];
                         match target {
-                            ScalarMemory::Shared(_) => {
-                                self.pending.insert(i, v);
+                            ScalarMemory::Shared(tile) => {
+                                let key = (*tile, i);
+                                assert!(i < active.len());
+                                assert!(
+                                    !self.reads.contains(&key),
+                                    "overwrite before all lanes retire"
+                                );
+                                assert!(self.pending.insert(key, v).is_none());
                             }
                             ScalarMemory::Global(name) => {
                                 if name == "narrowed" {
@@ -369,11 +383,11 @@ impl RowMachine {
         }
     }
 }
-fn reference_row(qk: &[f32], mask: &[f32]) -> Vec<f32> {
-    fn reduce(values: &[f32], max: bool) -> f32 {
-        let mut partials = vec![if max { f32::NEG_INFINITY } else { 0. }; THREADS];
+fn reference_row(qk: &[f32], mask: &[f32], lanes: usize) -> Vec<f32> {
+    let reduce = |values: &[f32], max: bool| -> f32 {
+        let mut partials = vec![if max { f32::NEG_INFINITY } else { 0. }; lanes];
         for (lane, partial) in partials.iter_mut().enumerate() {
-            for i in (lane..COLUMNS).step_by(THREADS) {
+            for i in (lane..COLUMNS).step_by(lanes) {
                 *partial = if max {
                     (*partial).max(values[i])
                 } else {
@@ -381,7 +395,8 @@ fn reference_row(qk: &[f32], mask: &[f32]) -> Vec<f32> {
                 };
             }
         }
-        for stride in [64, 32, 16, 8, 4, 2, 1] {
+        for stage in (0..lanes.ilog2()).rev() {
+            let stride = 1usize << stage;
             for lane in 0..stride {
                 partials[lane] = if max {
                     partials[lane].max(partials[lane + stride])
@@ -391,7 +406,7 @@ fn reference_row(qk: &[f32], mask: &[f32]) -> Vec<f32> {
             }
         }
         partials[0]
-    }
+    };
     let scores: Vec<_> = qk.iter().zip(mask).map(|(q, m)| q * 0.125 + m).collect();
     let maximum = reduce(&scores, true);
     let exp: Vec<_> = scores.iter().map(|x| (x - maximum).exp()).collect();
@@ -400,7 +415,43 @@ fn reference_row(qk: &[f32], mask: &[f32]) -> Vec<f32> {
 }
 #[test]
 fn emitted_row_ir_preserves_full_tree_and_nonfinite_ieee_arithmetic() {
-    let ir = row_ir(0.125).unwrap();
+    check_rows(&row_ir(0.125).unwrap(), THREADS);
+}
+
+#[test]
+fn row_discovery_softmax_candidates_match_each_tree_and_emit_ptx() -> Result<()> {
+    use tnsr_compiler::row::{RowMode, RowSearch};
+    let (graph, _, _) = fixture(COLUMNS, 64, true, true);
+    let region = recognize(&graph)
+        .into_iter()
+        .find(|r| r.scale.to_bits() == 0.125f32.to_bits())
+        .unwrap();
+    let candidates = with_kernel(&region.program, |kernel| {
+        kernel.discover(
+            RowMode::Streamed(&[DType::F32, DType::BF16]),
+            RowSearch {
+                allow_tree_change: true,
+                ..RowSearch::default()
+            },
+            |f| (f.barriers, f.shared_bytes),
+        )
+    })?;
+    assert_eq!(candidates.len(), 15);
+    for c in candidates {
+        let f = c.features;
+        check_rows(&c.ir, f.lanes);
+        let mut tiles = TileGraph::from_kernels([c.ir])?;
+        tiles.optimize_indices()?;
+        let src = PtxGraph::from(tiles)
+            .with_target(PtxTarget::sm80())
+            .to_ptx();
+        assert_eq!(src.matches("bar.sync").count(), f.barriers);
+        println!("softmax {f:?}");
+    }
+    Ok(())
+}
+
+fn check_rows(ir: &TileIR, lanes: usize) {
     for (row, case) in [
         (0, 0),
         (127, 0),
@@ -428,20 +479,22 @@ fn emitted_row_ir_preserves_full_tree_and_nonfinite_ieee_arithmetic() {
         let expected = reference_row(
             &qk[row * COLUMNS..],
             &mask[row * COLUMNS..(row + 1) * COLUMNS],
+            lanes,
         );
         let mut machine = RowMachine {
             row,
-            registers: vec![HashMap::new(); THREADS],
+            registers: vec![HashMap::new(); lanes],
             global: HashMap::from([
                 ("qk".into(), qk),
                 ("mask".into(), mask),
                 ("probability".into(), vec![f32::NAN; len]),
                 ("narrowed".into(), vec![f32::NAN; len]),
             ]),
-            shared: vec![f32::NAN; THREADS],
+            shared: HashMap::new(),
+            reads: HashSet::new(),
             pending: HashMap::new(),
         };
-        machine.block(&ir.body, &[true; THREADS]);
+        machine.block(&ir.body, &vec![true; lanes]);
         for (name, narrowed) in [("probability", false), ("narrowed", true)] {
             for (i, &v) in expected.iter().enumerate() {
                 let actual = machine.global[name][row * COLUMNS + i];

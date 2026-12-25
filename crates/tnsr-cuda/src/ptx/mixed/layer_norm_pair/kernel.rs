@@ -21,7 +21,21 @@ pub(super) enum TailBoundary {
 /// Translate the matched primitive graph. Only the storage contract and
 /// rounding boundaries are specific to this pair. Saved row scalars cut
 /// the backward traversal before either forward reduction.
-fn lower(pair: &LayerNormPair, backward: Option<(TailBoundary, DType)>) -> Result<TileIR> {
+pub(super) fn with_kernel<T>(
+    pair: &LayerNormPair,
+    backward: Option<(TailBoundary, DType)>,
+    build: impl FnOnce(RowKernel<'_>) -> Result<T>,
+) -> Result<T> {
+    if let Some((tail, incoming_dtype)) = backward {
+        ensure!(
+            matches!(incoming_dtype, DType::F32 | DType::BF16),
+            "LN incoming storage unsupported"
+        );
+        ensure!(
+            tail != TailBoundary::Unresolved,
+            "LayerNorm tail contraction audit required"
+        );
+    }
     ensure!(
         supported_geometry(&pair.shape),
         "unsupported LayerNorm row geometry"
@@ -107,7 +121,7 @@ fn lower(pair: &LayerNormPair, backward: Option<(TailBoundary, DType)>) -> Resul
             ],
         )
     };
-    RowKernel {
+    build(RowKernel {
         name,
         width: pair.shape[2],
         lanes: THREADS,
@@ -115,12 +129,11 @@ fn lower(pair: &LayerNormPair, backward: Option<(TailBoundary, DType)>) -> Resul
         precision: &precision,
         inputs: &inputs,
         outputs: &outputs,
-    }
-    .lower()
+    })
 }
 
 pub(super) fn forward(pair: &LayerNormPair) -> Result<TileIR> {
-    lower(pair, None)
+    with_kernel(pair, None, |kernel| kernel.lower())
 }
 
 pub(super) fn backward(
@@ -128,13 +141,5 @@ pub(super) fn backward(
     tail: TailBoundary,
     incoming_dtype: DType,
 ) -> Result<TileIR> {
-    ensure!(
-        matches!(incoming_dtype, DType::F32 | DType::BF16),
-        "LN incoming storage unsupported"
-    );
-    ensure!(
-        tail != TailBoundary::Unresolved,
-        "LayerNorm tail contraction audit required"
-    );
-    lower(pair, Some((tail, incoming_dtype)))
+    with_kernel(pair, Some((tail, incoming_dtype)), |kernel| kernel.lower())
 }

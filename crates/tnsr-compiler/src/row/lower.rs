@@ -1,6 +1,6 @@
 //! Emit one block per complete row. All lanes participate in each tree.
-//! Reusing shared scratch requires a uniform barrier after every broadcast.
-use super::{RowLayout, RowOp, RowStage, schedule};
+//! A uniform barrier must separate a broadcast from reuse of its storage.
+use super::{RowLayout, RowMode, RowOp, RowStage, Scratch, schedule};
 use crate::tensor::{BinaryOp, ReduceOp};
 use crate::tile::{
     Block, DType, Dim, Expr, KernelParam, ScalarBinaryOp, ScalarBuilder, ScalarExpr, ScalarMemory,
@@ -47,16 +47,12 @@ fn binary(op: BinaryOp, policy: Precision) -> ScalarBinaryOp {
     ScalarBinaryOp::Arithmetic(op)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Accumulation {
-    Ordered,
-    Streamed,
-}
-
 struct Emitter<'a> {
     kernel: &'a RowKernel<'a>,
     tree: RowTree,
-    mode: Accumulation,
+    mode: RowMode<'a>,
+    storage: Scratch,
+    reductions: usize,
     builder: ScalarBuilder,
     scratch: Vec<TileVar>,
     checkpoint: Option<TileVar>,
@@ -67,17 +63,25 @@ struct Emitter<'a> {
 impl RowKernel<'_> {
     /// Round lane additions explicitly, with independent storage per reduction.
     pub fn lower(&self) -> Result<TileIR> {
-        self.lower_with(Accumulation::Ordered, &vec![DType::F32; self.outputs.len()])
+        self.lower_scheduled(RowMode::Ordered, Scratch::Original)
     }
 
     /// Fold columns into lane accumulators as they are produced. The caller
     /// must allow ordinary arithmetic (including contraction) for the sums.
     /// The shared tree is reused across reductions. Only output stores narrow.
     pub fn lower_streamed(&self, output_types: &[DType]) -> Result<TileIR> {
-        self.lower_with(Accumulation::Streamed, output_types)
+        self.lower_scheduled(RowMode::Streamed(output_types), Scratch::Original)
     }
 
-    fn lower_with(&self, mode: Accumulation, output_types: &[DType]) -> Result<TileIR> {
+    pub(super) fn lower_scheduled(&self, mode: RowMode<'_>, storage: Scratch) -> Result<TileIR> {
+        let ordered_types;
+        let output_types = match mode {
+            RowMode::Ordered => {
+                ordered_types = vec![DType::F32; self.outputs.len()];
+                ordered_types.as_slice()
+            }
+            RowMode::Streamed(types) => types,
+        };
         ensure!(
             output_types.len() == self.outputs.len()
                 && output_types
@@ -125,9 +129,10 @@ impl RowKernel<'_> {
         }
         let mut builder = ScalarBuilder::default();
         let reductions = stages.len() - 1;
-        let buffers = match mode {
-            Accumulation::Ordered => reductions,
-            Accumulation::Streamed => reductions.min(1),
+        let buffers = match (storage, mode) {
+            (Scratch::Original, RowMode::Ordered) => reductions,
+            (Scratch::Alternate, _) => reductions.min(2),
+            _ => reductions.min(1),
         };
         let scratch: Vec<_> = (0..buffers).map(|_| tree.scratch(&mut builder)).collect();
         let checkpoint = needs_checkpoint.then(|| tree.scratch(&mut builder));
@@ -137,6 +142,8 @@ impl RowKernel<'_> {
             kernel: self,
             tree,
             mode,
+            storage,
+            reductions,
             builder,
             scratch,
             checkpoint,
@@ -249,7 +256,8 @@ impl Emitter<'_> {
         let row = Expr::BlockIdx(Dim::X);
         // Stream contiguous lanes from a common base unless the same column
         // expression can be shared across distinct row maps.
-        if layout == RowLayout::Matrix && self.mode == Accumulation::Streamed && !share_column {
+        if layout == RowLayout::Matrix && matches!(self.mode, RowMode::Streamed(_)) && !share_column
+        {
             return row * self.kernel.width + lane + offset;
         }
         let col = lane + offset;
@@ -344,7 +352,7 @@ impl Emitter<'_> {
                 ScalarBinaryOp::Max,
                 self.builder.value(ScalarExpr::Constant(f32::NEG_INFINITY)),
             )),
-            Some((_, _, src)) if self.mode == Accumulation::Streamed => Some((
+            Some((_, _, src)) if matches!(self.mode, RowMode::Streamed(_)) => Some((
                 src,
                 ScalarBinaryOp::Arithmetic(BinaryOp::Add),
                 self.builder.value(ScalarExpr::Constant(0.0)),
@@ -386,26 +394,34 @@ impl Emitter<'_> {
             }
         }
         if let Some((id, op, src)) = reduction {
+            let scratch = self.scratch[index % self.scratch.len()];
             let mut v = if let Some((_, _, acc)) = partial {
                 let tree_op = if op == ReduceOp::Mean {
                     ReduceOp::Sum
                 } else {
                     op
                 };
-                let slot = if self.mode == Accumulation::Streamed {
-                    0
+                if self.storage == Scratch::Original {
+                    self.tree
+                        .reduce_partial(&mut self.builder, scratch, acc, tree_op)?
                 } else {
-                    index
-                };
-                self.tree
-                    .reduce_partial(&mut self.builder, self.scratch[slot], acc, tree_op)?
+                    self.tree
+                        .reduce_to_shared(&mut self.builder, scratch, acc, tree_op)?;
+                    self.builder
+                        .load(ScalarMemory::Shared(scratch), Expr::Const(0))
+                }
             } else {
                 let inputs = (0..count)
                     .map(|k| self.register(src, k))
                     .collect::<Result<Vec<_>>>()?;
-                self.tree
-                    .sum(&mut self.builder, self.scratch[index], &inputs)?
+                self.tree.sum(&mut self.builder, scratch, &inputs)?
             };
+            // All lanes must finish reading slot zero before it can be
+            // overwritten. With alternating slots the next tree provides
+            // that fence before this slot is used again.
+            if self.storage == Scratch::Reuse && index + 1 < self.reductions {
+                self.builder.barrier();
+            }
             if op == ReduceOp::Mean {
                 let divisor = self.literal(self.kernel.width as f32);
                 v = self.builder.value(ScalarExpr::binary(

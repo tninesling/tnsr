@@ -75,11 +75,19 @@ impl<'a> Function<'a> {
     }
 
     pub fn add_f16_register(&mut self) -> Operand<'a, F16> {
+        Operand::reg(self.next_b16_name())
+    }
+
+    pub fn add_b16_register(&mut self) -> Operand<'a, B16> {
+        Operand::reg(self.next_b16_name())
+    }
+
+    fn next_b16_name(&mut self) -> &'a str {
         let idx = self.f16_registers.len();
         let name = bumpalo::format!(in self.arena, "%h{}", idx);
         let name_str = name.into_bump_str();
         self.f16_registers.push(name_str);
-        Operand::reg(name_str)
+        name_str
     }
 
     pub fn add_bf16_register(&mut self) -> Operand<'a, BF16> {
@@ -297,7 +305,31 @@ impl<'a> Module<'a> {
 
 impl<'a> fmt::Display for Module<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, ".version 8.0")?;
+        // Conversion on Ada first appeared in PTX 8.1. FP8 MMA needs
+        // 8.4. Keep unrelated modules on their original driver contract.
+        let mut minor = 0;
+        for function in &self.functions {
+            for inst in function
+                .body
+                .iter()
+                .chain(function.labels.iter().flat_map(|l| &l.body))
+            {
+                match inst {
+                    Inst::Fp8Pack { .. } | Inst::Fp8Unpack { .. } => minor = minor.max(1),
+                    Inst::MmaFp8 { .. } => minor = 4,
+                    _ => {}
+                }
+            }
+        }
+        // Blackwell targets impose a newer floor even for simple calibration
+        // kernels that do not themselves issue an FP8 instruction.
+        let minor = match self.target {
+            (10, 0 | 1) => 6,
+            (12, 0) => 7,
+            (10, 3) | (12, 1) => 8,
+            _ => minor,
+        };
+        writeln!(f, ".version 8.{minor}")?;
         writeln!(f, ".target sm_{}{}", self.target.0, self.target.1)?;
         writeln!(f, ".address_size 64")?;
         writeln!(f)?;
@@ -323,6 +355,7 @@ impl fmt::Display for Type {
             Type::I64 => write!(f, "s64"),
             Type::U32 => write!(f, "u32"),
             Type::U64 => write!(f, "u64"),
+            Type::B16 => write!(f, "b16"),
             Type::Bitmask => write!(f, "b64"),
             Type::Pred => write!(f, "pred"),
         }
@@ -577,6 +610,10 @@ impl<'a> fmt::Display for SelpInst<'a, U64> {
     }
 }
 
+fn fp8_name(e5m2: bool) -> &'static str {
+    if e5m2 { "e5m2" } else { "e4m3" }
+}
+
 impl<'a> fmt::Display for Inst<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -628,6 +665,17 @@ impl<'a> fmt::Display for Inst<'a> {
             Inst::TruncF32 { dst, src } => write!(f, "cvt.rzi.f32.f32 {dst}, {src};"),
             Inst::RoundI32F32 { dst, src } => write!(f, "cvt.rni.s32.f32 {dst}, {src};"),
             Inst::DivRnF32 { dst, a, b } => write!(f, "div.rn.f32 {dst}, {a}, {b};"),
+            Inst::LdGlobalB32 { dst, addr } => write!(f, "ld.global.b32 {dst}, [{addr}];"),
+            Inst::Fp8Pack { dst, hi, lo, e5m2 } => write!(
+                f,
+                "cvt.rn.satfinite.{}x2.f32 {dst}, {hi}, {lo};",
+                fp8_name(*e5m2)
+            ),
+            Inst::Fp8Unpack { dst, src, e5m2 } => {
+                write!(f, "cvt.rn.f16x2.{}x2 {dst}, {src};", fp8_name(*e5m2))
+            }
+            Inst::PackB16Pair { dst, lo, hi } => write!(f, "mov.b32 {dst}, {{{lo}, {hi}}};"),
+            Inst::LowF16 { dst, src } => write!(f, "mov.b32 {{{dst}, _}}, {src};"),
             Inst::LdGlobalU32 { dst, addr } => write!(f, "ld.global.u32 {dst}, [{addr}];"),
             Inst::LdGlobalF16 { dst, addr } => write!(f, "ld.global.b16 {dst}, [{addr}];"),
             Inst::LdGlobalBF16 { dst, addr } => write!(f, "ld.global.b16 {dst}, [{addr}];"),
@@ -844,6 +892,23 @@ impl<'a> fmt::Display for Inst<'a> {
                 "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {{{}}}, [{}];",
                 frags.iter().join(", "),
                 addr
+            ),
+            Inst::MmaFp8 {
+                dst,
+                a,
+                b,
+                c,
+                a_e5m2,
+                b_e5m2,
+            } => write!(
+                f,
+                "mma.sync.aligned.m16n8k32.row.col.f32.{}.{}.f32 {{{}}}, {{{}}}, {{{}}}, {{{}}};",
+                fp8_name(*a_e5m2),
+                fp8_name(*b_e5m2),
+                dst.iter().join(", "),
+                a.iter().join(", "),
+                b.iter().join(", "),
+                c.iter().join(", ")
             ),
             Inst::MmaBf16M16N8K16 {
                 d_frags,

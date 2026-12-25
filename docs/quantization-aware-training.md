@@ -4,6 +4,7 @@ Use `tnsr-hf qat` to fine-tune a native Rust decoder for a chosen weight
 encoding. The default is Q4_0 projections and a Q8_0 tied token table.
 For a model that already meets your quality target, [post-training
 quantization](native-quantization.md) can produce the same layout directly.
+For FP8 weight and activation rounding in a custom graph, see [scaled FP8](fp8.md).
 
 ## Train, resume and export
 

@@ -32,3 +32,7 @@ tnsr-io = { path = "../tnsr-io" }
 tnsr-ptx = { path = "../tnsr-ptx", features = ["test-support"] }
 tnsr-nn = { path = "../tnsr-nn", default-features = false }
 tnsr-tile = { path = "../tnsr-tile", default-features = false, features = ["test-support"] }
+
+[[example]]
+name = "bench_fp8"
+required-features = ["cuda"]

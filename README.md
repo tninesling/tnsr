@@ -5,6 +5,7 @@ A tensor library, written in Rust.
 The root `tnsr` package re-exports the public API. The
 [workspace map](docs/workspace.md) covers the eleven implementation crates,
 their dependency graph and package-specific checks.
+See [scaled FP8](docs/fp8.md) for calibration, fake quantization, and native CUDA projections.
 
 # Overview
 

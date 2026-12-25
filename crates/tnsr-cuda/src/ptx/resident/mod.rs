@@ -29,14 +29,16 @@ use crate::graph::{TensorGraph, TensorGraphNode, WithGrad};
 use crate::tensor::{Parameter, ParameterStorage, Shape};
 use crate::tile::VirtualTensor;
 use anyhow::{Context, Result, ensure};
-use cudarc::driver::{CudaContext, CudaSlice, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
+};
 pub use norm_partials::GradientNormPartialsStatus;
 use reduction::Reduction;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
-use tnsr_training::MuonConfig;
 pub use tnsr_training::resident::{AdamGroup, AdamMoments, ResidentStep};
+use tnsr_training::{MomentStorage, MuonConfig};
 pub use vector_adam::{VectorBf16FirstAdamResources, VectorBf16FirstAdamStatus};
 
 pub(crate) struct DeviceValue<D: CudaDType = F32> {
@@ -100,8 +102,7 @@ pub struct ResidentAdam {
     norm_partial_attempt: bool,
     last_norm_partials_used: bool,
     health: Reduction,
-    update_kernels: kernels::Kernels,
-    update_ids: HashMap<usize, usize>,
+    update_kernels: HashMap<usize, CudaFunction>,
     update_batch_size: usize,
     adam_256_threads: bool,
     batched_updates: Option<batch::Updates>,
@@ -166,7 +167,7 @@ impl ResidentAdam {
         parameters: Vec<(Parameter<f32>, usize)>,
         groups: Vec<AdamGroup>,
     ) -> Result<Self> {
-        Self::initialize_with_decay(parameters, groups, true, true, None, false)
+        Self::initialize_with_decay(parameters, groups, true, true, None, MomentStorage::Dense)
     }
 
     /// Use Muon on selected matrices and AdamW elsewhere. IDs identify whole
@@ -186,7 +187,7 @@ impl ResidentAdam {
             true,
             true,
             Some((config, &muon_ids)),
-            false,
+            MomentStorage::Dense,
         )
     }
 
@@ -198,11 +199,31 @@ impl ResidentAdam {
         groups: Vec<AdamGroup>,
         muon: Option<(MuonConfig, &[usize])>,
     ) -> Result<Self> {
+        Self::packed(parameters, groups, muon, MomentStorage::Packed)
+    }
+
+    /// Fuse packed AdamW with FP32 round-to-nearest math. The checkpoint
+    /// payload is unchanged, but the choice of update math must match on resume.
+    /// Selected Muon matrices continue using their velocity workspace.
+    pub fn new_fused_packed_with_graph_replay(
+        parameters: Vec<(Parameter<f32>, usize)>,
+        groups: Vec<AdamGroup>,
+        muon: Option<(MuonConfig, &[usize])>,
+    ) -> Result<Self> {
+        Self::packed(parameters, groups, muon, MomentStorage::FusedPacked)
+    }
+
+    fn packed(
+        parameters: Vec<(Parameter<f32>, usize)>,
+        groups: Vec<AdamGroup>,
+        muon: Option<(MuonConfig, &[usize])>,
+        storage: MomentStorage,
+    ) -> Result<Self> {
         if let Some((config, ids)) = muon {
             config.validate()?;
             ensure!(!ids.is_empty(), "Muon requires at least one matrix");
         }
-        Self::initialize_with_decay(parameters, groups, true, true, muon, true)
+        Self::initialize_with_decay(parameters, groups, true, true, muon, storage)
     }
 
     /// Whether this parameter has a single velocity instead of Adam moments.
@@ -217,7 +238,14 @@ impl ResidentAdam {
         groups: Vec<AdamGroup>,
         replay: bool,
     ) -> Result<Self> {
-        Self::initialize_with_decay(parameters, groups, replay, false, None, false)
+        Self::initialize_with_decay(
+            parameters,
+            groups,
+            replay,
+            false,
+            None,
+            MomentStorage::Dense,
+        )
     }
 
     fn initialize_with_decay(
@@ -226,7 +254,7 @@ impl ResidentAdam {
         replay: bool,
         decoupled_decay: bool,
         policy: Option<(MuonConfig, &[usize])>,
-        pack: bool,
+        storage: MomentStorage,
     ) -> Result<Self> {
         let (layout, variance_len) = tnsr_training::resident::ResidentLayout::with_muon(
             parameters,
@@ -235,8 +263,11 @@ impl ResidentAdam {
             1024,
             policy.map_or(&[][..], |(_, ids)| ids),
         )?;
+        let pack = storage != MomentStorage::Dense;
+        let fused = storage == MomentStorage::FusedPacked;
+        let (moment_len, variance_scratch) = layout.moment_lengths(variance_len, storage);
         let padded_len = layout.padded_len;
-        let health_len = if pack {
+        let health_len = if pack && (!fused || policy.is_some()) {
             let flags = layout
                 .parameters
                 .len()
@@ -313,25 +344,22 @@ impl ResidentAdam {
                 health_range: slot.health_range,
                 group: slot.group,
             });
-            if let std::collections::hash_map::Entry::Vacant(entry) = update_ids.entry(len) {
+            if muon_shape.is_none()
+                && let std::collections::hash_map::Entry::Vacant(entry) = update_ids.entry(len)
+            {
                 let index = ir.len();
-                ir.push(kernels::adam_with_decay(len, decoupled_decay)?);
+                ir.push(if fused {
+                    tnsr_cuda_kernels::optimizer::quantized::fused_adamw(len)?
+                } else {
+                    kernels::adam_with_decay(len, decoupled_decay)?
+                });
                 entry.insert(index);
             }
         }
         let gradients = Arc::new(stream.alloc_zeros(padded_len)?);
         let compact = pack
-            .then(|| compact::Entry::allocate(&resident, &stream))
+            .then(|| compact::Entry::allocate(&resident, &stream, fused))
             .transpose()?;
-        let scratch = |adam_only: bool| {
-            resident
-                .iter()
-                .filter(|p| !adam_only || p.muon_shape.is_none())
-                .map(|p| p.range.len())
-                .max()
-                .unwrap_or(1)
-        };
-        let moment_len = if pack { scratch(false) } else { padded_len };
         let moment = stream.alloc_zeros(moment_len)?;
         let muon = if let Some((config, _)) = policy {
             let shapes: Vec<_> = resident.iter().filter_map(|p| p.muon_shape).collect();
@@ -340,14 +368,18 @@ impl ResidentAdam {
             None
         };
         // CUDA allocations must be nonempty, even for an all-Muon selection.
-        let variance = stream.alloc_zeros(if pack {
-            scratch(true)
-        } else {
-            variance_len.max(1)
-        })?;
+        let variance = stream.alloc_zeros(variance_scratch)?;
         let norm = Reduction::new(stream.clone(), stream_gate.clone(), padded_len, true)?;
         let health = Reduction::new(stream.clone(), stream_gate.clone(), health_len, false)?;
-        let update_kernels = kernels::Kernels::compile(&device, ir)?;
+        // Resolve each standalone update once. A step can contain many
+        // projections with identical lengths and different weight addresses.
+        let mut update_kernels = HashMap::new();
+        if !ir.is_empty() {
+            let compiled = kernels::Kernels::compile(&device, ir)?;
+            for (len, id) in update_ids {
+                update_kernels.insert(len, compiled.module.load_function(&compiled.names[id])?);
+            }
+        }
         let staging = staging::Staging::new(
             &stream,
             moment_len,
@@ -383,7 +415,6 @@ impl ResidentAdam {
             last_norm_partials_used: false,
             health,
             update_kernels,
-            update_ids,
             update_batch_size: 8,
             adam_256_threads: false,
             batched_updates: None,
@@ -844,6 +875,29 @@ impl ResidentAdam {
             }
             let len = parameter.range.len();
             let g = self.gradients.slice(parameter.range.clone());
+            let mut status = health.slice_mut(parameter.health_range.clone());
+            let weight = parameter
+                .staged_weight
+                .as_mut()
+                .context("resident weight staging absent")?;
+            if let Some(packed) = &mut self.compact
+                && packed[index].fused()
+            {
+                let function = self
+                    .update_kernels
+                    .get(&len)
+                    .context("missing fused AdamW update")?;
+                packed[index].update(
+                    function,
+                    parameter.weight.as_ref(),
+                    &g,
+                    &self.staging.settings[parameter.group],
+                    weight,
+                    &mut status,
+                )?;
+                self.kernel_launches += 1;
+                continue;
+            }
             let state_range = if let Some(packed) = &self.compact {
                 self.kernel_launches +=
                     packed[index].decode(&mut self.moment, &mut self.variance)?;
@@ -853,11 +907,6 @@ impl ResidentAdam {
             };
             let m = self.moment.slice(state_range.clone());
             let mut nm = next_m.slice_mut(state_range.clone());
-            let mut status = health.slice_mut(parameter.health_range.clone());
-            let weight = parameter
-                .staged_weight
-                .as_mut()
-                .context("resident weight staging absent")?;
             if let Some((rows, cols)) = parameter.muon_shape {
                 let (policy, workspace) = self.muon.as_mut().context("missing Muon workspace")?;
                 let group = &self.groups[parameter.group];
@@ -902,10 +951,10 @@ impl ResidentAdam {
             let function = if let Some(function) = bf16_function {
                 function
             } else {
-                let id = self.update_ids[&len];
                 self.update_kernels
-                    .module
-                    .load_function(&self.update_kernels.names[id])?
+                    .get(&len)
+                    .context("missing standalone Adam update")?
+                    .clone()
             };
             // The optional vector path may only replace an already-admitted old
             // BF16 function. Current typed bindings are checked on every call;
@@ -1067,7 +1116,9 @@ impl ResidentAdam {
             )?;
             self.kernel_launches += updates.launches();
         }
-        if let Some(packed) = &self.compact {
+        if let Some(packed) = &self.compact
+            && packed.iter().any(|entry| !entry.fused())
+        {
             let start = health.len() - 2 * packed.len();
             for (i, entry) in packed.iter().enumerate() {
                 self.kernel_launches += entry.enqueue_check(health, start + 2 * i)?;

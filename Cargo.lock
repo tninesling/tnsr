@@ -2248,6 +2248,7 @@ dependencies = [
  "half",
  "tnsr-core",
  "tnsr-tile",
+ "tnsr-training",
 ]
 
 [[package]]

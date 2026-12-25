@@ -1,132 +1,6 @@
-//! Lockstep execution of the generated scalar statements, with a full-warp
-//! butterfly for each reduction. This does not initialize a CUDA driver.
 use super::*;
-use crate::tile::Stmt;
 use WeightFormat::{Q4_0, Q8_0};
-use half::f16;
-use std::collections::HashMap;
 use tnsr_core::quantization::fake_quantize as reference;
-
-type Warp = [f32; THREADS];
-
-struct Machine {
-    block: usize,
-    registers: HashMap<TileVar, Warp>,
-}
-
-impl Machine {
-    fn index(&self, value: &Expr, lane: usize) -> usize {
-        let at = |v| self.index(v, lane);
-        match value {
-            Expr::Const(x) => usize::try_from(*x).unwrap(),
-            Expr::BlockIdx(Dim::X) => self.block,
-            Expr::ThreadIdx(Dim::X) => lane,
-            Expr::BitAnd(x, mask) => at(x) & usize::try_from(*mask).unwrap(),
-            Expr::Mul(a, b) => at(a) * at(b),
-            Expr::Add(a, b) => at(a) + at(b),
-            _ => panic!("unexpected index {value:?}"),
-        }
-    }
-
-    fn eval(&self, value: &E, lane: usize) -> f32 {
-        let at = |v| self.eval(v, lane);
-        match value {
-            E::Constant(x) => *x,
-            E::Var(key) => self.registers[key][lane],
-            E::Unary {
-                op: UnaryOp::Neg,
-                value,
-            } => -at(value),
-            E::Binary { op, lhs, rhs } => match op {
-                Op::AddRn => at(lhs) + at(rhs),
-                Op::SubRn => at(lhs) - at(rhs),
-                Op::MulRn => at(lhs) * at(rhs),
-                Op::DivRn => at(lhs) / at(rhs),
-                Op::Max => max(at(lhs), at(rhs)),
-                _ => panic!("unexpected operation {op:?}"),
-            },
-            E::Select {
-                condition,
-                then_value,
-                else_value,
-            } => {
-                let take = match condition.as_ref() {
-                    ScalarPredicate::Equal { lhs, rhs } => at(lhs) == at(rhs),
-                    ScalarPredicate::IndexLt { lhs, rhs } => {
-                        self.index(lhs, lane) < self.index(rhs, lane)
-                    }
-                };
-                at(if take { then_value } else { else_value })
-            }
-            _ => panic!("unexpected expression {value:?}"),
-        }
-    }
-
-    fn execute(&mut self, ir: &TileIR, input: &[f32], output: &mut [Option<f32>]) {
-        for stmt in &ir.body.stmts {
-            let (dest, values) = match stmt {
-                Stmt::LoadScalar {
-                    dest,
-                    source: ScalarMemory::Global(name),
-                    index,
-                } => {
-                    assert_eq!(name, &ir.params[0].name);
-                    (dest, std::array::from_fn(|i| input[self.index(index, i)]))
-                }
-                Stmt::SetScalar { dest, value } => {
-                    (dest, std::array::from_fn(|i| self.eval(value, i)))
-                }
-                Stmt::WarpReduce {
-                    dest,
-                    src,
-                    op,
-                    broadcast: true,
-                } => {
-                    let mut lanes = self.registers[src];
-                    for distance in [16, 8, 4, 2, 1] {
-                        lanes = std::array::from_fn(|i| match op {
-                            ReduceOp::Sum => lanes[i] + lanes[i ^ distance],
-                            ReduceOp::Max => max(lanes[i], lanes[i ^ distance]),
-                            _ => panic!("unexpected reduction"),
-                        });
-                    }
-                    (dest, lanes)
-                }
-                Stmt::RoundScalar { dest, src, mode } => (
-                    dest,
-                    self.registers[src].map(|x| match mode {
-                        ScalarRounding::Fp8(format) => format.decode(format.encode(x)),
-                        ScalarRounding::F16 => f16::from_f32(x).to_f32(),
-                        ScalarRounding::Trunc => x.trunc(),
-                        ScalarRounding::NearestAway => x.round(),
-                    }),
-                ),
-                Stmt::StoreScalar {
-                    target: ScalarMemory::Global(name),
-                    index,
-                    value,
-                } => {
-                    assert_eq!(name, &ir.params[1].name);
-                    for (lane, x) in self.registers[value].iter().enumerate() {
-                        assert!(output[self.index(index, lane)].replace(*x).is_none());
-                    }
-                    continue;
-                }
-                _ => panic!("unexpected statement {stmt:?}"),
-            };
-            self.registers.insert(*dest, values);
-        }
-    }
-}
-
-// PTX max treats positive zero as larger than negative zero.
-fn max(a: f32, b: f32) -> f32 {
-    if a == 0. && b == 0. {
-        f32::from_bits(a.to_bits() & b.to_bits())
-    } else {
-        a.max(b)
-    }
-}
 
 fn simulate(input: &[f32], format: WeightFormat) -> Result<Vec<f32>> {
     assert!(input.len().is_multiple_of(64));
@@ -134,15 +8,13 @@ fn simulate(input: &[f32], format: WeightFormat) -> Result<Vec<f32>> {
     ir.validate_layouts()?;
     assert_eq!(ir.params.len(), 2);
     assert_eq!(ir.shared_mem_bytes, 0);
-    let mut output = vec![None; input.len()];
-    for block in 0..input.len() / THREADS {
-        Machine {
-            block,
-            registers: HashMap::new(),
-        }
-        .execute(&ir, input, &mut output);
-    }
-    Ok(output.into_iter().map(Option::unwrap).collect())
+    let mut outputs = crate::test_warp::execute(
+        &ir,
+        input.len() / THREADS,
+        &[(&ir.params[0].name, input)],
+        &[(&ir.params[1].name, input.len())],
+    );
+    Ok(outputs.remove(ir.params[1].name.as_str()).unwrap())
 }
 
 #[test]

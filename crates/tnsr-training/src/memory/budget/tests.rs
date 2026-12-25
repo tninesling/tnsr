@@ -42,7 +42,22 @@ fn packed_state_counts_parameter_tails_and_muon_workspace() -> Result<()> {
     let packed = estimate(&[], true)?;
     assert_eq!(packed.moments_bytes, 2 * (65 + 2 + 1 + 1) * 8);
     assert_eq!(packed.scratch_bytes, 2 * 258 * 8);
+    let fused = |ids: &[usize]| {
+        TrainingFootprint::estimate_with_storage(
+            &graph,
+            vec![(matrix.clone(), 0), (bias.clone(), 0)],
+            &groups,
+            ids,
+            MomentStorage::FusedPacked,
+        )
+    };
+    let compact = fused(&[])?;
+    assert_eq!(compact.moments_bytes, packed.moments_bytes);
+    assert_eq!(compact.scratch_bytes, 16);
     let mixed = estimate(&[matrix.id()], true)?;
+    let hybrid = fused(&[matrix.id()])?;
+    assert_eq!(hybrid.moments_bytes, mixed.moments_bytes);
+    assert_eq!(hybrid.scratch_bytes, (258 + 1 + 258 + 4) * 8);
     assert_eq!(mixed.moments_bytes, (65 + 2 + 2 * (1 + 1)) * 8);
     assert_eq!(mixed.scratch_bytes, (258 + 3 + 258 + 4) * 8);
     assert_eq!(

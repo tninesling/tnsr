@@ -103,3 +103,46 @@ fn quantized_codec_device_parity() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn fused_packed_adamw_assembles_offline() -> Result<()> {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let mut tiles = TileGraph::from_graph(&TensorGraph::<f32>::new());
+    for len in [1, 256, 521, 768 * 2048] {
+        let ir = ir::fused_adamw(len)?;
+        ir.validate_layouts()?;
+        tiles.region_kernels.push(TileRegionKernel {
+            region_id: tiles.region_kernels.len(),
+            ir,
+        });
+    }
+    tiles.optimize_indices()?;
+    let mut target = PtxTarget::sm80();
+    target.compute_capability = (8, 9);
+    let ptx = PtxGraph::from(tiles).with_target(target).to_ptx();
+    for op in [
+        "ld.global.s8",
+        "ld.global.u8",
+        "st.global.u8",
+        "div.rn.f32",
+        "sqrt.rn.f32",
+        "mul.rn.f32",
+        "shfl.sync.bfly",
+        "cvt.rni.s32.f32",
+    ] {
+        assert!(ptx.contains(op), "missing {op}");
+    }
+    assert!(!ptx.contains("div.approx"));
+    if let Some(bin) = std::env::var_os("TNSR_PTXAS") {
+        let mut child = Command::new(bin)
+            .args(["-arch=sm_89", "-v", "-o", "/dev/null", "-"])
+            .stdin(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(ptx.as_bytes())?;
+        assert!(child.wait()?.success());
+    }
+    Ok(())
+}

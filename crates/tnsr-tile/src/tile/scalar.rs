@@ -162,7 +162,7 @@ impl ScalarBuilder {
             .push(super::Stmt::RoundScalar { dest, src, mode });
         dest
     }
-    // These two operations share Tile statements with the register builder
+    // These operations share Tile statements with the register builder
     // and require a declared destination, unlike SetScalar.
     fn register(&mut self) -> TileVar {
         let var = self.var();
@@ -175,6 +175,12 @@ impl ScalarBuilder {
             cols: 1,
         });
         var
+    }
+
+    pub fn sqrt(&mut self, src: TileVar) -> TileVar {
+        let dest = self.register();
+        self.stmts.push(super::Stmt::Sqrt { dest, src });
+        dest
     }
 
     pub fn gt(&mut self, a: TileVar, b: TileVar) -> TileVar {

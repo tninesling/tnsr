@@ -24,11 +24,41 @@ pub struct MomentCodec {
 pub struct PackedMoment {
     len: usize,
     kind: MomentKind,
-    words: CudaSlice<u32>,
-    scales: CudaSlice<f32>,
+    pub(super) words: CudaSlice<u32>,
+    pub(super) scales: CudaSlice<f32>,
 }
 
 impl PackedMoment {
+    pub(super) fn alloc(
+        stream: &Arc<CudaStream>,
+        len: usize,
+        kind: MomentKind,
+    ) -> Result<PackedMoment> {
+        Ok(PackedMoment {
+            len,
+            kind,
+            words: stream.alloc_zeros(len.div_ceil(4))?,
+            scales: stream.alloc_zeros(len.div_ceil(BLOCK_SIZE))?,
+        })
+    }
+    pub(super) fn upload(
+        stream: &Arc<CudaStream>,
+        len: usize,
+        kind: MomentKind,
+        source: &QuantizedMoment,
+    ) -> Result<PackedMoment> {
+        ensure!(
+            source.element_count() == len && source.kind() == kind,
+            "incompatible packed checkpoint"
+        );
+        Ok(PackedMoment {
+            len,
+            kind,
+            words: stream.memcpy_stod(source.words())?,
+            scales: stream.memcpy_stod(source.scales())?,
+        })
+    }
+
     pub fn storage_bytes(&self) -> usize {
         (self.words.len() + self.scales.len()) * 4
     }
@@ -106,24 +136,10 @@ impl MomentCodec {
     }
 
     pub fn alloc(&self) -> Result<PackedMoment> {
-        Ok(PackedMoment {
-            len: self.len,
-            kind: self.kind,
-            words: self.stream.alloc_zeros(self.len.div_ceil(4))?,
-            scales: self.stream.alloc_zeros(self.len.div_ceil(BLOCK_SIZE))?,
-        })
+        PackedMoment::alloc(&self.stream, self.len, self.kind)
     }
     pub fn upload(&self, source: &QuantizedMoment) -> Result<PackedMoment> {
-        ensure!(
-            source.element_count() == self.len && source.kind() == self.kind,
-            "incompatible packed checkpoint"
-        );
-        Ok(PackedMoment {
-            len: self.len,
-            kind: self.kind,
-            words: self.stream.memcpy_stod(source.words())?,
-            scales: self.stream.memcpy_stod(source.scales())?,
-        })
+        PackedMoment::upload(&self.stream, self.len, self.kind, source)
     }
     fn validate(&self, packed: &PackedMoment, len: usize, stream: &Arc<CudaStream>) -> Result<()> {
         ensure!(

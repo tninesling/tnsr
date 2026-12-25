@@ -22,7 +22,39 @@ pub struct ResidentLayout {
     pub health_len: usize,
 }
 
+/// Select resident optimizer storage and update arithmetic explicitly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MomentStorage {
+    Dense,
+    Packed,
+    /// Keep the same packed checkpoint format, use fused RN AdamW updates.
+    FusedPacked,
+}
+
 impl ResidentLayout {
+    /// FP32 moment and variance elements per buffer. Both the committed
+    /// and staging allocations must be nonempty on CUDA. Fused AdamW needs
+    /// no expanded state. Muon still decodes one velocity matrix at a time.
+    pub fn moment_lengths(&self, variance_len: usize, storage: MomentStorage) -> (usize, usize) {
+        match storage {
+            MomentStorage::Dense => (self.padded_len, variance_len.max(1)),
+            MomentStorage::Packed | MomentStorage::FusedPacked => {
+                let mut sizes = (1, 1);
+                for slot in &self.parameters {
+                    let adam = slot.range.start < variance_len;
+                    if adam && storage == MomentStorage::FusedPacked {
+                        continue;
+                    }
+                    sizes.0 = sizes.0.max(slot.range.len());
+                    if adam {
+                        sizes.1 = sizes.1.max(slot.range.len());
+                    }
+                }
+                sizes
+            }
+        }
+    }
+
     /// Check identities, groups, shapes and combined lengths before opening a device.
     pub fn new(
         parameters: Vec<(Parameter<f32>, usize)>,

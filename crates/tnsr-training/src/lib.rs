@@ -15,5 +15,5 @@ pub use buckets::{BucketBatch, SequenceBuckets};
 pub use mixed::{MixedInfo, MixedOptions, MixedTransfers, TrainingPatterns};
 pub use muon::MuonConfig;
 pub use optimizer::{Adam, AdamW8bit, SGD};
-pub use resident::{AdamGroup, AdamMoments, ResidentStep};
+pub use resident::{AdamGroup, AdamMoments, MomentStorage, ResidentStep};
 pub use session::{CheckpointPolicy, TokenCosineSchedule, TrainingProgress, TrainingSession};

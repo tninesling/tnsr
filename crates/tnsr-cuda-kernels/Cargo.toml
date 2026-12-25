@@ -9,4 +9,5 @@ tnsr-tile = { path = "../tnsr-tile", default-features = false, features = ["cuda
 anyhow = "1"
 
 [dev-dependencies]
+tnsr-training = { path = "../tnsr-training" }
 half = "2.4"

@@ -18,6 +18,8 @@ mod mma;
 pub mod norm;
 pub mod optimizer;
 pub mod quantization;
+#[cfg(test)]
+mod test_warp;
 
 /// The tile expression language uses signed 64-bit element offsets.
 fn extent(dims: &[usize]) -> anyhow::Result<usize> {

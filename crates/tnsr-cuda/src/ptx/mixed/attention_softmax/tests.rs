@@ -1,7 +1,7 @@
 use super::*;
 use crate::tensor::{Parameter, TensorExpr};
 
-fn fixture(
+pub(super) fn fixture(
     sequence: usize,
     width: usize,
     bf16: bool,

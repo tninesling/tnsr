@@ -1,5 +1,5 @@
-//! Emit one block per complete row. Reductions never share storage and all
-//! lanes participate in every tree, including the final broadcast.
+//! Emit one block per complete row. All lanes participate in each tree.
+//! Reusing shared scratch requires a uniform barrier after every broadcast.
 use super::{RowLayout, RowOp, RowStage, schedule};
 use crate::tensor::{BinaryOp, ReduceOp};
 use crate::tile::{
@@ -47,9 +47,16 @@ fn binary(op: BinaryOp, policy: Precision) -> ScalarBinaryOp {
     ScalarBinaryOp::Arithmetic(op)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Accumulation {
+    Ordered,
+    Streamed,
+}
+
 struct Emitter<'a> {
     kernel: &'a RowKernel<'a>,
     tree: RowTree,
+    mode: Accumulation,
     builder: ScalarBuilder,
     scratch: Vec<TileVar>,
     checkpoint: Option<TileVar>,
@@ -58,7 +65,26 @@ struct Emitter<'a> {
 }
 
 impl RowKernel<'_> {
+    /// Round lane additions explicitly, with independent storage per reduction.
     pub fn lower(&self) -> Result<TileIR> {
+        self.lower_with(Accumulation::Ordered, &vec![DType::F32; self.outputs.len()])
+    }
+
+    /// Fold columns into lane accumulators as they are produced. The caller
+    /// must allow ordinary arithmetic (including contraction) for the sums.
+    /// The shared tree is reused across reductions. Only output stores narrow.
+    pub fn lower_streamed(&self, output_types: &[DType]) -> Result<TileIR> {
+        self.lower_with(Accumulation::Streamed, output_types)
+    }
+
+    fn lower_with(&self, mode: Accumulation, output_types: &[DType]) -> Result<TileIR> {
+        ensure!(
+            output_types.len() == self.outputs.len()
+                && output_types
+                    .iter()
+                    .all(|t| matches!(t, DType::F32 | DType::BF16)),
+            "expected one F32 or BF16 storage type per row output"
+        );
         let tree = RowTree::new(self.lanes)?;
         ensure!(
             self.width > 0 && self.width.is_multiple_of(self.lanes) && self.width <= (1 << 24),
@@ -83,14 +109,14 @@ impl RowKernel<'_> {
                 (RowOp::Alias(_), _) => anyhow::bail!("row aliases cannot change rounding policy"),
                 (_, Precision::Checkpoint) => needs_checkpoint = true,
                 (RowOp::Binary(..), Precision::Rounded | Precision::Inline)
-                | (RowOp::Unary(..), Precision::Inline) => (),
+                | (RowOp::Unary(..) | RowOp::Constant(_), Precision::Inline) => (),
                 _ => anyhow::bail!("invalid precision policy for row operation {i}"),
             }
         }
         for &(_, id, layout) in self.outputs {
             ensure!(
-                layout != RowLayout::Column,
-                "column outputs require a separate reduction"
+                matches!(layout, RowLayout::Row | RowLayout::Matrix),
+                "row outputs must be full matrices or row scalars"
             );
             ensure!(
                 layout != RowLayout::Row || !stages.iter().any(|s| s.varying.contains(&id)),
@@ -98,16 +124,19 @@ impl RowKernel<'_> {
             );
         }
         let mut builder = ScalarBuilder::default();
-        let scratch: Vec<_> = stages
-            .iter()
-            .filter_map(|s| s.reduction.map(|_| tree.scratch(&mut builder)))
-            .collect();
+        let reductions = stages.len() - 1;
+        let buffers = match mode {
+            Accumulation::Ordered => reductions,
+            Accumulation::Streamed => reductions.min(1),
+        };
+        let scratch: Vec<_> = (0..buffers).map(|_| tree.scratch(&mut builder)).collect();
         let checkpoint = needs_checkpoint.then(|| tree.scratch(&mut builder));
         let shared_mem_bytes =
             (scratch.len() + usize::from(checkpoint.is_some())) * tree.scratch_bytes();
         let mut emitter = Emitter {
             kernel: self,
             tree,
+            mode,
             builder,
             scratch,
             checkpoint,
@@ -127,11 +156,16 @@ impl RowKernel<'_> {
                 dtype,
                 is_input: true,
             })
-            .chain(self.outputs.iter().map(|&(name, _, _)| KernelParam {
-                name: name.into(),
-                dtype: DType::F32,
-                is_input: false,
-            }))
+            .chain(
+                self.outputs
+                    .iter()
+                    .zip(output_types)
+                    .map(|(&(name, _, _), &dtype)| KernelParam {
+                        name: name.into(),
+                        dtype,
+                        is_input: false,
+                    }),
+            )
             .collect();
         let ir = TileIR {
             kernel_name: self.name.into(),
@@ -209,13 +243,23 @@ impl Emitter<'_> {
             .or_insert_with(|| self.builder.value(ScalarExpr::Constant(f)))
     }
 
-    fn index(&self, layout: RowLayout, k: usize) -> Expr {
-        let col = Expr::ThreadIdx(Dim::X) + Expr::Const((k * self.kernel.lanes) as i64);
+    fn index(&self, layout: RowLayout, k: usize, share_column: bool) -> Expr {
+        let lane = Expr::ThreadIdx(Dim::X);
+        let offset = Expr::Const((k * self.kernel.lanes) as i64);
         let row = Expr::BlockIdx(Dim::X);
+        // Stream contiguous lanes from a common base unless the same column
+        // expression can be shared across distinct row maps.
+        if layout == RowLayout::Matrix && self.mode == Accumulation::Streamed && !share_column {
+            return row * self.kernel.width + lane + offset;
+        }
+        let col = lane + offset;
         match layout {
             RowLayout::Row => row,
             RowLayout::Column => col,
             RowLayout::Matrix => row * self.kernel.width + col,
+            RowLayout::PeriodicRows(period) => {
+                Expr::Mod(Box::new(row), period) * self.kernel.width + col
+            }
         }
     }
 
@@ -245,7 +289,7 @@ impl Emitter<'_> {
         Ok(())
     }
 
-    fn emit(&mut self, i: usize, k: usize) -> Result<()> {
+    fn emit(&mut self, i: usize, k: usize, share_column: bool) -> Result<()> {
         let policy = self.kernel.precision[i];
         let expr = match self.kernel.ops[i] {
             RowOp::Input { slot, layout } => {
@@ -254,11 +298,13 @@ impl Emitter<'_> {
                     matches!(dtype, DType::F32 | DType::BF16),
                     "unsupported row input storage"
                 );
-                let v = self
-                    .builder
-                    .load(ScalarMemory::Global(name.into()), self.index(layout, k));
+                let v = self.builder.load(
+                    ScalarMemory::Global(name.into()),
+                    self.index(layout, k, share_column),
+                );
                 return self.save(i, v);
             }
+            RowOp::Constant(f) if policy == Precision::Inline => ScalarExpr::Constant(f),
             RowOp::Constant(f) => {
                 let v = self.literal(f);
                 return self.save(i, v);
@@ -280,9 +326,31 @@ impl Emitter<'_> {
 
     fn stage(&mut self, index: usize, stage: &RowStage) -> Result<()> {
         for &i in &stage.uniform {
-            self.emit(i, 0)?;
+            self.emit(i, 0, false)?;
         }
         let count = self.kernel.width / self.kernel.lanes;
+        let reduction = match stage.reduction {
+            Some(id) => {
+                let RowOp::Reduce(kind, src) = self.kernel.ops[id] else {
+                    anyhow::bail!("invalid row collective")
+                };
+                Some((id, kind, src))
+            }
+            None => None,
+        };
+        let partial = match reduction {
+            Some((_, ReduceOp::Max, src)) => Some((
+                src,
+                ScalarBinaryOp::Max,
+                self.builder.value(ScalarExpr::Constant(f32::NEG_INFINITY)),
+            )),
+            Some((_, _, src)) if self.mode == Accumulation::Streamed => Some((
+                src,
+                ScalarBinaryOp::Arithmetic(BinaryOp::Add),
+                self.builder.value(ScalarExpr::Constant(0.0)),
+            )),
+            _ => None,
+        };
         let mut stores = Vec::new();
         if stage.reduction.is_none() {
             for &(name, id, layout) in self.kernel.outputs {
@@ -292,28 +360,52 @@ impl Emitter<'_> {
             }
             stores.sort_by_key(|s| s.0);
         }
+        let share_column = stage.varying.iter().any(|&i| {
+            matches!(
+                self.kernel.ops[i],
+                RowOp::Input {
+                    layout: RowLayout::PeriodicRows(_) | RowLayout::Column,
+                    ..
+                }
+            )
+        });
         for k in 0..count {
             for &i in &stage.varying {
-                self.emit(i, k)?;
+                self.emit(i, k, share_column)?;
+            }
+            if let Some((src, op, acc)) = partial {
+                self.builder
+                    .set(acc, ScalarExpr::binary(op, acc, self.register(src, k)?));
             }
             for &(id, name) in &stores {
                 self.builder.store(
                     ScalarMemory::Global(name.into()),
-                    self.index(RowLayout::Matrix, k),
+                    self.index(RowLayout::Matrix, k, false),
                     self.register(id, k)?,
                 );
             }
         }
-        if let Some(id) = stage.reduction {
-            let RowOp::Reduce(op, src) = self.kernel.ops[id] else {
-                anyhow::bail!("invalid row collective")
+        if let Some((id, op, src)) = reduction {
+            let mut v = if let Some((_, _, acc)) = partial {
+                let tree_op = if op == ReduceOp::Mean {
+                    ReduceOp::Sum
+                } else {
+                    op
+                };
+                let slot = if self.mode == Accumulation::Streamed {
+                    0
+                } else {
+                    index
+                };
+                self.tree
+                    .reduce_partial(&mut self.builder, self.scratch[slot], acc, tree_op)?
+            } else {
+                let inputs = (0..count)
+                    .map(|k| self.register(src, k))
+                    .collect::<Result<Vec<_>>>()?;
+                self.tree
+                    .sum(&mut self.builder, self.scratch[index], &inputs)?
             };
-            let inputs = (0..count)
-                .map(|k| self.register(src, k))
-                .collect::<Result<Vec<_>>>()?;
-            let mut v = self
-                .tree
-                .sum(&mut self.builder, self.scratch[index], &inputs)?;
             if op == ReduceOp::Mean {
                 let divisor = self.literal(self.kernel.width as f32);
                 v = self.builder.value(ScalarExpr::binary(

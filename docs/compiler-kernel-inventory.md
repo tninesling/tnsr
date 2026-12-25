@@ -10,7 +10,8 @@ backward schedules because a cheaper forward pass can make backward costlier.
 | SwiGLU | [Fixed FP32 schedule](../crates/tnsr-tile/src/tile/swiglu.rs) and [mixed CUDA matcher](../crates/tnsr-cuda/src/ptx/mixed/swiglu_pair.rs) | [Pointwise regions](../crates/tnsr-tile/src/tile/region.rs) and [fusion scoring](../crates/tnsr-compiler/src/fusion_cost.rs) | Primitive autodiff operand order, masks and escaping outputs. Mixed training also needs BF16 rounding boundaries and replay lifetimes. |
 | LayerNorm | [Paired rows](../crates/tnsr-cuda/src/ptx/mixed/layer_norm_pair.rs) | [Row scheduling](../crates/tnsr-compiler/src/row.rs) and [ordered reduction trees](../crates/tnsr-tile/src/tile/row_tree.rs) | Reduction order and access to normalized values for parameter gradients. |
 | Adam and Muon | [Update and health kernels](../crates/tnsr-cuda-kernels/src/optimizer.rs) and [Muon stages](../crates/tnsr-cuda-kernels/src/optimizer/muon.rs) | Multiple pointwise outputs and reductions | Clipping and the health check before publishing any weights or moments. Matrix products remain separate. |
-| Softmax and indexed loss | [Attention normalization](../crates/tnsr-cuda/src/ptx/mixed/attention_softmax.rs) and [loss rows](../crates/tnsr-cuda/src/ptx/graph/indexed_loss.rs) | [Online normalization recognition](../crates/tnsr-compiler/src/plan/online.rs) | Masks, valid indices, nonfinite behavior and the selected reduction policy. |
+| Block softmax | [Forward](../crates/tnsr-cuda/src/ptx/mixed/attention_softmax.rs) and [compact backward](../crates/tnsr-cuda/src/ptx/mixed/attention_softmax_backward.rs) | [Graph extraction](../crates/tnsr-compiler/src/row/extract.rs) and [row lowering](../crates/tnsr-compiler/src/row/lower.rs) | Mask indexing, BF16 storage, nonfinite behavior and the original max and sum trees. |
+| Indexed loss | [Loss rows](../crates/tnsr-cuda/src/ptx/graph/indexed_loss.rs) | [Online normalization recognition](../crates/tnsr-compiler/src/plan/online.rs) | Target indices, numerical policy and reduction order. |
 | GEMM | [NT128 with bias](../crates/tnsr-cuda/src/ptx/mixed/nt128_bias.rs) | [Matrix regions](../crates/tnsr-tile/src/tile/matmul_region.rs) and [schedules](../crates/tnsr-tile/src/tile/matmul_schedule.rs) | Layout, alignment, accumulator precision and device resource limits. |
 | Streaming attention | [Windowed training pairs](../crates/tnsr-cuda-kernels/src/attention.rs) and [decoder scans](../crates/tnsr-cuda-kernels/src/decoder.rs) | [Normalized scan lowering](../crates/tnsr-tile/src/tile/normalized_schedule.rs) | Causal ranges, running statistics, synchronization and both gradient paths. |
 
@@ -148,3 +149,38 @@ each of widths 512 and 1024, it checks forward and four backward variants
 covering F32/BF16 incoming storage and both legal contraction policies.
 Offline equivalence leaves GPU execution, measured latency and end-to-end
 training performance to be checked on hardware.
+
+## Attention softmax through graph extraction
+
+The opt-in block kernels cover rows of 512 columns and 128 lanes. Their
+existing matchers still check shape, dtype, scale, causal mask and uses of
+interior values. [RowProgram::extract](../crates/tnsr-compiler/src/row/extract.rs)
+walks backward from the matched output to the validated buffers and scale
+literal. It preserves operand order, shares repeated computations and
+rejects unsupported operations. No softmax formula lives in the scheduler.
+
+| Pass | Compiler schedule | Storage contract |
+| --- | --- | --- |
+| Forward | Scale the scores and apply the mask, reduce max, exponentiate shifted scores, reduce sum, then divide | Load BF16 scores and a repeating FP32 mask. Store the same FP32 result as both FP32 and BF16. |
+| Compact backward | Sum the products of probability and incoming gradient, then center, multiply and scale | Load FP32 probabilities and BF16 gradients. Round to BF16 on the final store. |
+
+The [streamed reduction mode](../crates/tnsr-compiler/src/row/lower.rs)
+accumulates four values per lane in ascending order. Maximum starts at
+negative infinity and sum starts at zero. All lanes finish the broadcast
+before the next reduction overwrites the 512-byte shared buffer. Forward
+uses 18 barriers and backward uses nine. LayerNorm keeps its independent
+scratch buffers and explicit rounding. Dispatch defaults, warp kernels,
+streaming attention and indexed loss remain unchanged.
+
+These exact host filters exercise emitted instructions and compare raw
+and index-optimized PTX against the two original block kernels at
+`10c9a1c`. Each of the four sm80 files matched byte for byte during
+integration. These checks do not measure GPU throughput.
+
+```sh
+cargo test --locked -p tnsr-compiler -p tnsr-tile --lib -- row
+cargo test --locked -p tnsr-cuda --features cuda,decoder-test-support --lib -- \
+  softmax_pre_refactor_ptx \
+  emitted_row_ir_preserves_full_tree_and_nonfinite_ieee_arithmetic \
+  backward_emitted_ir_zero_nonfinite_rows_and_bf16_rounding
+```

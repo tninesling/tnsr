@@ -16,15 +16,16 @@ use crate::tile::{
 use petgraph::Direction;
 use std::collections::HashSet;
 use tnsr_compiler::row::{
-    Precision, RowKernel,
+    RowKernel,
     RowLayout::{Matrix, PeriodicRows},
-    RowOp,
+    RowProgram,
 };
 
 const COLUMNS: usize = 512;
 const THREADS: usize = 128;
 
 pub(super) struct AttentionSoftmax {
+    program: RowProgram,
     pub output: NodeIndex,
     pub narrowed: NodeIndex,
     pub qk: NodeIndex,
@@ -34,12 +35,16 @@ pub(super) struct AttentionSoftmax {
     pub shape: Vec<usize>,
     pub members: HashSet<NodeIndex>,
 }
-fn binary<G>(g: &TensorGraph<f32, G>, n: NodeIndex, op: BinaryOp) -> Option<[NodeIndex; 2]> {
+pub(super) fn binary<G>(
+    g: &TensorGraph<f32, G>,
+    n: NodeIndex,
+    op: BinaryOp,
+) -> Option<[NodeIndex; 2]> {
     matches!(g[n], TensorGraphNode::Binary {op: x, ..} if x == op)
         .then(|| g.inputs(n).try_into().ok())
         .flatten()
 }
-fn single<G>(g: &TensorGraph<f32, G>, n: NodeIndex) -> Option<NodeIndex> {
+pub(super) fn single<G>(g: &TensorGraph<f32, G>, n: NodeIndex) -> Option<NodeIndex> {
     let [input] = g.inputs(n).try_into().ok()?;
     Some(input)
 }
@@ -56,11 +61,10 @@ fn scalar_source<G>(
     g: &TensorGraph<f32, G>,
     mut n: NodeIndex,
     shape: &[usize],
-) -> Option<(NodeIndex, HashSet<NodeIndex>)> {
+) -> Option<NodeIndex> {
     if g[n].shape() != shape {
         return None;
     }
-    let mut members = HashSet::new();
     loop {
         match &g[n] {
             TensorGraphNode::BroadcastAxis {
@@ -80,7 +84,6 @@ fn scalar_source<G>(
                 {
                     return None;
                 }
-                members.insert(n);
                 n = input;
             }
             TensorGraphNode::Reshape { shape: output } if output == &[1, 1, 1, 1] => {
@@ -88,12 +91,26 @@ fn scalar_source<G>(
                 if !g[input].shape().is_empty() {
                     return None;
                 }
-                members.insert(n);
-                return Some((input, members));
+                return Some(input);
             }
             _ => return None,
         }
     }
+}
+
+pub(super) fn attention_scale<G>(
+    g: &TensorGraph<f32, G>,
+    n: NodeIndex,
+    shape: &[usize],
+) -> Option<f32> {
+    let source = scalar_source(g, n, shape)?;
+    let TensorGraphNode::Constant { data, .. } = &g[source] else {
+        return None;
+    };
+    let &[scale] = data.as_slice() else {
+        return None;
+    };
+    (scale.to_bits() == 0.125f32.to_bits()).then_some(scale)
 }
 
 fn mask_source<G>(
@@ -150,7 +167,7 @@ fn causal_mask<G>(g: &TensorGraph<f32, G>, mask: NodeIndex, columns: usize) -> O
         .then_some(()),
         TensorGraphNode::Mask { .. } => {
             let [values, condition] = g.inputs(mask).try_into().ok()?;
-            let (value, _) = scalar_source(g, values, &square)?;
+            let value = scalar_source(g, values, &square)?;
             if !matches!(&g[value], TensorGraphNode::Constant { data, .. } if data.as_slice() == [f32::NEG_INFINITY])
                 || !matches!(&g[condition], TensorGraphNode::Gt { shape } if shape == &square)
             {
@@ -202,7 +219,7 @@ fn attention_window<G>(
     }
     causal_mask(g, causal, columns)?;
     let [values, condition] = g.inputs(lower).try_into().ok()?;
-    let (value, _) = scalar_source(g, values, &square)?;
+    let value = scalar_source(g, values, &square)?;
     if !matches!(&g[value], TensorGraphNode::Constant { data, .. } if data.as_slice() == [f32::NEG_INFINITY])
         || !matches!(&g[condition], TensorGraphNode::Gt { shape } if shape == &square)
     {
@@ -318,18 +335,7 @@ fn recognize_one<G>(
     // Scale views remain ordinary graph values: compact backward legitimately
     // consumes the same broadcast coefficient. Validate their access semantics
     // but do not elide them or require their downstream fanout to be closed.
-    let (scale_node, _scalar_members) = scalar_source(g, scale_broadcast, &shape)?;
-    let TensorGraphNode::Constant {
-        data,
-        shape: scalar_shape,
-    } = &g[scale_node]
-    else {
-        return None;
-    };
-    if !scalar_shape.is_empty() || data.len() != 1 || data[0].to_bits() != 0.125_f32.to_bits() {
-        return None;
-    }
-    let scale = data[0];
+    let scale = attention_scale(g, scale_broadcast, &shape)?;
     // A shared mask is immutable within this pass. Check its extent on every use.
     if g[mask].shape() != &[1, 1, columns, columns] {
         return None;
@@ -424,7 +430,15 @@ fn recognize_one<G>(
             return None;
         }
     }
+    let program = RowProgram::extract(
+        g,
+        output,
+        &[(promotion, Matrix), (mask_broadcast, PeriodicRows(columns))],
+        &[(scale_broadcast, scale)],
+    )
+    .ok()?;
     Some(AttentionSoftmax {
+        program,
         output,
         narrowed,
         qk,
@@ -437,38 +451,30 @@ fn recognize_one<G>(
 }
 
 /// Both stores consume the same FP32 probability. Only the second store rounds.
-pub(super) fn row_ir(scale: f32) -> Result<TileIR> {
-    const SCALE: usize = 2;
-    let ops = [
-        RowOp::Input {
-            slot: 0,
-            layout: Matrix,
-        },
-        RowOp::Input {
-            slot: 1,
-            layout: PeriodicRows(COLUMNS),
-        },
-        RowOp::Constant(scale),
-        RowOp::Binary(BinaryOp::Mul, 0, SCALE),
-        RowOp::Binary(BinaryOp::Add, 3, 1),
-        RowOp::Reduce(ReduceOp::Max, 4),
-        RowOp::Binary(BinaryOp::Sub, 4, 5),
-        RowOp::Unary(UnaryOp::Exp, 6),
-        RowOp::Reduce(ReduceOp::Sum, 7),
-        RowOp::Binary(BinaryOp::Div, 7, 8),
-    ];
-    let mut precision = [Precision::Ordinary; 10];
-    precision[SCALE] = Precision::Inline;
+fn lower(program: &RowProgram) -> Result<TileIR> {
     RowKernel {
         name: "attention_softmax_512",
         width: COLUMNS,
         lanes: THREADS,
-        ops: &ops,
-        precision: &precision,
+        ops: &program.ops,
+        precision: &program.precision,
         inputs: &[("qk", DType::BF16), ("mask", DType::F32)],
-        outputs: &[("probability", 9, Matrix), ("narrowed", 9, Matrix)],
+        outputs: &[
+            ("probability", program.output, Matrix),
+            ("narrowed", program.output, Matrix),
+        ],
     }
     .lower_streamed(&[DType::F32, DType::BF16])
+}
+
+#[cfg(test)]
+pub(super) fn row_ir(scale: f32) -> Result<TileIR> {
+    let (graph, _, _) = tests::fixture(COLUMNS, 64, true, true);
+    let region = recognize(&graph)
+        .into_iter()
+        .find(|r| r.scale.to_bits() == scale.to_bits())
+        .context("expected matched attention graph")?;
+    lower(&region.program)
 }
 
 impl MixedExecutor {
@@ -503,7 +509,7 @@ impl MixedExecutor {
         let mut tiles = TileGraph::from_graph(&TensorGraph::<f32>::new());
         tiles.region_kernels = vec![crate::tile::graph::TileRegionKernel {
             region_id: 0,
-            ir: row_ir(region.scale)?,
+            ir: lower(&region.program)?,
         }];
         tiles.optimize_indices()?;
         let graph =

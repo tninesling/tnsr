@@ -5,6 +5,7 @@
 //! contract each product/accumulate to FFMA. A baseline planner that materializes
 //! products first has different f32 rounding; the established full-model gates
 //! still apply. No mask, zero-probability, or nonfinite shortcut is introduced.
+use super::attention_softmax::{attention_scale, binary, single};
 use super::*;
 use crate::tensor::{BinaryOp, ReduceOp};
 use crate::tile::TileIR;
@@ -14,12 +15,13 @@ use crate::tile::{
 };
 use petgraph::Direction;
 use std::collections::HashSet;
-use tnsr_compiler::row::{Precision, RowKernel, RowLayout::Matrix, RowOp};
+use tnsr_compiler::row::{RowKernel, RowLayout::Matrix, RowProgram};
 
 const COLUMNS: usize = 512;
 const THREADS: usize = 128;
 
 pub(super) struct AttentionSoftmaxBackward {
+    program: RowProgram,
     /// Emit at the original last F32 node, before the skipped BF16 cast.
     pub output: NodeIndex,
     pub narrowed: NodeIndex,
@@ -27,15 +29,6 @@ pub(super) struct AttentionSoftmaxBackward {
     pub incoming: NodeIndex,
     pub shape: Vec<usize>,
     pub members: HashSet<NodeIndex>,
-}
-fn single<G>(g: &TensorGraph<f32, G>, n: NodeIndex) -> Option<NodeIndex> {
-    let [input] = g.inputs(n).try_into().ok()?;
-    Some(input)
-}
-fn binary<G>(g: &TensorGraph<f32, G>, n: NodeIndex, op: BinaryOp) -> Option<[NodeIndex; 2]> {
-    matches!(g[n],TensorGraphNode::Binary {op:x,..} if x==op)
-        .then(|| g.inputs(n).try_into().ok())
-        .flatten()
 }
 fn identity_casts<G>(
     g: &TensorGraph<f32, G>,
@@ -58,49 +51,6 @@ fn identity_casts<G>(
     }
     Some(n)
 }
-fn scale_replication<G>(g: &TensorGraph<f32, G>, mut n: NodeIndex, shape: &[usize]) -> Option<()> {
-    if g[n].shape() != shape {
-        return None;
-    }
-    loop {
-        match &g[n] {
-            TensorGraphNode::BroadcastAxis {
-                axis,
-                shape: output,
-            } => {
-                let input = single(g, n)?;
-                let source = g[input].shape();
-                if *axis >= 4
-                    || source.len() != 4
-                    || source[*axis] != 1
-                    || output.len() != 4
-                    || source
-                        .iter()
-                        .enumerate()
-                        .any(|(i, &extent)| i != *axis && extent != output[i])
-                {
-                    return None;
-                }
-                n = input;
-            }
-            TensorGraphNode::Reshape { shape: output } if output == &[1, 1, 1, 1] => {
-                let TensorGraphNode::Constant {
-                    shape: source,
-                    data,
-                } = &g[single(g, n)?]
-                else {
-                    return None;
-                };
-                return (source.is_empty()
-                    && data.len() == 1
-                    && data[0].to_bits() == 0.125_f32.to_bits())
-                .then_some(());
-            }
-            _ => return None,
-        }
-    }
-}
-
 pub(super) fn recognize<G>(g: &TensorGraph<f32, G>) -> Vec<AttentionSoftmaxBackward> {
     recognize_for(g, false)
 }
@@ -156,7 +106,7 @@ fn recognize_one<G>(
     let mut members = HashSet::from([narrowed, output]);
     let scaled = identity_casts(g, output, &shape, &mut members)?;
     let [derivative, scale] = binary(g, scaled, BinaryOp::Mul)?;
-    scale_replication(g, scale, &shape)?;
+    let coefficient = attention_scale(g, scale, &shape)?;
     members.insert(scaled);
     let derivative = identity_casts(g, derivative, &shape, &mut members)?;
     let [probability, centered] = binary(g, derivative, BinaryOp::Mul)?;
@@ -235,7 +185,15 @@ fn recognize_one<G>(
             return None;
         }
     }
+    let program = RowProgram::extract(
+        g,
+        output,
+        &[(probability, Matrix), (incoming, Matrix)],
+        &[(scale, coefficient)],
+    )
+    .ok()?;
     Some(AttentionSoftmaxBackward {
+        program,
         output,
         narrowed,
         probability,
@@ -246,36 +204,27 @@ fn recognize_one<G>(
 }
 
 /// Keep the product and its row sum together in the compact softmax VJP.
-pub(super) fn row_ir() -> Result<TileIR> {
-    const SCALE: usize = 6;
-    let ops = [
-        RowOp::Input {
-            slot: 0,
-            layout: Matrix,
-        },
-        RowOp::Input {
-            slot: 1,
-            layout: Matrix,
-        },
-        RowOp::Binary(BinaryOp::Mul, 0, 1),
-        RowOp::Reduce(ReduceOp::Sum, 2),
-        RowOp::Binary(BinaryOp::Sub, 1, 3),
-        RowOp::Binary(BinaryOp::Mul, 0, 4),
-        RowOp::Constant(0.125),
-        RowOp::Binary(BinaryOp::Mul, 5, SCALE),
-    ];
-    let mut precision = [Precision::Ordinary; 8];
-    precision[SCALE] = Precision::Inline;
+fn lower(program: &RowProgram) -> Result<TileIR> {
     RowKernel {
         name: "attention_softmax_backward_512",
         width: COLUMNS,
         lanes: THREADS,
-        ops: &ops,
-        precision: &precision,
+        ops: &program.ops,
+        precision: &program.precision,
         inputs: &[("probability", DType::F32), ("incoming", DType::BF16)],
-        outputs: &[("narrowed", 7, Matrix)],
+        outputs: &[("narrowed", program.output, Matrix)],
     }
     .lower_streamed(&[DType::BF16])
+}
+
+#[cfg(test)]
+pub(super) fn row_ir() -> Result<TileIR> {
+    let (graph, _, _) = tests::fixture(COLUMNS, 1, 1, true);
+    let region = recognize(&graph)
+        .into_iter()
+        .next()
+        .context("expected matched compact gradient graph")?;
+    lower(&region.program)
 }
 
 impl MixedExecutor {
@@ -309,7 +258,7 @@ impl MixedExecutor {
         let mut tiles = TileGraph::from_graph(&TensorGraph::<f32>::new());
         tiles.region_kernels = vec![crate::tile::graph::TileRegionKernel {
             region_id: 0,
-            ir: row_ir()?,
+            ir: lower(&region.program)?,
         }];
         tiles.optimize_indices()?;
         let graph =

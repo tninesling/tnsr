@@ -2,6 +2,8 @@
 use crate::tensor::{BinaryOp, ReduceOp, UnaryOp};
 use anyhow::{Result, ensure};
 
+mod extract;
+pub use extract::RowProgram;
 mod lower;
 pub use lower::{Precision, RowKernel};
 
@@ -10,6 +12,8 @@ pub use lower::{Precision, RowKernel};
 pub enum RowLayout {
     /// One value per element.
     Matrix,
+    /// Input indexed by (row % period, column), shared by repeated groups of rows.
+    PeriodicRows(usize),
     /// One value per column shared across rows.
     Column,
     /// One value per row shared across columns.
@@ -74,15 +78,17 @@ pub fn schedule(ops: &[RowOp], outputs: &[usize]) -> Result<Vec<RowStage>> {
             continue;
         }
         varying[i] = match op {
-            RowOp::Input { layout, .. } => layout != RowLayout::Row,
+            RowOp::Input { layout, .. } => {
+                ensure!(
+                    layout != RowLayout::PeriodicRows(0),
+                    "row input period must be positive"
+                );
+                layout != RowLayout::Row
+            }
             RowOp::Constant(_) => false,
             RowOp::Alias(x) | RowOp::Unary(_, x) => varying[x],
             RowOp::Binary(_, x, y) => varying[x] || varying[y],
-            RowOp::Reduce(kind, _) => {
-                ensure!(
-                    matches!(kind, ReduceOp::Sum | ReduceOp::Mean),
-                    "unsupported row reduction {kind:?}"
-                );
+            RowOp::Reduce(ReduceOp::Sum | ReduceOp::Mean | ReduceOp::Max, _) => {
                 stage.reduction = Some(i);
                 stages.push(std::mem::take(&mut stage));
                 // A broadcast of this reduction remains uniform across columns.
@@ -181,7 +187,7 @@ mod tests {
                 RowStage::default(),
             ]
         );
-        assert!(schedule(&ops, &[5]).is_err());
+        assert_eq!(schedule(&ops, &[5])?[0].reduction, Some(5));
         assert!(schedule(&ops, &[6]).is_err());
         Ok(())
     }

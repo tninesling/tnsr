@@ -22,6 +22,7 @@ impl Plan {
         // Only admit rewrites whose emission order and forward/gradient split
         // are known during lowering. No subsequent multi-kernel replacement.
         let supported = MixedOptions {
+            native_fp8: options.native_fp8,
             streaming_attention_layers: options.streaming_attention_layers,
             swiglu_pair_fusion: options.swiglu_pair_fusion,
             direct_master_bindings: options.direct_master_bindings,

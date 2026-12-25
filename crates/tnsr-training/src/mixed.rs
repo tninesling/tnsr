@@ -14,6 +14,9 @@ pub struct TrainingPatterns {
 /// Opt-in mixed execution experiments. Existing constructors retain defaults.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MixedOptions {
+    /// Opt in to per-tensor dynamic E4M3 projections with E5M2 adjoints.
+    /// Unsupported shapes stay on the original path. Requires an SM89+ device.
+    pub native_fp8: bool,
     /// Require exactly this many streaming causal training pairs (zero disables).
     /// Changes BF16 rounding boundaries. Unsupported plans fail before execution
     /// instead of silently allocating dense attention. Requires resident execution.
@@ -92,8 +95,21 @@ pub struct MixedOptions {
     pub incremental_allocation_reuse: bool,
 }
 
+/// Counts of installed native FP8 work per complete graph execution.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Fp8Info {
+    pub forward: usize,
+    pub input_gradient: usize,
+    pub weight_gradient: usize,
+    pub packs: usize,
+    pub reused_packs: usize,
+    pub calibrations: usize,
+    pub reused_scales: usize,
+}
+
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct MixedInfo {
+    pub fp8: Fp8Info,
     pub streaming_attention_pairs: usize,
     pub streaming_attention_workspace_bytes: usize,
     /// Actually installed complete three-kernel numerical-screen pairs.

@@ -43,6 +43,21 @@ pub fn fake_quantize(shape: &[usize], config: Fp8Config) -> Result<TileIR> {
 /// One lane owns four bytes, including all padding in the final word.
 /// A runtime scale allows the same kernel to pack recalibrated activations.
 pub fn pack(len: usize, format: Fp8Format) -> Result<TileIR> {
+    pack_mapped(len, format, DType::F32, |i| Ok(i.clone()))
+}
+
+/// Map each live logical lane before loading. Partial-word guards apply to
+/// the logical index, so padding never touches the physical source.
+pub(crate) fn pack_mapped(
+    len: usize,
+    format: Fp8Format,
+    dtype: DType,
+    offset: impl Fn(&Expr) -> Result<Expr>,
+) -> Result<TileIR> {
+    anyhow::ensure!(
+        matches!(dtype, DType::F32 | DType::BF16),
+        "invalid FP8 source storage"
+    );
     let len = crate::extent(&[len])?;
     let words = len.div_ceil(4);
     u32::try_from(words)?;
@@ -55,7 +70,7 @@ pub fn pack(len: usize, format: Fp8Format) -> Result<TileIR> {
         let index = word.clone() * 4_usize + Expr::Const(i64::try_from(i)?);
         let source = ScalarMemory::Global("input".into());
         let x = if i == 0 || len.is_multiple_of(4) {
-            b.load(source, index)
+            b.load(source, offset(&index)?)
         } else {
             let x = b.value(E::Constant(0.));
             b.when(
@@ -64,7 +79,7 @@ pub fn pack(len: usize, format: Fp8Format) -> Result<TileIR> {
                     rhs: Expr::Const(i64::try_from(len)?),
                 },
                 |b| {
-                    let incoming = b.load(source, index);
+                    let incoming = b.load(source, offset(&index)?);
                     b.set(x, incoming);
                     Ok(())
                 },
@@ -82,7 +97,7 @@ pub fn pack(len: usize, format: Fp8Format) -> Result<TileIR> {
     Ok(TileIR {
         kernel_name: "pack_fp8".into(),
         params: vec![
-            param("input", DType::F32, true),
+            param("input", dtype, true),
             param("scale", DType::F32, true),
             param("output", DType::U32, false),
         ],

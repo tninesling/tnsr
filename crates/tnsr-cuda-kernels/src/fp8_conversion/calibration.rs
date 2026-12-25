@@ -21,6 +21,16 @@ impl CalibrationPass {
     }
 
     pub fn ir(self) -> Result<TileIR> {
+        self.ir_with_input(DType::F32)
+    }
+
+    /// The first pass may read BF16 storage directly. All partial maxima
+    /// and the final scale are FP32 regardless of the input precision.
+    pub fn ir_with_input(self, dtype: DType) -> Result<TileIR> {
+        anyhow::ensure!(
+            matches!(dtype, DType::F32 | DType::BF16),
+            "invalid FP8 calibration storage"
+        );
         let len = crate::extent(&[self.input_len])?;
         i32::try_from(self.output_len())?;
         let mut b = ScalarBuilder::default();
@@ -78,7 +88,7 @@ impl CalibrationPass {
         Ok(TileIR {
             kernel_name: "fp8_amax".into(),
             params: vec![
-                param("input", DType::F32, true),
+                param("input", dtype, true),
                 param("output", DType::F32, false),
             ],
             body: Block { stmts: b.stmts },

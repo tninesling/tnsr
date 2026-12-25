@@ -40,6 +40,7 @@ impl MixedExecutor {
         let live: HashSet<_> = future
             .iter()
             .filter_map(|node| self.values.get(node).map(|v| v.binding.pointer))
+            .chain(self.fp8_saved.values().map(|b| b.pointer))
             .collect();
         for program in &mut self.programs {
             if let Some(p) = program.downcast_mut::<Program<F32>>() {
@@ -142,6 +143,11 @@ impl MixedExecutor {
                         .context("source slot missing")?,
                 ),
             );
+        }
+        for b in self.fp8_saved.values_mut() {
+            b.pointer = *remap
+                .get(&b.pointer)
+                .context("FP8 temporary lost during reuse")?;
         }
         for kernel in &mut self.kernels {
             for pointer in &mut kernel.pointers {

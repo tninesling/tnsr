@@ -19,6 +19,8 @@ mod attention_training_forward;
 mod attention_training_online;
 mod borrowed_gradient;
 mod direct;
+mod fp8;
+pub use fp8::estimate_fp8_training;
 mod metrics;
 mod validation;
 pub use metrics::ScalarHistory;
@@ -130,6 +132,9 @@ enum SourceStorage {
 }
 
 pub struct MixedExecutor {
+    // Temporary bindings live across lowering boundaries only. Reuse must
+    // treat these just like future consumers until the final scheduled read.
+    fp8_saved: HashMap<fp8::Key, Binding>,
     validation: Option<validation::Plan>,
     freshness: borrowed_gradient::Freshness,
     borrowed_prefixes: borrowed_gradient::PrefixCache,
@@ -364,7 +369,15 @@ impl MixedExecutor {
                     (forced == ForcedRejection::RegisterStatistics),
                 )
             });
+        let mut fp8 = fp8::Schedule::new(graph, options.native_fp8, validation.is_some())?;
+        if options.native_fp8 {
+            ensure!(
+                PtxTarget::from_context(stream.context())?.supports_fp8(),
+                "native FP8 training requires SM89 or newer"
+            );
+        }
         let mut result = Self {
+            fp8_saved: HashMap::new(),
             validation,
             freshness: borrowed_gradient::Freshness::default(),
             borrowed_prefixes: borrowed_gradient::PrefixCache::default(),
@@ -411,6 +424,7 @@ impl MixedExecutor {
             nt128_ldmatrix_pending: Vec::new(),
             nt128_ldmatrix_sources: Vec::new(),
             info: MixedInfo {
+                fp8: Default::default(),
                 streaming_attention_pairs: 0,
                 streaming_attention_workspace_bytes: 0,
                 online_attention_pair_numerical_screen_pairs: 0,
@@ -800,7 +814,13 @@ impl MixedExecutor {
                     ..
                 }
             ) && dtypes.get(&inputs[0]) == Some(&ValueDType::BF16);
-            if fuse_f32_regions && !source && !promotion && dtype == DType::F32 {
+            let projection = fp8.products.remove(&node);
+            if fuse_f32_regions
+                && !source
+                && !promotion
+                && dtype == DType::F32
+                && projection.is_none()
+            {
                 f32_region.push(node);
                 continue;
             }
@@ -809,6 +829,16 @@ impl MixedExecutor {
                 f32_region.clear();
             }
             match &graph[node] {
+                TensorGraphNode::MatMul { .. } if projection.is_some() => {
+                    let output = fp8.install(
+                        &mut result,
+                        graph,
+                        node,
+                        projection.context("missing FP8 projection")?,
+                        dtype,
+                    )?;
+                    result.values.insert(node, output);
+                }
                 TensorGraphNode::Input { .. }
                 | TensorGraphNode::Parameter { .. }
                 | TensorGraphNode::Constant { .. } => {
@@ -1030,6 +1060,7 @@ impl MixedExecutor {
                     result.reuse_intermediates(graph, &future, previously_retained_bytes)?;
             }
         }
+        fp8.finish(&result.fp8_saved)?;
         result.f32_region(graph, &f32_region, precision)?;
         if let Some(plan) = &mut result.validation {
             plan.finish(result.kernels.len());

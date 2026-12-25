@@ -42,6 +42,15 @@ impl Linear {
     /// Bind [input words, weight words, input scale, weight scale, output].
     /// The scales each point to one FP32 dequantization multiplier.
     pub fn ir(self) -> Result<TileIR> {
+        self.ir_with_output(DType::F32)
+    }
+
+    /// Apply the graph storage rounding once, after both FP32 scales.
+    pub fn ir_with_output(self, dtype: DType) -> Result<TileIR> {
+        ensure!(
+            matches!(dtype, DType::F32 | DType::BF16),
+            "invalid FP8 linear output"
+        );
         self.grid()?;
         let mut b = ScalarBuilder::default();
         let lane = Expr::ThreadIdx(Dim::X);
@@ -136,7 +145,7 @@ impl Linear {
                 param("weights", DType::U32, true),
                 param("input_scale", DType::F32, true),
                 param("weight_scale", DType::F32, true),
-                param("output", DType::F32, false),
+                param("output", dtype, false),
             ],
             body: Block { stmts: b.stmts },
             shared_mem_bytes: 0,

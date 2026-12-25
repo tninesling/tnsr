@@ -1,6 +1,6 @@
 # Kernel specialization and compiler coverage
 
-The first target is contiguous FP32 pointwise training. A forward value and
+For contiguous FP32 pointwise training, a forward value and
 its input gradients can share intermediates. A planner can save a value for
 backward or reconstruct it from the inputs. Compare complete forward and
 backward schedules because a cheaper forward pass can make backward costlier.
@@ -9,11 +9,55 @@ backward schedules because a cheaper forward pass can make backward costlier.
 | --- | --- | --- | --- |
 | SwiGLU | [Fixed FP32 schedule](../crates/tnsr-tile/src/tile/swiglu.rs) and [mixed CUDA matcher](../crates/tnsr-cuda/src/ptx/mixed/swiglu_pair.rs) | [Pointwise regions](../crates/tnsr-tile/src/tile/region.rs) and [fusion scoring](../crates/tnsr-compiler/src/fusion_cost.rs) | Primitive autodiff operand order, masks and escaping outputs. Mixed training also needs BF16 rounding boundaries and replay lifetimes. |
 | LayerNorm | [Paired rows](../crates/tnsr-cuda/src/ptx/mixed/layer_norm_pair.rs) | [Row scheduling](../crates/tnsr-compiler/src/row.rs) and [ordered reduction trees](../crates/tnsr-tile/src/tile/row_tree.rs) | Reduction order and access to normalized values for parameter gradients. |
-| Adam and Muon | [Update and health kernels](../crates/tnsr-cuda-kernels/src/optimizer.rs) and [Muon stages](../crates/tnsr-cuda-kernels/src/optimizer/muon.rs) | Multiple pointwise outputs and reductions | Clipping and the health check before publishing any weights or moments. Matrix products remain separate. |
+| Adam and Muon | [Update and health kernels](../crates/tnsr-cuda-kernels/src/optimizer.rs) and [Muon stages](../crates/tnsr-cuda-kernels/src/optimizer/muon.rs) | [Linear loads and stores](../crates/tnsr-cuda-kernels/src/linear.rs) and a common 256-thread health reduction | Clipping and the health check before publishing any weights or moments. Matrix products remain separate. |
 | Block softmax | [Forward](../crates/tnsr-cuda/src/ptx/mixed/attention_softmax.rs) and [compact backward](../crates/tnsr-cuda/src/ptx/mixed/attention_softmax_backward.rs) | [Graph extraction](../crates/tnsr-compiler/src/row/extract.rs) and [row lowering](../crates/tnsr-compiler/src/row/lower.rs) | Mask indexing, BF16 storage, nonfinite behavior and the original max and sum trees. |
-| Indexed loss | [Loss rows](../crates/tnsr-cuda/src/ptx/graph/indexed_loss.rs) | [Online normalization recognition](../crates/tnsr-compiler/src/plan/online.rs) | Target indices, numerical policy and reduction order. |
+| Indexed loss | [Loss rows](../crates/tnsr-cuda/src/ptx/graph/indexed_loss.rs) | Shared forward and gradient expressions with ordered row statistics | Target indices, numerical policy and reduction order. |
 | GEMM | [NT128 with bias](../crates/tnsr-cuda/src/ptx/mixed/nt128_bias.rs) | [Matrix regions](../crates/tnsr-tile/src/tile/matmul_region.rs) and [schedules](../crates/tnsr-tile/src/tile/matmul_schedule.rs) | Layout, alignment, accumulator precision and device resource limits. |
 | Streaming attention | [Windowed training pairs](../crates/tnsr-cuda-kernels/src/attention.rs) and [decoder scans](../crates/tnsr-cuda-kernels/src/decoder.rs) | [Normalized scan lowering](../crates/tnsr-tile/src/tile/normalized_schedule.rs) | Causal ranges, running statistics, synchronization and both gradient paths. |
+
+## Shared lowering and remaining specializations
+
+The compiler can choose a reduction schedule independently of the pointwise
+expressions around it. Some kernels still require explicit layout and storage
+decisions. Keep those choices separate from the arithmetic they reuse.
+
+- [Reduction regions](../crates/tnsr-cuda/src/ptx/graph/reduction.rs) share
+  input indexing, producer evaluation and output computation across serial,
+  warp and block schedules. A full-size output can require a second traversal.
+  Adjacent columns reuse the same expressions with interleaved lanes. A tail
+  column skips invalid memory accesses and still reaches every block barrier.
+- Warp shuffle distances ascend for subgroup reductions and descend for
+  scalar folds. The [ordered indexed loss](../crates/tnsr-cuda/src/ptx/graph/indexed_loss.rs)
+  only parallelizes the maximum and data movement. Its exponential sum still
+  runs in increasing column order. The shared [Tile IR row tree](../crates/tnsr-tile/src/tile/row_tree.rs)
+  also supports a leader-only final read for gradient norms.
+- [Attention backward](../crates/tnsr-cuda-kernels/src/attention/backward.rs)
+  recomputes scores once per visited tile with the same instructions in both
+  passes. The output layout selects dense or packed stores during construction.
+  Packed keys still need a physical transpose and explicit BF16 checkpoints.
+  Training and decoder prefill share [BF16 fragment construction](../crates/tnsr-cuda-kernels/src/mma.rs).
+- The [direct BF16 path](../crates/tnsr-cuda/src/ptx/graph/matmul/direct_bf16_mma.rs)
+  derives fragment counts and store shuffle widths from the accumulator layout.
+  Right-operand orientation controls the load instruction. Existing eligibility
+  checks still govern which layouts can run.
+- [Adam and Muon](../crates/tnsr-cuda-kernels/src/optimizer.rs) keep their
+  update equations. Inactive lanes contribute positive zero to the common
+  reduction. BF16 first accumulation explicitly adds positive zero after
+  widening the gradient, preserving signed-zero behavior.
+
+These changes leave dispatch defaults in place. A new schedule still needs
+device checks for numerical parity, resource usage and throughput. The
+following tests inspect the generated programs without opening a CUDA context.
+
+```sh
+cargo test --locked -p tnsr-cuda-kernels --lib
+cargo test --locked -p tnsr-cuda --features cuda,decoder-test-support --lib -- \
+  full_epilogue_replays_producer_after_the_selected_tree \
+  column_codegen_keeps_uniform_fallback_scratch_tree_and_ssa \
+  cooperative_ordered_lowering_has_only_max_tree_and_serial_prefetch_sum \
+  nn_ldmatrix_x4_trans_provider_register_identity_alignment_and_shared_bounds \
+  coalesced_mma_actual_three_stage_network_byte_coverage_and_sector_geometry
+```
 
 ## From primitives to a training pair
 

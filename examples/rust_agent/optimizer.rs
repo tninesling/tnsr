@@ -13,6 +13,9 @@ enum Optimizer {
 
 #[derive(clap::Args, Clone, Copy, Default)]
 pub(super) struct ExecutionOptions {
+    /// Tune eligible BF16 matrix products during setup. Native FP8 products bypass this search.
+    #[arg(long)]
+    pub(super) autotune_matmuls: bool,
     /// Use dynamic E4M3 projections and E5M2 adjoints on SM89+.
     #[arg(long)]
     pub(super) native_fp8: bool,
@@ -25,6 +28,22 @@ pub(super) struct ExecutionOptions {
     /// Evaluate the forward loss without computing gradients. Includes deferred readback.
     #[arg(long)]
     pub(super) forward_only_validation: bool,
+}
+
+#[cfg(feature = "cuda")]
+impl ExecutionOptions {
+    pub(super) fn mixed(self, layers: usize) -> tnsr::training::MixedOptions {
+        tnsr::training::MixedOptions {
+            autotune_matmuls: self.autotune_matmuls,
+            native_fp8: self.native_fp8,
+            fp8_weight_cache: self.fp8_weight_cache,
+            streaming_attention_layers: layers,
+            swiglu_pair_fusion: true,
+            incremental_allocation_reuse: true,
+            direct_master_bindings: true,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Args)]
@@ -249,6 +268,21 @@ mod tests {
     fn parse(args: &[&str]) -> Result<Settings> {
         let cli = Command::try_parse_from(["train"].into_iter().chain(args.iter().copied()))?;
         cli.args.settings(cli.activation)
+    }
+
+    #[test]
+    fn bf16_autotuning_preserves_the_precision_resume_contract() -> Result<()> {
+        let baseline = parse(&[])?;
+        assert!(!baseline.execution.autotune_matmuls);
+        let tuned = parse(&["--autotune-matmuls"])?;
+        assert!(tuned.execution.autotune_matmuls);
+        tuned.check_resume(&mut baseline.metadata())?;
+        let fp8 = parse(&["--native-fp8"])?;
+        let combined = parse(&["--native-fp8", "--fp8-weight-cache", "--autotune-matmuls"])?;
+        assert!(combined.execution.autotune_matmuls);
+        fp8.check_resume(&mut combined.metadata())?;
+        assert!(tuned.check_resume(&mut combined.metadata()).is_err());
+        Ok(())
     }
 
     #[test]

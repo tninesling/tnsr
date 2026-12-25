@@ -64,8 +64,24 @@ def compare_restart(left, right):
     print(f"Adam moments differing={len(errors)} max_abs={max(errors, default=0):.3g}")
 
 
-def qualify(binary, root):
+def check_fp8_resume(metrics):
+    # One layer, five block projections and one tied vocabulary projection.
+    plan, = metrics[1]["execution_plans"]
+    fp8 = plan["fp8"]
+    require(plan["sequence"] == 64 and plan["native_fp8"] and plan["autotune_matmuls"]
+            and all(fp8[key] == 6 for key in ("forward", "input_gradient", "weight_gradient"))
+            and fp8["weight_cache_bytes"] > 0, "incomplete FP8 training plan")
+    # Two packed rows expand to three microbatches. Neither validation
+    # populates the cache or advances the complete-execution counters.
+    counts = [(r["fp8_weight_cache_hits"], r["fp8_weight_cache_misses"]) for r in metrics]
+    require(counts == [(0, 0), (2, 1), (0, 0)], f"unexpected FP8 cache counters {counts}")
+
+
+def qualify(binary, root, native_fp8=False):
     synthetic(root)
+    precision = ["--native-fp8", "--forward-only-validation"] if native_fp8 else []
+    # The continuous reference uses no cache. Enable reuse only on restart.
+    reuse = ["--fp8-weight-cache", "--autotune-matmuls"] if native_fp8 else []
 
     def run(*args, request=None, error=None):
         p = subprocess.run([binary, *args], text=True, input=request, capture_output=True, timeout=120)
@@ -78,10 +94,10 @@ def qualify(binary, root):
     print(run("inspect", root), end="")
     full, restart = root / "full", root / "restart"
     train = ["train", root, full, "--steps", "2", "--rows-per-update", "2", "--interval", "1"]
-    original = run(*train, "--async-checkpoint")
+    original = run(*train, "--async-checkpoint", *precision)
     print(original, end="")
     resume = ["train", root, restart, "--steps", "1", "--rows-per-update", "2",
-              "--resume", full / "step-1"]
+              "--resume", full / "step-1", *precision, *reuse]
     log = root / "resume.jsonl"
     resumed = run(*resume, "--validate-initial", "--metrics", log)
     require(resumed.startswith("validation_targets=") and original.endswith(resumed),
@@ -90,6 +106,8 @@ def qualify(binary, root):
     require([(r["split"], r["step"], r["causal_targets"]) for r in metrics]
             == [("validation", 1, 4), ("train", 2, 31), ("validation", 2, 4)],
             "wrong validation or training counters")
+    if native_fp8:
+        check_fp8_resume(metrics)
     compare_restart(full / "step-2", restart / "step-2")
     print("Restart passed with matching weights and Adam moments within 1e-9.")
     task = dict(id="smoke", prompt="Return x", prefix="fn id(x:i32)->i32 {", suffix="}",
@@ -107,7 +125,7 @@ def qualify(binary, root):
     # validation must equal the new initial one, with a fresh cursor.
     new_log = root / "fresh.jsonl"
     run("train", root, root / "fresh", "--steps", "1", "--rows-per-update", "1",
-        "--init-from", full / "step-1", "--validate-initial", "--metrics", new_log)
+        "--init-from", full / "step-1", "--validate-initial", "--metrics", new_log, *precision)
     fresh = list(map(json.loads, new_log.read_bytes().splitlines()))
     first_row = json.loads((root / "train.jsonl").read_bytes().splitlines()[0])
     require(fresh[0]["step"] == 0 and fresh[1]["step"] == 1
@@ -136,6 +154,8 @@ def qualify(binary, root):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--native-fp8", action="store_true",
+                        help="compare uncached FP8 with a cached FP8 restart on SM89+")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as temp:
-        qualify(args.binary.resolve(), Path(temp))
+        qualify(args.binary.resolve(), Path(temp), args.native_fp8)

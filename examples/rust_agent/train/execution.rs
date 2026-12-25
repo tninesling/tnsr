@@ -2,16 +2,18 @@
 //! resident optimizer, parameter bindings and execution stream.
 use super::super::{batch::microbatches, dataset::Row, metrics::Metrics};
 use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
     num::NonZeroUsize,
+    time::Instant,
 };
 use tnsr::{
     graph::{GradientOptions, NodeIndex, TensorGraph, WithGrad},
     ptx::mixed::ScalarHistory,
     tensor::{IndexTensor, TensorExpr, ValueDType},
     tile::MatMulPrecision,
-    training::{MixedExecutor, MixedOptions, ResidentAdam, SequenceBuckets},
+    training::{MixedExecutor, ResidentAdam, SequenceBuckets},
 };
 use tnsr_lm::{ActivationPolicy, Decoder};
 
@@ -35,6 +37,8 @@ pub(super) struct Plans {
     buckets: SequenceBuckets,
     options: ExecutionOptions,
     history: Option<(usize, ScalarHistory)>,
+    /// Attach construction diagnostics once, outside the timed update.
+    pub(super) startup: Option<Value>,
 }
 
 impl Plans {
@@ -49,7 +53,10 @@ impl Plans {
         // Compile once per explicit shape before the timed region. A single resident
         // optimizer owns the weights and gradients for all of these graphs.
         let mut plans = BTreeMap::new();
+        let mixed = options.mixed(model.config().effective_layers()?);
+        let mut diagnostics = Vec::new();
         for &s in buckets.lengths() {
+            let started = Instant::now();
             let input = |name| IndexTensor::input(name, vec![width.get(), s]);
             let loss = model.weighted_loss(
                 input("tokens"),
@@ -77,22 +84,30 @@ impl Plans {
                     info.recomputed_nodes, info.redirected_edges
                 );
             }
-            let mixed = MixedOptions {
-                native_fp8: options.native_fp8,
-                fp8_weight_cache: options.fp8_weight_cache,
-                streaming_attention_layers: model.config().effective_layers()?,
-                swiglu_pair_fusion: true,
-                incremental_allocation_reuse: true,
-                direct_master_bindings: true,
-                ..Default::default()
-            };
             let exec = if options.forward_only_validation {
                 adam.mixed_executor_with_validation(&graph, MatMulPrecision::Tf32x3, mixed, output)?
             } else {
                 adam.mixed_executor_with_options(&graph, MatMulPrecision::Tf32x3, mixed)?
             };
-            if options.native_fp8 {
-                eprintln!("sequence={s} native_fp8={:?}", exec.info().fp8);
+            if options.native_fp8 || options.autotune_matmuls {
+                let info = exec.info();
+                let plan = json!({
+                    "sequence": s,
+                    "setup_seconds": started.elapsed().as_secs_f64(),
+                    "native_fp8": options.native_fp8,
+                    "fp8_weight_cache": options.fp8_weight_cache,
+                    "fp8": info.fp8,
+                    "bf16_tensor_core_programs": info.bf16_tensor_core_programs,
+                    "autotune_matmuls": options.autotune_matmuls,
+                    "autotune_reports": info.autotune_reports,
+                    "autotune_cache_hits": info.autotune_cache_hits,
+                    "autotune_replacements": info.autotune_replacements,
+                });
+                eprintln!("execution_plan={plan}");
+                if options.autotune_matmuls && info.autotune_reports.is_empty() {
+                    eprintln!("sequence={s} no eligible BF16 matmuls reached schedule search");
+                }
+                diagnostics.push(plan);
             }
             plans.insert(
                 s,
@@ -110,6 +125,7 @@ impl Plans {
             buckets,
             options,
             history: None,
+            startup: (!diagnostics.is_empty()).then_some(Value::Array(diagnostics)),
         })
     }
 
@@ -123,6 +139,17 @@ impl Plans {
             .synchronize()
     }
 
+    // Each sequence bucket owns independent cumulative counters.
+    fn cache_counts(&self) -> (usize, usize) {
+        self.plans.values().fold((0, 0), |(hits, misses), plan| {
+            let fp8 = &plan.exec.info().fp8;
+            (
+                hits + fp8.weight_cache_hits,
+                misses + fp8.weight_cache_misses,
+            )
+        })
+    }
+
     pub(super) fn run(
         &mut self,
         adam: &mut ResidentAdam,
@@ -134,6 +161,7 @@ impl Plans {
         adam.begin_step()?;
         let forward_only = pass == Pass::Validate && self.options.forward_only_validation;
         let mut metrics = Metrics::default();
+        let before = self.options.fp8_weight_cache.then(|| self.cache_counts());
         let mut pending = Vec::new();
         let mut history = if self.options.defer_loss_readback || forward_only {
             // One slot per segment bounds the number of executions, including
@@ -199,6 +227,10 @@ impl Plans {
             for ((infill, positions, targets), loss) in pending.into_iter().zip(losses) {
                 metrics.add(infill, positions, targets, loss, total);
             }
+        }
+        if let Some((old_hits, old_misses)) = before {
+            let (hits, misses) = self.cache_counts();
+            metrics.fp8_weight_cache = Some((hits - old_hits, misses - old_misses));
         }
         ensure!(metrics.loss().is_finite(), "nonfinite loss");
         Ok(metrics)

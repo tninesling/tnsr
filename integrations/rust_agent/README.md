@@ -135,6 +135,11 @@ must match byte for byte. The allowed absolute difference for FP32 Adam
 moments is 1e-9. The check also exercises greedy decoding and rejects a
 different seed and a changed shard. All synthetic checkpoints are discarded.
 
+On SM89 or newer, append `--native-fp8` to the qualification command to
+compare uncached FP8 training with a cached FP8 restart. The check verifies
+the six FP8 projections and both gradients per projection, two cache hits,
+one miss and zero complete executions during forward-only validation.
+
 ### Bounded training example
 
 ```sh
@@ -180,9 +185,27 @@ rows if available. Set `--validation-rows` to change the prefix.
 
 | Flag | Effect |
 | --- | --- |
+| `--autotune-matmuls` | Time eligible BF16 matrix kernels at setup. This can change on resume. |
+| `--native-fp8` | Use [dynamic FP8 projections](../../docs/fp8-training.md) on SM89+. Repeat on resume. These projections bypass the BF16 tuner. |
+| `--fp8-weight-cache` | Requires `--native-fp8`. Reuse packed weights across microbatches in the same bucket and update. This can change on resume. |
 | `--defer-loss-readback` | Collect losses on the device. Read them together and check finiteness before the optimizer update or at the end of a validation group. |
 | `--forward-only-validation` | Run the kernels needed for validation loss and defer its readback. By default validation also runs backward and discards gradients. |
 | `--async-checkpoint` | Allow one detached snapshot to publish on a background thread. Copying state to the host stays synchronous. The trainer waits for outstanding writes before exiting. |
+
+When tuning or running FP8, inspect `execution_plan=` on stderr or
+`execution_plans` on the first training row of `--metrics`. Each bucket
+reports setup seconds, FP8 projection and cache sizes, BF16 program count,
+tuning decisions, in-memory cache hits and replacements. To reuse decisions
+across runs, set `TNSR_AUTOTUNE_CACHE_DIR` to a writable directory. Check
+`autotune_reports` for `disk=hit`. When tuning is enabled an empty array
+means no BF16 products reached search. Native FP8 may cover all eligible
+projections. The agent streams attention and has no separate softmax kernel
+to tune.
+
+With FP8 weight caching, `fp8_weight_cache_hits` and `fp8_weight_cache_misses`
+count complete graph executions across buckets for each update or validation
+group. Forward-only validation reports zero for both. A single microbatch
+per update generally pays for the extra cache memory without any reuse.
 
 Keep the same bucket list and forward-only setting on resume. Both can affect
 graph lowering. Readback and publication timing can change independently.

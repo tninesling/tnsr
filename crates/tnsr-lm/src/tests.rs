@@ -303,3 +303,5 @@ fn chunked_projection_preserves_tied_decoder_gradients() -> Result<()> {
     }
     Ok(())
 }
+
+mod qat;

@@ -7,6 +7,8 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, btree_map::Entry};
+use tnsr_core::quantization::{WeightFormat, WeightPolicy};
 
 type Tensor = TensorExpr<f32>;
 
@@ -270,7 +272,20 @@ impl RotaryDecoder {
         precision: ValueDType,
         masks: &[Tensor],
     ) -> Result<Tensor> {
-        self.forward_impl(tokens, precision, masks, None)
+        self.qat_forward_with_masks(tokens, precision, masks, WeightPolicy::F32)
+    }
+
+    /// As [Self::forward_with_masks], with optional weight fake quantization
+    /// on FP32 matrix rows before any transpose or BF16 cast. Gradients flow
+    /// to the original FP32 parameters.
+    pub fn qat_forward_with_masks(
+        &self,
+        tokens: IndexTensor,
+        precision: ValueDType,
+        masks: &[Tensor],
+        policy: WeightPolicy,
+    ) -> Result<Tensor> {
+        self.forward_impl(tokens, precision, masks, policy, None)
     }
 
     /// As [Self::weighted_loss], using custom attention masks and projecting
@@ -283,11 +298,38 @@ impl RotaryDecoder {
         precision: ValueDType,
         masks: &[Tensor],
     ) -> Result<Tensor> {
+        self.qat_chunked_weighted_loss_with_masks(
+            tokens,
+            target_chunks,
+            weights,
+            precision,
+            masks,
+            WeightPolicy::F32,
+        )
+    }
+
+    /// As [Self::chunked_weighted_loss_with_masks], with one fake-quantized
+    /// embedding shared by token lookup and all classifier chunks.
+    pub fn qat_chunked_weighted_loss_with_masks(
+        &self,
+        tokens: IndexTensor,
+        target_chunks: &[IndexTensor],
+        weights: Tensor,
+        precision: ValueDType,
+        masks: &[Tensor],
+        policy: WeightPolicy,
+    ) -> Result<Tensor> {
         ensure!(
             tokens.shape() == weights.shape(),
             "one weight required per token"
         );
-        self.forward_impl(tokens, precision, masks, Some((target_chunks, weights)))
+        self.forward_impl(
+            tokens,
+            precision,
+            masks,
+            policy,
+            Some((target_chunks, weights)),
+        )
     }
 
     fn forward_impl(
@@ -295,6 +337,7 @@ impl RotaryDecoder {
         tokens: IndexTensor,
         precision: ValueDType,
         masks: &[Tensor],
+        policy: WeightPolicy,
         loss: Option<(&[IndexTensor], Tensor)>,
     ) -> Result<Tensor> {
         let c = self.config;
@@ -316,7 +359,24 @@ impl RotaryDecoder {
         rows.checked_mul(widest)
             .and_then(|n| n.checked_mul(size_of::<f32>()))
             .context("decoder activation size overflow")?;
-        let embedding = Tensor::from(self.parameters.get("token.weight", &[c.vocab, w])?);
+        // Share a single graph node across logical passes of a physical
+        // parameter. Its value is recomputed from the master on each execution.
+        let mut quantized = BTreeMap::<usize, Tensor>::new();
+        let mut matrix = |name: &str, shape: &[usize]| -> Result<Tensor> {
+            let parameter = self.parameters.get(name, shape)?;
+            let format = policy.for_tensor(name, shape);
+            if format == WeightFormat::F32 {
+                return Ok(parameter.into());
+            }
+            let value = match quantized.entry(parameter.id()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    entry.insert(Tensor::from(parameter).fake_quantize(format)?)
+                }
+            };
+            Ok(value.clone())
+        };
+        let embedding = matrix("token.weight", &[c.vocab, w])?;
         let mut x = embedding.clone().embedding_indices(tokens);
         let rope = RotaryEmbedding::new(s, d, 0, c.theta)?;
         let order = c.layer_order()?;
@@ -356,11 +416,8 @@ impl RotaryDecoder {
         for (depth, i) in order.into_iter().enumerate() {
             let mask = masks.get(depth).unwrap_or(&mask);
             let name = |part: &str| format!("layer.{i}.{part}.weight");
-            let linear = |x, part: &str, input, output| -> Result<Tensor> {
-                Ok(project(
-                    x,
-                    self.parameters.get(&name(part), &[output, input])?.into(),
-                ))
+            let mut linear = |x, part: &str, input, output| -> Result<Tensor> {
+                Ok(project(x, matrix(&name(part), &[output, input])?))
             };
             let a = norm(x.clone(), &name("attn_norm"))?;
             let kv = self.kv_heads;

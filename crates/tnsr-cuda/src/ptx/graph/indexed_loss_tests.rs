@@ -391,3 +391,28 @@ fn forward_row_program_reuses_exact_targets_with_changed_feeds() {
         }
     }
 }
+
+#[test]
+fn counted_fold_ptx_keeps_the_ordered_sum_bounded() {
+    use tnsr_compiler::row::fold::{LossPass, Order, indexed_cross_entropy};
+    for dtype in [DType::F32, DType::BF16] {
+        for pass in [LossPass::Forward, LossPass::Backward] {
+            for order in [Order::Serial, Order::Tree] {
+                for width in [1, 257, 65536] {
+                    let ir = indexed_cross_entropy(width, 256, dtype, order, pass).unwrap();
+                    assert_eq!(ir.shared_mem_bytes, 1024);
+                    let source = PtxGraph::from(TileGraph::from_kernels([ir]).unwrap()).to_ptx();
+                    assert!(source.len() < 32000);
+                    assert!(source.contains("ld.global.u32"), "{source}");
+                    assert_eq!(
+                        source.matches("ex2.approx").count(),
+                        1 + usize::from(pass == LossPass::Backward)
+                    );
+                    assert!(source.contains("bar.sync"));
+                    assert!(source.contains("add.rn.f32"));
+                    assert_eq!(source.contains("selp.f32"), pass == LossPass::Backward);
+                }
+            }
+        }
+    }
+}

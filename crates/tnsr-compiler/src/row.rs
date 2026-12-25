@@ -3,6 +3,7 @@ use crate::tensor::{BinaryOp, ReduceOp, UnaryOp};
 use anyhow::{Result, ensure};
 
 mod extract;
+pub mod fold;
 pub use extract::RowProgram;
 mod lower;
 mod search;

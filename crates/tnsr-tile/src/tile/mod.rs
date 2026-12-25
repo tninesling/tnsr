@@ -39,6 +39,7 @@ mod medium_tile_policy;
 pub use medium_tile_policy::MediumBf16TilePolicy;
 pub mod online_region;
 pub mod reduction_region;
+pub mod row_tree;
 pub use online_region::{OnlineConsumer, OnlineExpr, OnlineRegion};
 mod pointwise;
 pub mod region;

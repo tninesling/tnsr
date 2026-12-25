@@ -18,8 +18,8 @@ pub use tnsr_compiler as compiler;
 #[cfg(not(feature = "cuda"))]
 pub use tnsr_core::alloc;
 pub use tnsr_core::{
-    Executor, SimpleExecutor, SliceIter, SliceIterMut, TracingGuard, data, get_iter, get_iter_mut,
-    graph, init_chrome_tracing, parameters, quantization, tensor,
+    Executor, SimpleExecutor, SliceIter, SliceIterMut, TracingGuard, data, fp8, get_iter,
+    get_iter_mut, graph, init_chrome_tracing, parameters, quantization, tensor,
 };
 #[cfg(feature = "cuda")]
 pub use tnsr_cuda::{alloc, ptx};

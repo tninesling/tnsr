@@ -76,7 +76,7 @@ type RegionValues<T> = Vec<(petgraph::graph::NodeIndex, Arc<CudaSlice<T>>)>;
 // This versions the in-memory compilation-key schema, not the crate release.
 // Bump it whenever signature encoding or generated-code-affecting inputs change.
 const PTX_GRAPH_SIGNATURE_MAGIC: &[u8] = b"tnsr-ptx-graph";
-const PTX_GRAPH_SIGNATURE_VERSION: u8 = 52;
+const PTX_GRAPH_SIGNATURE_VERSION: u8 = 53;
 
 /// Measurements from the most recent successful PTX compilation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1820,7 +1820,9 @@ impl<D: CudaDType> PtxExecutor<D> {
                     }
                     device_data
                 }
-                TensorGraphNode::FakeQuantize { .. } | TensorGraphNode::Unary { .. } => {
+                TensorGraphNode::FakeFp8 { .. }
+                | TensorGraphNode::FakeQuantize { .. }
+                | TensorGraphNode::Unary { .. } => {
                     let kernel_name = ptx_graph
                         .kernel_name(*node_idx)
                         .context("Missing compiled unary kernel")?;
@@ -2936,6 +2938,14 @@ fn graph_compilation_signature<D: crate::tile::TileDType, G>(
         signature_usize(&mut signature, node_index.index());
         signature_str(&mut signature, node.name());
         match node {
+            TensorGraphNode::FakeFp8 { config, .. } => {
+                signature.push(36);
+                signature.push(match config.format() {
+                    tnsr_core::fp8::Fp8Format::E4M3 => 0,
+                    tnsr_core::fp8::Fp8Format::E5M2 => 1,
+                });
+                signature.extend_from_slice(&config.scale().to_bits().to_le_bytes());
+            }
             TensorGraphNode::FakeQuantize { format, .. } => {
                 signature.push(35);
                 signature_str(&mut signature, &format!("{format:?}"));

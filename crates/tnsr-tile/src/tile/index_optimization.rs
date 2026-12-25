@@ -71,7 +71,9 @@ fn roots(stmt: &mut Stmt) -> Vec<&mut Expr> {
             }
             roots
         }
-        Stmt::LoadByte { index, .. }
+        Stmt::LoadPacked32 { index, .. }
+        | Stmt::StoreFp8x4 { index, .. }
+        | Stmt::LoadByte { index, .. }
         | Stmt::LoadBits { index, .. }
         | Stmt::StoreByte { index, .. }
         | Stmt::LoadScalar { index, .. }

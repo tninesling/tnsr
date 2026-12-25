@@ -34,7 +34,10 @@ impl Decoder {
                 Node::Parameter { id, .. } if projections.contains(id) => {
                     weights.insert(n);
                 }
-                Node::Transpose { .. } | Node::Cast { .. } | Node::FakeQuantize { .. }
+                Node::Transpose { .. }
+                | Node::Cast { .. }
+                | Node::FakeFp8 { .. }
+                | Node::FakeQuantize { .. }
                     if inputs.iter().any(|i| weights.contains(i)) =>
                 {
                     weights.insert(n);

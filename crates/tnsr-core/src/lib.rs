@@ -8,6 +8,7 @@ use num_traits::Float;
 
 pub mod alloc;
 pub mod data;
+pub mod fp8;
 pub mod graph;
 pub mod parameters;
 pub mod quantization;
@@ -383,6 +384,30 @@ where
         for (pos, node_idx) in order.iter().enumerate() {
             let node = &graph[*node_idx];
             let result = match node {
+                TensorGraphNode::FakeFp8 { config, shape } => {
+                    let ins = graph.inputs(*node_idx);
+                    let [input] = ins.as_slice() else {
+                        anyhow::bail!("expected a single FP8 input");
+                    };
+                    let x = self.values.get(input).context("missing FP8 input")?;
+                    anyhow::ensure!(
+                        std::any::TypeId::of::<D>() == std::any::TypeId::of::<f32>()
+                            && x.len() > 0
+                            && shape.iter().try_fold(1_usize, |n, &d| n.checked_mul(d))
+                                == Some(x.len()),
+                        "fake FP8 quantization requires a complete FP32 tensor"
+                    );
+                    let mut out = self.pool.take(x.len());
+                    x.with(|src| -> anyhow::Result<()> {
+                        for (from, to) in src.iter().zip(out.iter_mut()) {
+                            let value = from.to_f32().context("invalid FP8 input")?;
+                            *to = D::from(config.round(value))
+                                .context("invalid FP8 reconstruction")?;
+                        }
+                        Ok(())
+                    })?;
+                    Value::Owned(out)
+                }
                 TensorGraphNode::FakeQuantize { format, shape } => {
                     let [rows, width] = shape.as_slice() else {
                         anyhow::bail!("fake quantization requires a matrix")

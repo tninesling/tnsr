@@ -349,7 +349,7 @@ impl TileGraph {
         schedule: Option<MatMulSchedule>,
     ) -> TileIR {
         match node {
-            TensorGraphNode::FakeQuantize { .. } => {
+            TensorGraphNode::FakeFp8 { .. } | TensorGraphNode::FakeQuantize { .. } => {
                 unreachable!("fake quantization needs a scheduled backend kernel")
             }
             TensorGraphNode::Linear { .. } | TensorGraphNode::Cast { .. } => {

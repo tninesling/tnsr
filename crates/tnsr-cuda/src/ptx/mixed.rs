@@ -1907,6 +1907,10 @@ fn is_view(n: &TensorGraphNode<f32>) -> bool {
 
 fn typed_node<D>(n: &TensorGraphNode<f32>) -> Result<TensorGraphNode<D>> {
     Ok(match n {
+        TensorGraphNode::FakeFp8 { config, shape } => TensorGraphNode::FakeFp8 {
+            config: *config,
+            shape: shape.clone(),
+        },
         TensorGraphNode::FakeQuantize { format, shape } => TensorGraphNode::FakeQuantize {
             format: *format,
             shape: shape.clone(),

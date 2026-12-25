@@ -297,6 +297,23 @@ impl TensorExpr<f32> {
         })))
     }
 
+    /// Simulate scaled FP8 storage for arbitrary nonempty weights or activations.
+    /// The result is FP32. The straight-through gradient is the identity, even
+    /// for saturated inputs. The caller owns the fixed calibration scale.
+    pub fn fake_quantize_fp8(self, config: crate::fp8::Fp8Config) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            self.shape()
+                .iter()
+                .try_fold(1_usize, |n, &d| n.checked_mul(d))
+                .is_some_and(|n| n > 0),
+            "fake FP8 quantization needs a nonempty tensor of representable size"
+        );
+        Ok(Self(Arc::new(ExprNode {
+            shape: self.shape().clone(),
+            kind: ExprKind::FakeFp8 { x: self, config },
+        })))
+    }
+
     /// Simulate a packed weight matrix in FP32, with an identity
     /// straight-through derivative for the master weights. Apply before
     /// transpose and BF16 casts. FP32 leaves the expression unchanged.
@@ -344,7 +361,8 @@ impl<D: DType> TensorExpr<D> {
             *child = next;
         };
         match &mut kind {
-            ExprKind::FakeQuantize { x, .. }
+            ExprKind::FakeFp8 { x, .. }
+            | ExprKind::FakeQuantize { x, .. }
             | ExprKind::Cast { x, .. }
             | ExprKind::Unary { x, .. }
             | ExprKind::Transpose { x }
@@ -440,7 +458,9 @@ impl<D: DType> TensorExpr<D> {
     /// Returns references to child expressions for tree traversal.
     pub fn children(&self) -> Vec<&TensorExpr<D>> {
         match &self.0.kind {
-            ExprKind::Cast { x, .. } | ExprKind::FakeQuantize { x, .. } => vec![x],
+            ExprKind::Cast { x, .. }
+            | ExprKind::FakeFp8 { x, .. }
+            | ExprKind::FakeQuantize { x, .. } => vec![x],
             ExprKind::Unary { x, .. } => vec![x],
             ExprKind::Binary { a, b, .. } => vec![a, b],
             ExprKind::MatMul { a, b } => vec![a, b],
@@ -537,6 +557,10 @@ pub enum ExprKind<D: DType> {
         x: TensorExpr<D>,
         weight: TensorExpr<D>,
         bias: TensorExpr<D>,
+    },
+    FakeFp8 {
+        x: TensorExpr<D>,
+        config: crate::fp8::Fp8Config,
     },
     FakeQuantize {
         x: TensorExpr<D>,
@@ -1504,6 +1528,15 @@ impl<D: DType> TensorExpr<D> {
             }
 
             let node_idx = match &expr.0.kind {
+                ExprKind::FakeFp8 { x, config } => {
+                    let input = lower_rec(x, g, memo);
+                    let node = g.graph.add_node(TensorGraphNode::FakeFp8 {
+                        config: *config,
+                        shape: expr.shape().clone(),
+                    });
+                    g.graph.add_edge(input, node, 0);
+                    node
+                }
                 ExprKind::FakeQuantize { x, format } => {
                     let input = lower_rec(x, g, memo);
                     let node = g.graph.add_node(TensorGraphNode::FakeQuantize {

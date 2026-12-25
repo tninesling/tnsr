@@ -149,9 +149,10 @@ fn parameter_id(graph: &Graph, mut node: NodeIndex) -> Option<usize> {
     loop {
         match graph[node] {
             Node::Parameter { id, .. } => return Some(id),
-            Node::Transpose { .. } | Node::Cast { .. } | Node::FakeQuantize { .. } => {
-                node = *graph.inputs(node).first()?
-            }
+            Node::Transpose { .. }
+            | Node::Cast { .. }
+            | Node::FakeFp8 { .. }
+            | Node::FakeQuantize { .. } => node = *graph.inputs(node).first()?,
             _ => return None,
         }
     }

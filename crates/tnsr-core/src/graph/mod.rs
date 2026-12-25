@@ -88,6 +88,11 @@ pub enum TensorGraphNode<D> {
     Linear {
         shape: crate::tensor::Shape,
     },
+    /// FP32 values reconstructed from one scaled FP8 tensor.
+    FakeFp8 {
+        config: crate::fp8::Fp8Config,
+        shape: crate::tensor::Shape,
+    },
     /// FP32 result after row-wise quantization and reconstruction.
     FakeQuantize {
         format: crate::quantization::WeightFormat,
@@ -211,6 +216,7 @@ pub enum TensorGraphNode<D> {
 impl<D> TensorGraphNode<D> {
     pub fn name(&self) -> &'static str {
         match self {
+            TensorGraphNode::FakeFp8 { .. } => "FakeFp8",
             TensorGraphNode::FakeQuantize { .. } => "FakeQuantize",
             TensorGraphNode::Cast { .. } => "Cast",
             TensorGraphNode::Linear { .. } => "Linear",
@@ -261,9 +267,9 @@ impl<D> TensorGraphNode<D> {
 
     pub fn shape(&self) -> &crate::tensor::Shape {
         match self {
-            TensorGraphNode::Cast { shape, .. } | TensorGraphNode::FakeQuantize { shape, .. } => {
-                shape
-            }
+            TensorGraphNode::Cast { shape, .. }
+            | TensorGraphNode::FakeFp8 { shape, .. }
+            | TensorGraphNode::FakeQuantize { shape, .. } => shape,
             TensorGraphNode::Linear { shape } => shape,
             TensorGraphNode::IndexSource { source } => source.shape(),
             TensorGraphNode::Constant { shape, .. } => shape,
@@ -518,7 +524,9 @@ where
                 // Identity STE: the incoming gradient passes to the FP32
                 // master once, including at saturated codes. Scales have no
                 // separate gradients. Consumers use the rounded primal.
-                TensorGraphNode::FakeQuantize { .. } | TensorGraphNode::Cast { .. } => {
+                TensorGraphNode::FakeFp8 { .. }
+                | TensorGraphNode::FakeQuantize { .. }
+                | TensorGraphNode::Cast { .. } => {
                     self.accumulate_gradient(
                         &primal_dtypes,
                         &mut node_to_grad,

@@ -152,6 +152,12 @@ impl PtxTarget {
         }
     }
 
+    /// Native packed conversion and FP8 MMA require Ada or later.
+    pub const fn supports_fp8(self) -> bool {
+        let (major, minor) = self.compute_capability;
+        major > 8 || (major == 8 && minor >= 9)
+    }
+
     pub const fn supports_async_copy(self) -> bool {
         self.compute_capability.0 >= 8
     }

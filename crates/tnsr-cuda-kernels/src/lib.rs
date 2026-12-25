@@ -10,6 +10,8 @@ use tnsr_tile::tile;
 
 pub mod attention;
 pub mod decoder;
+pub mod fp8;
+pub mod fp8_conversion;
 pub mod linear;
 mod mma;
 pub mod norm;

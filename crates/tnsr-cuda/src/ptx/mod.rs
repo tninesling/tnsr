@@ -2,6 +2,7 @@ pub use tnsr_ptx::{Bump, KernelAliases, codegen, instructions};
 #[cfg(test)]
 mod convolution;
 pub mod executor;
+pub mod fp8;
 pub mod graph;
 #[doc(hidden)]
 pub mod kv_cache;

@@ -95,6 +95,7 @@ impl Machine {
                 Stmt::RoundScalar { dest, src, mode } => (
                     dest,
                     self.registers[src].map(|x| match mode {
+                        ScalarRounding::Fp8(format) => format.decode(format.encode(x)),
                         ScalarRounding::F16 => f16::from_f32(x).to_f32(),
                         ScalarRounding::Trunc => x.trunc(),
                         ScalarRounding::NearestAway => x.round(),

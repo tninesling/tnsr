@@ -17,6 +17,8 @@ pub enum ScalarBinaryOp {
 /// Round an FP32 scalar, retaining FP32 storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScalarRounding {
+    /// Round through a finite-saturating FP8 byte with ties to even.
+    Fp8(tnsr_core::fp8::Fp8Format),
     /// Round through IEEE binary16 with ties to even.
     F16,
     /// Round toward zero to an integral value.

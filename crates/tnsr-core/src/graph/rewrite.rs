@@ -110,6 +110,7 @@ fn is_opaque<D: DType>(expr: &TensorExpr<D>) -> bool {
         || matches!(
             expr.kind(),
             ExprKind::Linear { .. }
+                | ExprKind::FakeFp8 { .. }
                 | ExprKind::FakeQuantize { .. }
                 | ExprKind::Cast { .. }
                 | ExprKind::Index { .. }
@@ -232,6 +233,7 @@ fn expr_to_recexpr<D: DType>(expr: &TensorExpr<D>) -> RecExpr<TensorOp> {
         }
         match expr.kind() {
             ExprKind::Linear { .. }
+            | ExprKind::FakeFp8 { .. }
             | ExprKind::FakeQuantize { .. }
             | ExprKind::Cast { .. }
             | ExprKind::Index { .. } => {

@@ -69,10 +69,31 @@ pub(super) fn lower_scalar_stmt<'a>(
             });
             func.add_inst(Inst::StGlobalByte { src: code, addr });
         }
+        Stmt::StoreFp8x4 {
+            target,
+            index,
+            values,
+            e5m2,
+        } => {
+            let word = lower_expr(func, ctx, index);
+            let offset = multiply_u64(func, word, size_of::<u32>());
+            let addr = func.add_u64_register();
+            func.add_inst(Inst::add_u64(
+                addr.clone(),
+                ctx.param_ptrs[target].clone(),
+                offset,
+            ));
+            let inputs = values.map(|v| ctx.get_or_alloc_reg(func, v));
+            let src = func.pack_fp8x4(inputs, *e5m2);
+            func.add_inst(Inst::StGlobalB32 { addr, src });
+        }
         Stmt::RoundScalar { dest, src, mode } => {
             let src = ctx.get_or_alloc_reg(func, *src);
             let dst = ctx.get_or_alloc_reg(func, *dest);
             match mode {
+                ScalarRounding::Fp8(format) => {
+                    func.round_fp8(dst, src, *format == tnsr_core::fp8::Fp8Format::E5M2);
+                }
                 ScalarRounding::F16 => {
                     let half = func.add_f16_register();
                     func.add_inst(Inst::convert_f16_f32(half.clone(), src));

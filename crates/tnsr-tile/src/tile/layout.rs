@@ -791,6 +791,52 @@ fn validate(
                     "index load requires a u32 input"
                 );
             }
+            Stmt::LoadPacked32 { dest, source, .. } => {
+                anyhow::ensure!(
+                    params
+                        .iter()
+                        .any(|p| p.name == *source && p.is_input && p.dtype == DType::U32),
+                    "packed load requires u32 input"
+                );
+                anyhow::ensure!(!tiles.contains_key(dest), "packed register already defined");
+                tiles.insert(
+                    *dest,
+                    Tile {
+                        dtype: DType::U32,
+                        ..scalar_tile()
+                    },
+                );
+            }
+            Stmt::StoreFp8x4 { target, values, .. } => {
+                anyhow::ensure!(
+                    params
+                        .iter()
+                        .any(|p| p.name == *target && !p.is_input && p.dtype == DType::U32),
+                    "packed FP8 store requires u32 output"
+                );
+                for &v in values {
+                    validate_scalar(&super::ScalarExpr::Var(v), tiles)?;
+                }
+            }
+            Stmt::Fp8Mma { dest, a, b, c, .. } => {
+                for v in a.iter().chain(b) {
+                    let t = get(tiles, v)?;
+                    anyhow::ensure!(
+                        t.layout == TileLayout::ThreadScalar && t.dtype == DType::U32,
+                        "FP8 MMA requires packed register operands"
+                    );
+                }
+                for &v in c {
+                    validate_scalar(&super::ScalarExpr::Var(v), tiles)?;
+                }
+                anyhow::ensure!(
+                    dest.iter().collect::<std::collections::HashSet<_>>().len() == 4,
+                    "FP8 MMA needs distinct output registers"
+                );
+                for &v in dest {
+                    define_scalar(v, tiles)?;
+                }
+            }
             Stmt::LoadByte { dest, source, .. } | Stmt::LoadBits { dest, source, .. } => {
                 if let Stmt::LoadBits { shift, bits, .. } = stmt {
                     anyhow::ensure!(
@@ -916,8 +962,12 @@ fn scalar_tile() -> Tile {
 }
 fn packed_access(stmts: &[Stmt], name: &str, input: bool) -> bool {
     stmts.iter().any(|s| match s {
-        Stmt::LoadByte { source, .. } | Stmt::LoadBits { source, .. } => input && source == name,
-        Stmt::StoreByte { target, .. } => !input && target == name,
+        Stmt::LoadPacked32 { source, .. }
+        | Stmt::LoadByte { source, .. }
+        | Stmt::LoadBits { source, .. } => input && source == name,
+        Stmt::StoreFp8x4 { target, .. } | Stmt::StoreByte { target, .. } => {
+            !input && target == name
+        }
         Stmt::If { body, .. } | Stmt::ForLoop { body, .. } => {
             packed_access(&body.stmts, name, input)
         }

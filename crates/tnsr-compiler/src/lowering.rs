@@ -39,19 +39,37 @@ impl ExecutionPlan {
         storage: &HashMap<NodeIndex, DType>,
         quantize: impl Fn(&[usize], WeightFormat) -> Result<TileIR>,
     ) -> Result<TileGraph> {
+        self.lower_with_quantizers(graph, supports_tf32, storage, quantize, |_, _| {
+            anyhow::bail!("backend has no FP8 fake quantization kernel")
+        })
+    }
+
+    /// FP8 activation and weight rounding uses a single per-tensor scale
+    /// and accepts shapes that do not fit the row-block weight codec.
+    pub fn lower_with_quantizers<D: TileDType, G>(
+        &self,
+        graph: &TensorGraph<D, G>,
+        supports_tf32: bool,
+        storage: &HashMap<NodeIndex, DType>,
+        quantize: impl Fn(&[usize], WeightFormat) -> Result<TileIR>,
+        fp8: impl Fn(&[usize], tnsr_core::fp8::Fp8Config) -> Result<TileIR>,
+    ) -> Result<TileGraph> {
         let mut kernels = HashMap::new();
         for node in graph.graph.node_indices() {
-            if let TensorGraphNode::FakeQuantize { shape, format } = &graph[node] {
-                let inputs = graph.inputs(node);
-                ensure!(
-                    D::TILE_DTYPE == DType::F32
-                        && inputs.len() == 1
-                        && graph[inputs[0]].shape() == shape
-                        && !matches!(graph[inputs[0]], TensorGraphNode::IndexSource { .. }),
-                    "fake quantization needs one FP32 matrix of matching shape"
-                );
-                kernels.insert(node, quantize(shape, *format)?);
-            }
+            let ir = match &graph[node] {
+                TensorGraphNode::FakeQuantize { shape, format } => quantize(shape, *format)?,
+                TensorGraphNode::FakeFp8 { shape, config } => fp8(shape, *config)?,
+                _ => continue,
+            };
+            let inputs = graph.inputs(node);
+            ensure!(
+                D::TILE_DTYPE == DType::F32
+                    && inputs.len() == 1
+                    && graph[inputs[0]].shape() == graph[node].shape()
+                    && !matches!(graph[inputs[0]], TensorGraphNode::IndexSource { .. }),
+                "fake quantization needs one FP32 tensor of matching shape"
+            );
+            kernels.insert(node, ir);
         }
         let mut tile_graph = TileGraph::from_with_scheduled_kernels(
             graph,

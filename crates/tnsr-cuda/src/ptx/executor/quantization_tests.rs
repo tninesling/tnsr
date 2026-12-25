@@ -235,3 +235,5 @@ fn fake_quantize_cuda_decoder_loss_and_gradients() -> Result<()> {
     }
     Ok(())
 }
+
+mod fp8;

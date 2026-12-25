@@ -355,6 +355,29 @@ pub enum Stmt {
         output_shape: Vec<usize>,
     },
 
+    /// One aligned word of four packed bytes. Index counts words.
+    LoadPacked32 {
+        dest: TileVar,
+        source: String,
+        index: Expr,
+    },
+    /// Store four FP8 codes in ascending byte order, with a word index.
+    StoreFp8x4 {
+        target: String,
+        index: Expr,
+        values: [TileVar; 4],
+        e5m2: bool,
+    },
+    /// One full warp, m16n8k32, row-major A by column-major B.
+    /// A and B hold packed words. C and the result hold FP32 scalars.
+    Fp8Mma {
+        dest: [TileVar; 4],
+        a: [TileVar; 4],
+        b: [TileVar; 2],
+        c: [TileVar; 4],
+        a_e5m2: bool,
+        b_e5m2: bool,
+    },
     /// Byte offset into packed U32 storage, sign or zero extended to F32.
     LoadByte {
         dest: TileVar,

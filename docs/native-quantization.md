@@ -1,8 +1,9 @@
 # Post-training quantization of native Rust models
 
 Use `tnsr-hf quantize` on a completed `rust-lm` or `rust-grpo` Safetensors
-bundle. **Q8_0 is the default**. Use Q4_0 when footprint matters and check
-quality on the intended workload. Use FP32 to isolate conversion or runtime
+bundle. **Q8_0 is the default** for these sources. Use Q4_0 when footprint
+matters and check quality on the intended workload.
+Use FP32 to isolate conversion or runtime
 errors. The result is a single CPU inference file with an embedded native
 v1 byte-pair tokenizer. Keep the original bundle for training and restart.
 
@@ -24,6 +25,19 @@ done
 "$hf" generate "$out/q8_0.gguf" 'fn main() {' --raw --tokens 4
 ```
 
+To keep the tied embedding and output head at higher precision than the
+other matrices, supply a separate embedding format.
+
+```sh
+"$hf" quantize "$SOURCE" "$TOKENIZER" "$out/mixed.gguf" \
+    --format q4_0 --embedding-format q8_0
+```
+
+For a [quantization-aware training](quantization-aware-training.md)
+checkpoint (`rust-qat`), export defaults to the saved deployment policy.
+An explicit `--format` resets both roles, then `--embedding-format`
+overrides the token table. Each flag accepts `f32`, `q8_0` and `q4_0`.
+
 The exporter verifies the source descriptor and payload hashes, including any
 optimizer, and checks the tokenizer digest against checkpoint state when
 present. The source bundle is read into host memory. Optimizer storage is
@@ -40,7 +54,9 @@ same model. A weight threshold alone cannot establish task accuracy.
 
 ## Layout and compatibility
 
-- GGUF v3 stores the native `tnsr` architecture, version 1. Native parameter
+- GGUF v3 stores the native `tnsr` architecture. Uniform exports retain
+  version 1. Mixed exports use version 2 with `tnsr.format` for projections
+  and `tnsr.embedding_format` for the shared token table. Native parameter
   names, packed QKV order, grouped-query heads, tied embeddings, layer reuse
   and local/global attention are preserved. Each logical layer has independent
   KV state. The decoder reads packed rows on demand and accumulates in FP32.

@@ -115,7 +115,9 @@ target/release/tnsr-serve --model /path/to/qwen.gguf --id coder --cuda
 ```
 
 For native Rust LM and GRPO checkpoints, [post-training quantization](docs/native-quantization.md)
-exports a standalone Q8_0 or Q4_0 CPU model while preserving the training bundle.
+exports a standalone CPU model with Q8_0, Q4_0 or mixed weights.
+[Quantization-aware training](docs/quantization-aware-training.md) can
+fine-tune those models on CPU and check exported logits against the training graph.
 
 See the [model qualification results](docs/local-model-qualification.md)
 for supported inputs and GPU memory requirements. The

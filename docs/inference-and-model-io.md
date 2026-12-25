@@ -101,7 +101,9 @@ with an expanded copy of a large quantized model.
 
 [Native post-training quantization](native-quantization.md) covers FP32,
 Q8_0 and Q4_0 exports that retain the training model’s layer schedule and
-attention windows for CPU inference.
+attention windows for CPU inference. [CPU quantization-aware training](quantization-aware-training.md)
+uses the same block rounding and mixed weight policy, with restartable
+FP32 masters and an export parity check.
 
 Keep the GGUF binary parser in `tnsr-io` and the mapping from GGUF keys
 to decoder roles in a `tnsr-lm` adapter. Pass plain metadata and tensor

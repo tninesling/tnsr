@@ -639,8 +639,8 @@ impl TileGraph {
         builder.finish()
     }
 
-    #[allow(dead_code)]
-    fn lower_matmul_region(region: &MatMulRegion, region_id: usize) -> Result<TileIR> {
+    /// Lower one planned matrix region without rebuilding the surrounding graph.
+    pub fn lower_matmul_region(region: &MatMulRegion, region_id: usize) -> Result<TileIR> {
         let operand = |value| {
             region
                 .inputs

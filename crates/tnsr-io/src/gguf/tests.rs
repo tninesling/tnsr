@@ -3,6 +3,14 @@ use crate::TensorView;
 use ring::digest::{SHA256, digest};
 use serde_json::json;
 
+fn hash(bytes: &[u8]) -> String {
+    digest(&SHA256, bytes)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 #[test]
 fn gguf_dense_roundtrip() -> Result<()> {
     let metadata = Metadata::from([
@@ -50,6 +58,10 @@ fn scalar_blocks_match_llama_cpp_reference() -> Result<()> {
     // scales are powers of two to make exact bit comparisons portable.
     for (encoding, expected) in [
         (
+            Encoding::Q4_0,
+            "aba43eccd284db796a4fdc578901ba2d1436e26d532dfcd7b49735831b2a43a1",
+        ),
+        (
             Encoding::Q4K,
             "c8ead0e9fd9d6e228dc284ff4977fffbd47d2afcb4aaaf456080143f7efa0f42",
         ),
@@ -70,7 +82,7 @@ fn scalar_blocks_match_llama_cpp_reference() -> Result<()> {
         let mut block: Vec<u8> = (0..size).map(|i| (37 * i + 13).to_le_bytes()[0]).collect();
         match encoding {
             Encoding::Q6K => block[208..].copy_from_slice(&[0, 0x38]),
-            Encoding::Q8_0 => block[..2].copy_from_slice(&[0, 0x38]),
+            Encoding::Q8_0 | Encoding::Q4_0 => block[..2].copy_from_slice(&[0, 0x38]),
             _ => block[..4].copy_from_slice(&[0, 0x38, 0, 0x34]),
         }
         assert!(encoding.decode(&block[..size - 1]).is_err());
@@ -80,12 +92,7 @@ fn scalar_blocks_match_llama_cpp_reference() -> Result<()> {
             .into_iter()
             .flat_map(f32::to_le_bytes)
             .collect::<Vec<_>>();
-        let actual: String = digest(&SHA256, &bytes)
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(actual, expected, "{encoding:?}");
+        assert_eq!(hash(&bytes), expected, "{encoding:?}");
     }
     assert_eq!(Encoding::F16.decode(&[0, 0x38])?, [0.5]);
     assert_eq!(Encoding::Bf16.decode(&[0, 0xbf])?, [-0.5]);
@@ -171,13 +178,6 @@ fn q8_export_matches_reference_and_preserves_other_tensors() -> Result<()> {
     let tensor = &result.tensors["matrix"];
     assert_eq!(tensor.encoding(), Encoding::Q8_0);
     // Fixed Python gguf 0.19.0 quantize/dequantize on the same two rows.
-    let hash = |bytes: &[u8]| {
-        digest(&SHA256, bytes)
-            .as_ref()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    };
     assert_eq!(
         hash(tensor.data()),
         "7bc3d0c3e8bd21ac7da798faafc7003071fc1411936519aced9b58f12010c147"
@@ -205,6 +205,106 @@ fn q8_export_matches_reference_and_preserves_other_tensors() -> Result<()> {
             TensorView::from_f32(vec![1, 32], &[invalid; 32])?,
         );
         assert!(encode_q8(&metadata, &tensors).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn policy_quantizes_only_aligned_matrices_and_keeps_legacy_encoders() -> Result<()> {
+    let tensors = TensorMap::from([
+        ("vector".into(), TensorView::from_f32(vec![32], &[1.; 32])?),
+        (
+            "short".into(),
+            TensorView::from_f32(vec![2, 16], &[2.; 32])?,
+        ),
+        (
+            "cube".into(),
+            TensorView::from_f32(vec![1, 1, 32], &[3.; 32])?,
+        ),
+    ]);
+    let metadata = Metadata::from([
+        ("general.file_type".into(), json!(7)),
+        ("general.quantization_version".into(), json!(2)),
+    ]);
+    for policy in [Quantization::Q4_0, Quantization::Q8_0] {
+        let dense = Gguf::decode(encode_quantized(&metadata, &tensors, policy)?)?;
+        assert_eq!(dense.metadata["general.file_type"], 0);
+        assert!(!dense.metadata.contains_key("general.quantization_version"));
+        for (name, view) in &tensors {
+            assert_eq!(policy.encoding(view.shape()), Encoding::F32);
+            assert_eq!(dense.tensors[name].data(), view.data());
+        }
+    }
+    let mut tensors = tensors;
+    tensors.insert(
+        "matrix".into(),
+        TensorView::from_f32(vec![1, 32], &[4.; 32])?,
+    );
+    let metadata = Metadata::new();
+    assert_eq!(
+        encode_quantized(&metadata, &tensors, Quantization::F32)?,
+        encode(&metadata, &tensors)?
+    );
+    assert_eq!(
+        encode_quantized(&metadata, &tensors, Quantization::Q8_0)?,
+        encode_q8(&metadata, &tensors)?
+    );
+    Ok(())
+}
+
+#[test]
+fn q4_export_matches_reference_with_both_extremum_signs() -> Result<()> {
+    // Python gguf 0.19.0 quantize and dequantize, including signed zero,
+    // tied peaks, halfway codes and scales that round to binary16.
+    let mut matrix = vec![0.; 96];
+    matrix[32..38].copy_from_slice(&[8., -8., 0.5, -0.5, 1.5, -1.5]);
+    matrix[64..70].copy_from_slice(&[-8., 8., 0.5, -0.5, 1.5, -1.5]);
+    matrix.extend((0_i16..64).map(|i| f32::from(i - 36) / 31.));
+    matrix.extend((0_i16..32).map(|i| f32::from(i) * 0.00001));
+    let tensors = TensorMap::from([
+        ("matrix".into(), TensorView::from_f32(vec![3, 64], &matrix)?),
+        ("norm".into(), TensorView::from_f32(vec![32], &[2.; 32])?),
+    ]);
+    let policy = Quantization::Q4_0;
+    let file = Gguf::decode(encode_quantized(&Metadata::new(), &tensors, policy)?)?;
+    assert_eq!(file.metadata["general.file_type"], 2);
+    assert_eq!(file.metadata["general.quantization_version"], 2);
+    assert_eq!(file.tensors["norm"].data(), tensors["norm"].data());
+    let tensor = &file.tensors["matrix"];
+    assert_eq!(tensor.encoding(), Encoding::Q4_0);
+    assert_eq!(tensor.encoding(), policy.encoding(tensor.shape()));
+    assert_eq!(tensor.data().len(), 6 * 18);
+    assert_eq!(
+        hash(tensor.data()),
+        "10fc7001a3231227891d9808643530e5fab602548aca60a415d2b5ba1980cb78"
+    );
+    let values = tensor.to_f32()?;
+    assert_eq!(
+        hash(
+            &values
+                .iter()
+                .flat_map(|f| f.to_le_bytes())
+                .collect::<Vec<_>>()
+        ),
+        "253fbcf85a02aea5b8ae1b187b5c1fa0b5122824752d5ee1d31c3362e37d0b75"
+    );
+    for (i, row) in values.chunks_exact(64).enumerate() {
+        assert_eq!(tensor.row(i)?, row);
+    }
+    assert!(tensor.row(3).is_err());
+    Ok(())
+}
+
+#[test]
+fn q4_rejects_invalid_scales_and_partial_blocks() -> Result<()> {
+    let mut block = [0; 18];
+    block[..2].copy_from_slice(&[0, 0x7c]);
+    assert!(Encoding::Q4_0.decode(&block).is_err());
+    assert!(Encoding::Q4_0.row_bytes(16).is_err());
+    for invalid in [f32::NAN, f32::MAX, f32::MIN_POSITIVE] {
+        let view = TensorView::from_f32(vec![1, 32], &[invalid; 32])?;
+        let tensors = TensorMap::from([("matrix".into(), view)]);
+        assert!(encode_quantized(&Metadata::new(), &tensors, Quantization::Q4_0).is_err());
     }
     Ok(())
 }

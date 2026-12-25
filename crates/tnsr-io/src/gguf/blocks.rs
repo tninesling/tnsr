@@ -13,6 +13,7 @@ pub enum Encoding {
     Q5K,
     Q6K,
     Q8_0,
+    Q4_0,
 }
 
 impl Encoding {
@@ -20,6 +21,7 @@ impl Encoding {
         Ok(match code {
             0 => Self::F32,
             1 => Self::F16,
+            2 => Self::Q4_0,
             8 => Self::Q8_0,
             12 => Self::Q4K,
             13 => Self::Q5K,
@@ -35,6 +37,7 @@ impl Encoding {
             Self::F32 => (1, 4),
             Self::F16 | Self::Bf16 => (1, 2),
             Self::Q8_0 => (32, 34),
+            Self::Q4_0 => (32, 18),
             Self::Q4K => (256, 144),
             Self::Q5K => (256, 176),
             Self::Q6K => (256, 210),
@@ -71,6 +74,16 @@ impl Encoding {
                 Self::Q8_0 => {
                     let scale = fp16(block, 0);
                     out.extend(block[2..].iter().map(|&v| scale * signed(v)));
+                }
+                Self::Q4_0 => {
+                    let scale = fp16(block, 0);
+                    for shift in [0, 4] {
+                        out.extend(
+                            block[2..]
+                                .iter()
+                                .map(|&v| scale * (f32::from((v >> shift) & 15) - 8.)),
+                        );
+                    }
                 }
                 Self::Q4K | Self::Q5K => affine(block, &mut out),
                 Self::Q6K => symmetric(block, &mut out),
@@ -148,31 +161,65 @@ fn symmetric(block: &[u8], out: &mut Vec<f32>) {
     }
 }
 
-// Follow GGML quantize_row_q8_0_ref: use the original FP32 reciprocal for
-// rounding (ties away from zero), even though the stored scale is FP16.
-pub(super) fn write_q8(output: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_packed(output: &mut Vec<u8>, bytes: &[u8], encoding: Encoding) -> Result<()> {
     let (words, tail) = bytes.as_chunks::<4>();
     let (blocks, rest) = words.as_chunks::<32>();
     ensure!(
         tail.is_empty() && rest.is_empty(),
-        "incomplete Q8_0 input block"
+        "incomplete {encoding:?} input block"
     );
     for block in blocks {
         let values = block.map(f32::from_le_bytes);
-        let peak = values.iter().map(|x| x.abs()).fold(0., f32::max);
-        let d = peak / 127.;
-        let scale = f16::from_f32(d);
-        ensure!(
-            scale.is_finite() && (peak == 0. || scale > f16::ZERO),
-            "Q8_0 scale out of FP16 range"
-        );
-        output.extend(scale.to_le_bytes());
-        let inverse = if peak == 0. { 0. } else { d.recip() };
-        for x in values {
-            let code = (x * inverse).round();
-            ensure!((-127.0..=127.0).contains(&code), "invalid Q8_0 code");
-            output.extend((code as i8).to_le_bytes());
+        match encoding {
+            Encoding::Q8_0 => write_q8(output, values)?,
+            Encoding::Q4_0 => write_q4(output, values)?,
+            _ => bail!("unsupported export encoding {encoding:?}"),
         }
+    }
+    Ok(())
+}
+
+// Follow GGML quantize_row_q8_0_ref: use the original FP32 reciprocal for
+// rounding (ties away from zero), even though the stored scale is FP16.
+fn write_q8(output: &mut Vec<u8>, values: [f32; 32]) -> Result<()> {
+    let peak = values.iter().map(|x| x.abs()).fold(0., f32::max);
+    let d = peak / 127.;
+    let scale = f16::from_f32(d);
+    ensure!(
+        scale.is_finite() && (peak == 0. || scale > f16::ZERO),
+        "Q8_0 scale out of FP16 range"
+    );
+    output.extend(scale.to_le_bytes());
+    let inverse = if peak == 0. { 0. } else { d.recip() };
+    for x in values {
+        let code = (x * inverse).round();
+        ensure!((-127.0..=127.0).contains(&code), "invalid Q8_0 code");
+        output.extend((code as i8).to_le_bytes());
+    }
+    Ok(())
+}
+
+// GGML Q4_0 chooses the first signed extremum, mapping it to code zero.
+// Opposite-sign ties saturate at 15. Byte i pairs columns i and i + 16.
+fn write_q4(output: &mut Vec<u8>, values: [f32; 32]) -> Result<()> {
+    let mut peak = values[0];
+    for &x in &values[1..] {
+        if x.abs() > peak.abs() {
+            peak = x;
+        }
+    }
+    let d = peak / -8.;
+    let scale = f16::from_f32(d);
+    ensure!(
+        scale.is_finite() && (peak == 0. || scale != f16::ZERO),
+        "Q4_0 scale out of FP16 range"
+    );
+    output.extend(scale.to_le_bytes());
+    let inverse = if peak == 0. { 0. } else { d.recip() };
+    // Truncation after adding 8.5 implements GGML's asymmetric tie rule.
+    let code = |x: f32| (x * inverse + 8.5).clamp(0., 15.) as u8;
+    for i in 0..16 {
+        output.push(code(values[i]) | (code(values[i + 16]) << 4));
     }
     Ok(())
 }

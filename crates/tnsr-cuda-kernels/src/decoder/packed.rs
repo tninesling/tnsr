@@ -191,17 +191,7 @@ pub fn projection_tile(
         "packed projection offset exceeds output stride"
     );
     let x = Expr::BlockIdx(Dim::X);
-    // Keep the original single-token address expressions. Even multiply
-    // by one and add zero can change the PTX index optimization schedule.
-    let y = Expr::BlockIdx(Dim::Y);
-    let first = if tokens == 1 { y } else { y * tokens };
-    let at = |base: &Expr, i: usize, pitch: usize| {
-        if tokens == 1 {
-            base.clone()
-        } else {
-            base.clone() + index(i * pitch)
-        }
-    };
+    let first = Expr::BlockIdx(Dim::Y) * tokens;
     let mut b = ScalarBuilder::default();
     let sums: Vec<_> = (0..tokens).map(|_| b.var()).collect();
     let carries = sums
@@ -216,7 +206,7 @@ pub fn projection_tile(
         unpack(b, format, x.clone() * count + chunk, |b, col, weight| {
             let base = row.clone() + col;
             for (i, &sum) in sums.iter().enumerate() {
-                let value = b.load(global("input"), at(&base, i, input));
+                let value = b.load(global("input"), base.clone() + index(i * input));
                 b.set(sum, math(Add, sum, math(Mul, weight, value)));
             }
         });
@@ -242,7 +232,7 @@ pub fn projection_tile(
             let base = first * stride + index(offset) + x.clone();
             let bias = bias.then(|| b.load(global("bias"), x));
             for (i, mut result) in dots.into_iter().enumerate() {
-                let dest = at(&base, i, stride);
+                let dest = base.clone() + index(i * stride);
                 if let Some(value) = bias {
                     result = b.value(math(Add, result, value));
                 }

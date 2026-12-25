@@ -94,11 +94,19 @@ fn broadcast_source(pair: &LayerNormPair, mut n: NodeIndex) -> Option<NodeIndex>
     }
     Some(n)
 }
+/// Keep row lowering tied to the same primitive nodes as the edge audit.
+pub(super) struct Contract {
+    pub edges: Vec<(&'static str, NodeIndex, NodeIndex)>,
+    pub checkpoints: [NodeIndex; 8],
+    pub rounded: [NodeIndex; 4],
+    pub mean_term: NodeIndex,
+}
+
 /// Query exact primitive edges. A future dispatcher can activate only after all
 /// required edges are covered by original program evidence and PTX/SASS/device
 /// checks validate the preserved opportunities. This function does not run or
 /// change a plan, and does not assert any untested tail policy.
-fn queries(pair: &LayerNormPair) -> Option<Vec<(&'static str, NodeIndex, NodeIndex)>> {
+pub(super) fn contract(pair: &LayerNormPair) -> Option<Contract> {
     let cp = ssa::checkpoint_candidates(pair)?;
     let cc2 = arg(pair, pair.backward, 0)?;
     let cc1 = arg(pair, cc2, 0)?;
@@ -120,34 +128,48 @@ fn queries(pair: &LayerNormPair) -> Option<Vec<(&'static str, NodeIndex, NodeInd
                 && arg(pair, op.node, 0) == Some(pair.variance_plus_epsilon)
         })?
         .node;
-    Some(vec![
-        ("mean -> center", pair.mean, c),
-        ("center -> square", c, square),
-        ("square -> variance Mean", square, variance),
-        (
-            "variance Mean -> epsilon Add",
+    Some(Contract {
+        checkpoints: [
+            pair.mean,
+            c,
+            square,
             variance,
-            pair.variance_plus_epsilon,
-        ),
-        ("epsilon Add -> Log", pair.variance_plus_epsilon, log),
-        (
-            "inverse std -> normalized",
-            pair.inverse_std,
-            pair.normalized,
-        ),
-        ("normalized -> affine Mul", pair.normalized, affine),
-        ("affine Mul -> bias Add", affine, pair.forward),
-        ("quotient -> variance-gradient Sum", q, dv),
-        ("variance-gradient Sum -> dS scale", dv, ds),
-        ("dS scale -> first square VJP", ds, cp.first_square_vjp),
-        ("dS scale -> second square VJP", ds, cp.second_square_vjp),
-        ("direct center VJP -> first Add", cp.direct, cc1),
-        ("first square VJP -> first Add", cp.first_square_vjp, cc1),
-        ("second square VJP -> second Add", cp.second_square_vjp, cc2),
-        ("negative center VJP -> mean-gradient Sum", negative, dm),
-        ("mean-gradient Sum -> mean scale", dm, cp.mean_term),
-        ("mean scale -> inner dZ Add", cp.mean_term, pair.backward),
-    ])
+            q,
+            cp.direct,
+            cp.first_square_vjp,
+            cp.second_square_vjp,
+        ],
+        rounded: [pair.variance_plus_epsilon, ds, cc1, cc2],
+        mean_term: cp.mean_term,
+        edges: vec![
+            ("mean -> center", pair.mean, c),
+            ("center -> square", c, square),
+            ("square -> variance Mean", square, variance),
+            (
+                "variance Mean -> epsilon Add",
+                variance,
+                pair.variance_plus_epsilon,
+            ),
+            ("epsilon Add -> Log", pair.variance_plus_epsilon, log),
+            (
+                "inverse std -> normalized",
+                pair.inverse_std,
+                pair.normalized,
+            ),
+            ("normalized -> affine Mul", pair.normalized, affine),
+            ("affine Mul -> bias Add", affine, pair.forward),
+            ("quotient -> variance-gradient Sum", q, dv),
+            ("variance-gradient Sum -> dS scale", dv, ds),
+            ("dS scale -> first square VJP", ds, cp.first_square_vjp),
+            ("dS scale -> second square VJP", ds, cp.second_square_vjp),
+            ("direct center VJP -> first Add", cp.direct, cc1),
+            ("first square VJP -> first Add", cp.first_square_vjp, cc1),
+            ("second square VJP -> second Add", cp.second_square_vjp, cc2),
+            ("negative center VJP -> mean-gradient Sum", negative, dm),
+            ("mean-gradient Sum -> mean scale", dm, cp.mean_term),
+            ("mean scale -> inner dZ Add", cp.mean_term, pair.backward),
+        ],
+    })
 }
 /// Prove the original four row collectives, including their lane count. A
 /// consumer appearing only as a boundary Upload provides no tree evidence.
@@ -157,7 +179,9 @@ pub(super) fn row_trees_from_original_plan(
     original_to_plain: &HashMap<NodeIndex, NodeIndex>,
     pair: &LayerNormPair,
 ) -> Result<Option<HashSet<NodeIndex>>> {
-    let edges = queries(pair).context("LayerNorm ordered SSA anchors changed")?;
+    let edges = contract(pair)
+        .context("LayerNorm ordered SSA anchors changed")?
+        .edges;
     let consumer = |label| edges.iter().find(|edge| edge.0 == label).map(|edge| edge.2);
     let anchors = [
         (pair.mean, ReduceOp::Mean),
@@ -212,8 +236,9 @@ pub(super) fn from_original_plan(
     original_to_plain: &HashMap<NodeIndex, NodeIndex>,
     pair: &LayerNormPair,
 ) -> Result<Vec<Edge>> {
-    queries(pair)
+    contract(pair)
         .context("LayerNorm ordered SSA anchors changed")?
+        .edges
         .into_iter()
         .map(|(label, producer, consumer)| {
             let boundary = match (

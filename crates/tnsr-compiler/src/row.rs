@@ -2,6 +2,9 @@
 use crate::tensor::{BinaryOp, ReduceOp, UnaryOp};
 use anyhow::{Result, ensure};
 
+mod lower;
+pub use lower::{Precision, RowKernel};
+
 /// Input indexing within a logical matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RowLayout {
@@ -189,5 +192,65 @@ mod tests {
         assert!(schedule(&[], &[0]).is_err());
         assert!(schedule(&[Alias(1), Alias(0)], &[1]).is_err());
         assert!(schedule(&[Binary(BinaryOp::Add, 1, 1), Constant(1.0)], &[0]).is_err());
+    }
+
+    #[test]
+    fn center_rows_and_export_compact_means() -> Result<()> {
+        use crate::tile::{DType, ScalarMemory, Stmt};
+        use RowLayout::{Matrix, Row};
+        let ops = [
+            Input {
+                slot: 0,
+                layout: Matrix,
+            },
+            Reduce(ReduceOp::Mean, 0),
+            Alias(1),
+            Binary(BinaryOp::Sub, 0, 2),
+            Constant(13.),
+            Constant(13.),
+            Reduce(ReduceOp::Max, 3),
+        ];
+        let mut precision = [Precision::Ordinary; 7];
+        precision[6] = Precision::Checkpoint;
+        let mut kernel = RowKernel {
+            name: "center",
+            width: 16,
+            lanes: 8,
+            ops: &ops,
+            precision: &precision,
+            inputs: &[("x", DType::F32)],
+            outputs: &[("out", 3, Matrix), ("mean", 1, Row)],
+        };
+        let ir = kernel.lower()?;
+        assert_eq!(ir.shared_mem_bytes, 8 * size_of::<f32>());
+        let stmts = &ir.body.stmts;
+        assert_eq!(
+            stmts.iter().filter(|s| matches!(s, Stmt::Barrier)).count(),
+            4
+        );
+        let stores = |body: &[Stmt], target: &str| {
+            body.iter().filter(|stmt| {
+                matches!(stmt, Stmt::StoreScalar { target: ScalarMemory::Global(name), .. } if name == target)
+            }).count()
+        };
+        assert_eq!(stores(stmts, "out"), 2);
+        let Some(Stmt::If { body, .. }) = stmts.last() else {
+            panic!("expected a guarded row store")
+        };
+        assert_eq!(stores(&body.stmts, "mean"), 1);
+        let clean = RowKernel {
+            ops: &ops[..4],
+            precision: &precision[..4],
+            ..kernel
+        };
+        assert_eq!(ir.body.stmts.len(), clean.lower()?.body.stmts.len());
+        kernel.width = 17;
+        assert!(kernel.lower().is_err());
+        kernel.width = 8;
+        kernel.outputs = &[("bad", 3, Row)];
+        assert!(kernel.lower().is_err());
+        kernel.outputs = &[("bad", 3, RowLayout::Column)];
+        assert!(kernel.lower().is_err());
+        Ok(())
     }
 }

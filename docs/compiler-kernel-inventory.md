@@ -8,7 +8,7 @@ backward schedules because a cheaper forward pass can make backward costlier.
 | Family | Current specialization | Reusable compiler building block | What a replacement must preserve |
 | --- | --- | --- | --- |
 | SwiGLU | [Fixed FP32 schedule](../crates/tnsr-tile/src/tile/swiglu.rs) and [mixed CUDA matcher](../crates/tnsr-cuda/src/ptx/mixed/swiglu_pair.rs) | [Pointwise regions](../crates/tnsr-tile/src/tile/region.rs) and [fusion scoring](../crates/tnsr-compiler/src/fusion_cost.rs) | Primitive autodiff operand order, masks and escaping outputs. Mixed training also needs BF16 rounding boundaries and replay lifetimes. |
-| LayerNorm | [Paired rows](../crates/tnsr-cuda/src/ptx/mixed/layer_norm_pair.rs) | [Reduction regions](../crates/tnsr-tile/src/tile/reduction_region.rs) | Reduction order and access to normalized values for parameter gradients. |
+| LayerNorm | [Paired rows](../crates/tnsr-cuda/src/ptx/mixed/layer_norm_pair.rs) | [Row scheduling](../crates/tnsr-compiler/src/row.rs) and [ordered reduction trees](../crates/tnsr-tile/src/tile/row_tree.rs) | Reduction order and access to normalized values for parameter gradients. |
 | Adam and Muon | [Update and health kernels](../crates/tnsr-cuda-kernels/src/optimizer.rs) and [Muon stages](../crates/tnsr-cuda-kernels/src/optimizer/muon.rs) | Multiple pointwise outputs and reductions | Clipping and the health check before publishing any weights or moments. Matrix products remain separate. |
 | Softmax and indexed loss | [Attention normalization](../crates/tnsr-cuda/src/ptx/mixed/attention_softmax.rs) and [loss rows](../crates/tnsr-cuda/src/ptx/graph/indexed_loss.rs) | [Online normalization recognition](../crates/tnsr-compiler/src/plan/online.rs) | Masks, valid indices, nonfinite behavior and the selected reduction policy. |
 | GEMM | [NT128 with bias](../crates/tnsr-cuda/src/ptx/mixed/nt128_bias.rs) | [Matrix regions](../crates/tnsr-tile/src/tile/matmul_region.rs) and [schedules](../crates/tnsr-tile/src/tile/matmul_schedule.rs) | Layout, alignment, accumulator precision and device resource limits. |
@@ -98,3 +98,53 @@ reference median time divided by candidate median time to be at least
 resident activation pairs. Before retiring a specialization, check peak
 allocator use and end-to-end training separately, and confirm the change
 reduces specialized implementation code.
+
+## LayerNorm through row scheduling
+
+The [existing opt-in matcher](../crates/tnsr-cuda/src/ptx/mixed/layer_norm_pair.rs)
+still recognizes the exact primitive forward and autodiff graphs. The
+[adapter](../crates/tnsr-cuda/src/ptx/mixed/layer_norm_pair/kernel.rs) now
+binds their inputs, outputs and audited rounding points. It passes the
+operations to the compiler instead of reimplementing both formulas as CUDA
+kernel builders. The dispatch flags, supported shapes and fallback stay the
+same.
+
+The [scheduler](../crates/tnsr-compiler/src/row.rs) walks back from requested
+outputs and splits the live operations at each sum or mean. It propagates
+row invariance through broadcasts and arithmetic. The [lowering](../crates/tnsr-compiler/src/row/lower.rs)
+emits scalar operations once per lane for row-wide values, unrolls only
+the column-dependent work, and stores compact row outputs from lane zero.
+
+| Phase | First reduction | Second reduction | Exports |
+| --- | --- | --- | --- |
+| Forward | Mean of inputs | Mean of squared deviations | Affine output, normalized matrix, row mean, variance plus epsilon and inverse standard deviation |
+| Backward | Sum of variance derivatives | Sum of negative centered gradients | Input gradient |
+
+Binding the three saved row statistics in backward makes both forward
+reductions unreachable. The normalized matrix remains available to the
+separate gamma gradient. Beta and gamma column reductions stay outside
+these kernels.
+
+The original plan must still prove 18 edge contracts and four reduction
+trees. Each kernel uses 128 lanes, two distinct reduction scratch areas,
+a separate checkpoint area, 1,536 shared bytes and 16 uniform barriers.
+An unresolved final multiply/add policy rejects the backward kernel.
+Changing the tree, merging the two square-gradient products or dropping
+the saved normalized matrix would require new numerical evidence.
+
+Run the host checks with the following exact filters. These tests generate
+PTX offline. The sibling GPU tests require a separate device turn.
+
+```sh
+cargo test --locked -p tnsr-compiler -p tnsr-tile --lib -- row
+cargo test --locked -p tnsr-cuda --features cuda,decoder-test-support --lib -- \
+  ptx::mixed::layer_norm_pair::tests:: \
+  ptx::mixed::layer_norm_pair::boundaries::tests:: --test-threads=2
+```
+
+The [regression test](../crates/tnsr-cuda/src/ptx/mixed/layer_norm_pair/tests.rs)
+pins PTX fingerprints and argument metadata captured on `d73bab0`. For
+each of widths 512 and 1024, it checks forward and four backward variants
+covering F32/BF16 incoming storage and both legal contraction policies.
+Offline equivalence leaves GPU execution, measured latency and end-to-end
+training performance to be checked on hardware.

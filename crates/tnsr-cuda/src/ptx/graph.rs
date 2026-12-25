@@ -4402,12 +4402,12 @@ pub(crate) fn bf16_ldmatrix_nn_provider_expr(fragment: usize, k: usize) -> (Expr
     (c(k) + low + r, wc * 4usize + c(fragment * 16) + high)
 }
 
-/// Shared host-side schedule used by the test lowering and its network oracle.
-pub(crate) fn explicit_bf16_mma_transpose_pairs() -> Vec<(u32, usize, usize)> {
-    (0..3)
+/// Butterfly exchange pairs for the coalesced BF16 store and its network oracle.
+pub(crate) fn explicit_bf16_mma_transpose_pairs(stages: u32) -> Vec<(u32, usize, usize)> {
+    (0..stages)
         .flat_map(|bit| {
             let q = 1usize << bit;
-            (0..8)
+            (0..(1usize << stages))
                 .filter(move |j| j & q == 0)
                 .map(move |j| (4u32 << bit, j, j ^ q))
         })

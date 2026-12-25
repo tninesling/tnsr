@@ -1,4 +1,5 @@
-//! Bits-only 8x8 register transpose after scalar BF16 conversion.
+//! Bits-only 4x4 or 8x8 register transpose after scalar BF16 conversion.
+//! The 4x4 network uses the upper lane bit to select the next four rows.
 use super::*;
 use crate::ptx::instructions::SelpInst;
 fn select<'a>(
@@ -18,14 +19,26 @@ pub(in crate::ptx::graph) fn lower_store<'a>(
     bias: Option<&str>,
     n: usize,
 ) {
-    let normalized = ctx.tile_layouts[&src].normalizes_bf16_mma_addresses();
+    let layout = ctx.tile_layouts[&src];
+    let normalized = layout.normalizes_bf16_mma_addresses();
+    let rectangular = layout == TileLayout::Bf16MmaAccumulator128x64LdmatrixNn;
+    // Four groups of eight rows, two BF16 values per packed word.
+    let words = layout.explicit_bf16_mma_elements() / 8;
+    let stages = words.ilog2();
+    let bias = if rectangular {
+        debug_assert!(bias.is_none());
+        None
+    } else {
+        bias
+    };
     let accum = ctx.fragment_regs[&src].clone();
     let lane = Expr::ThreadIdx(Dim::X);
     let warp = Expr::ThreadIdx(Dim::Y);
     let row_base =
         Expr::BlockIdx(Dim::Y) * 128usize + Expr::FloorDiv(Box::new(warp.clone()), 2) * 32usize;
-    let col_base = Expr::BlockIdx(Dim::X) * 128usize + Expr::Mod(Box::new(warp), 2) * 64usize;
-    let predicates = (0..3)
+    let col_base =
+        Expr::BlockIdx(Dim::X) * (words * 16) + Expr::Mod(Box::new(warp), 2) * (words * 8);
+    let predicates = (0..stages)
         .map(|bit| {
             let flag = lower_expr(
                 func,
@@ -37,12 +50,14 @@ pub(in crate::ptx::graph) fn lower_store<'a>(
             p
         })
         .collect::<Vec<_>>();
+    let pairs = crate::ptx::graph::explicit_bf16_mma_transpose_pairs(stages);
     for rb in 0..4 {
         let mut packed = Vec::new();
-        for j in 0..8 {
+        for j in 0..words {
             let mut halves = Vec::new();
             for parity in 0..2 {
-                let index = 8 * ((rb / 2) * 4 + j / 2) + 4 * (j % 2) + 2 * (rb % 2) + parity;
+                let index =
+                    8 * ((rb / 2) * (words / 2) + j / 2) + 4 * (j % 2) + 2 * (rb % 2) + parity;
                 let mut value = accum[index].clone();
                 if let Some(bias) = bias {
                     let col = col_base.clone()
@@ -74,8 +89,8 @@ pub(in crate::ptx::graph) fn lower_store<'a>(
             });
             packed.push(word);
         }
-        for (mask, j0, j1) in crate::ptx::graph::explicit_bf16_mma_transpose_pairs() {
-            let bit = usize::try_from(mask.trailing_zeros() - 2).expect("three stage masks");
+        for &(mask, j0, j1) in &pairs {
+            let bit = usize::try_from(mask.trailing_zeros() - 2).expect("bounded transpose mask");
             let p = predicates[bit].clone();
             let selected = func.add_b32_register();
             select(
@@ -102,7 +117,14 @@ pub(in crate::ptx::graph) fn lower_store<'a>(
         }
         for (g, word) in packed.into_iter().enumerate() {
             let row = row_base.clone() + constant(rb * 8 + g);
-            let col = col_base.clone() + lane.clone() * 2usize;
+            let (row, col) = if rectangular {
+                (
+                    row + Expr::ShiftRight(Box::new(lane.clone()), 4) * 4usize,
+                    col_base.clone() + Expr::BitAnd(Box::new(lane.clone()), 15) * 2usize,
+                )
+            } else {
+                (row, col_base.clone() + lane.clone() * 2usize)
+            };
             let index = row * n + col;
             let index = if normalized {
                 crate::ptx::graph::normalized_mma_backend_expr(&index)

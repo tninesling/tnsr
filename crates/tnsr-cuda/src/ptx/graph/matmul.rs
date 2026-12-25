@@ -441,15 +441,10 @@ pub(super) fn store_bf16_mma_coalesced<'a>(
     bias: Option<&str>,
     n: usize,
 ) {
-    if ctx.tile_layouts[&src] == TileLayout::Bf16MmaAccumulator128x64LdmatrixNn {
-        debug_assert!(bias.is_none());
-        direct_bf16_mma::coalesced_nn_rectangular::lower_store(func, ctx, src, output, n);
-        return;
-    }
     direct_bf16_mma::coalesced::lower_store(func, ctx, src, output, bias, n);
 }
 
 #[cfg(test)]
 pub(super) fn nn_rect_provider(fragment: usize, k: usize) -> (Expr, Expr) {
-    direct_bf16_mma::ldmatrix_nn_rectangular::provider(fragment, k)
+    direct_bf16_mma::ldmatrix::rectangular_provider(fragment, k)
 }

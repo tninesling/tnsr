@@ -72,114 +72,97 @@ impl FusionRegion {
         let first = members.first().context("fusion region has no members")?;
         let shape = graph[*first].shape().clone();
         let member_set: HashSet<_> = members.iter().copied().collect();
-        let mut values = HashMap::new();
-        let mut inputs = Vec::new();
-        let mut operations = Vec::with_capacity(members.len());
-        let mut next_value = 0usize;
-
-        for &member in &members {
-            anyhow::ensure!(
-                graph[member].shape() == &shape,
-                "pointwise fusion region contains mismatched shapes"
-            );
-            let node_inputs = graph.inputs(member);
-            for &input in &node_inputs {
-                anyhow::ensure!(
-                    graph[input].shape() == &shape,
-                    "pointwise fusion input shape does not match its region"
-                );
-                if !member_set.contains(&input) && !values.contains_key(&input) {
-                    let value = RegionValue(next_value);
-                    next_value += 1;
-                    values.insert(input, value);
-                    inputs.push(RegionInput {
-                        node: input,
-                        value,
-                        tensor: VirtualTensor::identity(
-                            input,
-                            graph[input].shape().clone(),
-                            D::TILE_DTYPE,
-                        ),
-                        source_shape: graph[input].shape().clone(),
-                    });
+        let mut seen = HashSet::new();
+        let mut order = Vec::with_capacity(members.len());
+        for member in members {
+            for input in graph.inputs(member) {
+                if !member_set.contains(&input) && seen.insert(input) {
+                    order.push((input, true));
                 }
             }
-
-            let resolve = |position: usize| -> Result<RegionValue> {
-                let input = node_inputs.get(position).with_context(|| {
-                    format!("{} is missing operand {position}", graph[member].name())
-                })?;
-                values.get(input).copied().with_context(|| {
-                    format!("{} operand {position} is unavailable", graph[member].name())
-                })
-            };
-            let kind = match &graph[member] {
-                TensorGraphNode::Unary { op, .. } => {
-                    anyhow::ensure!(
-                        node_inputs.len() == 1,
-                        "unary region operation requires one input"
-                    );
-                    RegionOpKind::Unary {
-                        op: *op,
-                        input: resolve(0)?,
-                    }
-                }
-                TensorGraphNode::Binary { op, .. } => {
-                    anyhow::ensure!(
-                        node_inputs.len() == 2,
-                        "binary region operation requires two inputs"
-                    );
-                    RegionOpKind::Binary {
-                        op: *op,
-                        lhs: resolve(0)?,
-                        rhs: resolve(1)?,
-                    }
-                }
-                TensorGraphNode::Gt { .. } => {
-                    anyhow::ensure!(
-                        node_inputs.len() == 2,
-                        "Gt region operation requires two inputs"
-                    );
-                    RegionOpKind::Gt {
-                        lhs: resolve(0)?,
-                        rhs: resolve(1)?,
-                    }
-                }
-                TensorGraphNode::Mask { .. } => {
-                    anyhow::ensure!(
-                        node_inputs.len() == 2,
-                        "Mask region operation requires two inputs"
-                    );
-                    RegionOpKind::Mask {
-                        values: resolve(0)?,
-                        condition: resolve(1)?,
-                    }
-                }
-                _ => anyhow::bail!(
-                    "{} is not a pointwise region operation",
-                    graph[member].name()
-                ),
-            };
-            let output = RegionValue(next_value);
-            next_value += 1;
-            values.insert(member, output);
-            operations.push(RegionOp {
-                node: member,
-                output,
-                kind,
-            });
+            order.push((member, false));
         }
+        anyhow::ensure!(
+            output_nodes.iter().all(|n| member_set.contains(n)),
+            "fusion output is not a region member"
+        );
+        Self::from_order(graph, shape, order, &output_nodes)
+    }
 
+    /// Allocate SSA values in the requested order, including loads. A source
+    /// can be any node already available at the region boundary.
+    pub(super) fn from_order<D: crate::tile::TileDType, G>(
+        graph: &TensorGraph<D, G>,
+        shape: Shape,
+        order: Vec<(NodeIndex, bool)>,
+        output_nodes: &[NodeIndex],
+    ) -> Result<Self> {
+        let mut members = Vec::new();
+        let mut values = HashMap::with_capacity(order.len());
+        let mut inputs = Vec::new();
+        let mut operations = Vec::new();
+        for (node, source) in order {
+            anyhow::ensure!(
+                graph[node].shape() == &shape,
+                "pointwise fusion region contains mismatched shapes"
+            );
+            let value = RegionValue(values.len());
+            if source {
+                inputs.push(RegionInput {
+                    node,
+                    value,
+                    tensor: VirtualTensor::identity(node, shape.clone(), D::TILE_DTYPE),
+                    source_shape: shape.clone(),
+                });
+            } else {
+                let args = graph.inputs(node);
+                let get = |n| {
+                    values
+                        .get(n)
+                        .copied()
+                        .context("fusion operand is unavailable")
+                };
+                let kind = match (&graph[node], args.as_slice()) {
+                    (TensorGraphNode::Unary { op, .. }, [a]) => RegionOpKind::Unary {
+                        op: *op,
+                        input: get(a)?,
+                    },
+                    (TensorGraphNode::Binary { op, .. }, [a, b]) => RegionOpKind::Binary {
+                        op: *op,
+                        lhs: get(a)?,
+                        rhs: get(b)?,
+                    },
+                    (TensorGraphNode::Gt { .. }, [a, b]) => RegionOpKind::Gt {
+                        lhs: get(a)?,
+                        rhs: get(b)?,
+                    },
+                    (TensorGraphNode::Mask { .. }, [a, b]) => RegionOpKind::Mask {
+                        values: get(a)?,
+                        condition: get(b)?,
+                    },
+                    _ => anyhow::bail!(
+                        "{} is not a valid pointwise region operation",
+                        graph[node].name()
+                    ),
+                };
+                members.push(node);
+                operations.push(RegionOp {
+                    node,
+                    output: value,
+                    kind,
+                });
+            }
+            anyhow::ensure!(
+                values.insert(node, value).is_none(),
+                "duplicate fusion node"
+            );
+        }
         let outputs = output_nodes
-            .into_iter()
-            .map(|node| {
-                anyhow::ensure!(
-                    member_set.contains(&node),
-                    "fusion output is not a region member"
-                );
+            .iter()
+            .map(|&node| {
                 Ok(RegionOutput {
                     node,
-                    value: values[&node],
+                    value: *values.get(&node).context("fusion output missing")?,
                 })
             })
             .collect::<Result<_>>()?;

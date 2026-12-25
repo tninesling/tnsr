@@ -3,12 +3,15 @@
 //! bindings, PTX compilation, launches and captured programs.
 #![forbid(unsafe_code)]
 
+use tensor::BinaryOp;
+use tile::{Expr, ScalarBinaryOp, ScalarExpr};
 use tnsr_core::tensor;
 use tnsr_tile::tile;
 
 pub mod attention;
 pub mod decoder;
 pub mod linear;
+mod mma;
 pub mod norm;
 pub mod optimizer;
 
@@ -18,4 +21,12 @@ fn extent(dims: &[usize]) -> anyhow::Result<usize> {
     count
         .filter(|&n| n > 0 && i64::try_from(n).is_ok())
         .ok_or_else(|| anyhow::anyhow!("empty or overflowing kernel extent {dims:?}"))
+}
+
+fn index(n: usize) -> Expr {
+    Expr::Const(n as i64)
+}
+
+fn math(op: BinaryOp, a: impl Into<ScalarExpr>, b: impl Into<ScalarExpr>) -> ScalarExpr {
+    ScalarExpr::binary(ScalarBinaryOp::Arithmetic(op), a, b)
 }

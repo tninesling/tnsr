@@ -16,7 +16,18 @@ use tnsr_cuda_kernels::decoder::{
     rotary::{RotaryStep, swiglu},
 };
 
+/// Arithmetic used by full prompt chunks. Short chunks, decode and the
+/// final vocabulary projection always use the original FP32 dot products.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackedPrefill {
+    #[default]
+    F32,
+    /// Experimental. Round operands to BF16 and accumulate in FP32.
+    Bf16,
+}
+
 const CHUNK: usize = 32;
+const _: () = assert!(CHUNK == packed::Linear::BF16_TILE);
 const PARTS: usize = 16;
 const SPLIT_AT: usize = 512;
 const _: () = assert!(PARTS <= CHUNK && CHUNK <= SPLIT_AT);
@@ -85,6 +96,15 @@ impl Device {
         reserve_bytes: usize,
         angles: impl FnOnce() -> Result<Vec<f32>>,
     ) -> Result<Self> {
+        Self::new_with_prefill(weights, reserve_bytes, PackedPrefill::F32, angles)
+    }
+
+    pub fn new_with_prefill(
+        weights: Weights<'_>,
+        reserve_bytes: usize,
+        prefill: PackedPrefill,
+        angles: impl FnOnce() -> Result<Vec<f32>>,
+    ) -> Result<Self> {
         let plan = weights.plan()?;
         let shape = weights.shape();
         let (w, h) = (weights.width, weights.hidden);
@@ -95,6 +115,17 @@ impl Device {
         let context = CudaContext::new(0).context("initialize packed CUDA decoder on device 0")?;
         context.bind_to_thread()?;
         plan.check(cudarc::driver::result::mem_get_info()?.0, reserve_bytes)?;
+        if prefill == PackedPrefill::Bf16 {
+            let target = crate::ptx::PtxTarget::from_context(&context)?;
+            ensure!(
+                target.matmul_capabilities().bf16,
+                "BF16 prefill requires SM 8.0 or newer"
+            );
+            ensure!(
+                n == CHUNK && kv.is_multiple_of(CHUNK),
+                "BF16 prefill requires at least {CHUNK} positions and aligned KV widths"
+            );
+        }
         let stream = context.new_stream()?;
         let kernels = Kernels {
             embed: compile(&stream, packed::embedding(weights.embedding.format, w)?)?,
@@ -110,7 +141,7 @@ impl Device {
             angles.len() == shape.capacity * d && angles.iter().all(|a| a.is_finite()),
             "invalid rotary table"
         );
-        let mut programs = Programs::default();
+        let mut programs = Programs::new(prefill);
         let mut layers = Vec::with_capacity(weights.layers.len());
         for layer in weights.layers {
             let mut project = |j: usize, offset: usize| {
@@ -148,7 +179,15 @@ impl Device {
             embedding: stream.memcpy_stod(weights.embedding.data)?,
             angles: stream.memcpy_stod(&angles)?,
             final_norm: stream.memcpy_stod(&weights.final_norm)?,
-            output: programs.upload(&stream, weights.output, weights.vocab, 0, None, false)?,
+            // The vocabulary head only consumes the last row.
+            output: Programs::default().upload(
+                &stream,
+                weights.output,
+                weights.vocab,
+                0,
+                None,
+                false,
+            )?,
             meta: stream.alloc_zeros(1 + 2 * n)?,
             x: stream.alloc_zeros(n * w)?,
             residual: stream.alloc_zeros(n * w)?,

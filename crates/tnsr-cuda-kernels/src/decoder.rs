@@ -1,5 +1,6 @@
 //! Decoder attention over a bounded KV cache.
-pub mod packed;
+pub use crate::linear::packed;
+use crate::{index, math};
 pub mod prefill;
 pub mod rotary;
 use crate::tensor::BinaryOp;
@@ -20,12 +21,6 @@ pub struct AttentionScan {
     pub dtype: DType,
 }
 
-fn index(n: usize) -> Expr {
-    Expr::Const(n as i64)
-}
-fn math(op: BinaryOp, a: impl Into<ScalarExpr>, b: impl Into<ScalarExpr>) -> ScalarExpr {
-    ScalarExpr::binary(ScalarBinaryOp::Arithmetic(op), a, b)
-}
 fn prefix() -> Expr {
     Expr::Var("prefix".into())
 }

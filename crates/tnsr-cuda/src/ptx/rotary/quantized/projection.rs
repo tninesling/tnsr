@@ -1,30 +1,35 @@
 use super::*;
 use std::collections::BTreeMap;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct Key {
-    format: PackedFormat,
-    cols: usize,
-    stride: usize,
-    offset: usize,
-    bias: bool,
-    residual: bool,
+#[derive(Clone)]
+struct Kernels {
+    dot: [CudaFunction; 2],
+    full: Option<(CudaFunction, LaunchConfig)>,
 }
 
 #[derive(Default)]
-pub(super) struct Programs(BTreeMap<Key, [CudaFunction; 2]>);
+pub(super) struct Programs {
+    prefill: PackedPrefill,
+    cache: BTreeMap<packed::Linear, Kernels>,
+}
 
 pub(super) const TILE: usize = 8;
 
 pub(super) struct Projection {
-    kernels: [CudaFunction; 2],
+    kernels: Kernels,
     bytes: CudaSlice<u8>,
     bias: Option<Buffer>,
-    key: Key,
-    rows: usize,
+    key: packed::Linear,
 }
 
 impl Programs {
+    pub(super) fn new(prefill: PackedPrefill) -> Self {
+        Self {
+            prefill,
+            cache: BTreeMap::new(),
+        }
+    }
+
     pub(super) fn upload(
         &mut self,
         stream: &Arc<CudaStream>,
@@ -39,7 +44,8 @@ impl Programs {
                 && bias.is_none_or(|b| b.len() == m.rows),
             "invalid packed projection slice"
         );
-        let key = Key {
+        let key = packed::Linear {
+            rows: m.rows,
             format: m.format,
             cols: m.cols,
             stride,
@@ -47,7 +53,7 @@ impl Programs {
             bias: bias.is_some(),
             residual,
         };
-        if let std::collections::btree_map::Entry::Vacant(e) = self.0.entry(key) {
+        if let std::collections::btree_map::Entry::Vacant(e) = self.cache.entry(key) {
             let build = |tile| {
                 compile(
                     stream,
@@ -56,14 +62,26 @@ impl Programs {
                     )?,
                 )
             };
-            e.insert([build(1)?, build(TILE)?]);
+            let full = if self.prefill == PackedPrefill::Bf16 {
+                let config = LaunchConfig {
+                    grid_dim: key.bf16_grid(CHUNK)?,
+                    block_dim: packed::Linear::BF16_BLOCK,
+                    shared_mem_bytes: 0,
+                };
+                Some((compile(stream, key.bf16_ir()?)?, config))
+            } else {
+                None
+            };
+            e.insert(Kernels {
+                dot: [build(1)?, build(TILE)?],
+                full,
+            });
         }
         Ok(Projection {
-            kernels: self.0[&key].clone(),
+            kernels: self.cache[&key].clone(),
             bytes: stream.memcpy_stod(m.data)?,
             bias: bias.map(|b| stream.memcpy_stod(b)).transpose()?,
             key,
-            rows: m.rows,
         })
     }
 }
@@ -104,7 +122,14 @@ impl Projection {
             && output.len() >= padded * k.stride
             && residual.is_none_or(|x| x.len() >= padded * k.stride);
         let rows = if tiled { groups } else { tokens };
-        let mut launch = stream.launch_builder(&self.kernels[usize::from(tiled)]);
+        let (kernel, config) = match &self.kernels.full {
+            Some((kernel, config)) if tokens == CHUNK => (kernel, *config),
+            _ => (
+                &self.kernels.dot[usize::from(tiled)],
+                grid(k.rows, rows, 32)?,
+            ),
+        };
+        let mut launch = stream.launch_builder(kernel);
         launch.arg(&self.bytes).arg(&self.bytes).arg(input);
         if let Some(b) = &self.bias {
             launch.arg(b);
@@ -116,8 +141,9 @@ impl Projection {
         // SAFETY: The program key fixes the argument list and output stride.
         // Both read-only pointers address the same checked allocation. Byte
         // instructions need no alignment, and all FP16 offsets are even.
+        // BF16 launches use exactly CHUNK live rows and a validated complete grid.
         unsafe {
-            launch.launch(grid(self.rows, rows, 32)?)?;
+            launch.launch(config)?;
         }
         Ok(())
     }

@@ -3,7 +3,7 @@
 //! Bind the same read-only storage twice, as packed U32 bytes and as
 //! F16 scales. Scale offsets are in halves, even for Q6_K's
 //! 210-byte blocks, whose starts need not be aligned to a U32 boundary.
-use super::{index, math};
+mod matmul;
 use crate::tensor::{
     BinaryOp::{Add, Mul, Sub},
     ReduceOp,
@@ -12,7 +12,9 @@ use crate::tile::{
     Block, DType, Dim, Expr, KernelParam, LoopCarry, ScalarBuilder, ScalarExpr as S, ScalarMemory,
     ScalarPredicate, Stmt, TileIR, TileVar,
 };
+use crate::{index, math};
 use anyhow::{Result, ensure};
+pub use matmul::Linear;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Ord, PartialOrd)]
 pub enum Format {

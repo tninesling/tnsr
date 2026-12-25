@@ -400,4 +400,6 @@ pub use cuda::CudaDecoder;
 #[cfg(feature = "cuda")]
 mod quantized;
 #[cfg(feature = "cuda")]
-pub use quantized::{CudaMemoryPlan, CudaPlan, CudaSession, PackedFormat, PackedMatrix};
+pub use quantized::{
+    CudaMemoryPlan, CudaPlan, CudaSession, PackedFormat, PackedMatrix, PackedPrefill,
+};

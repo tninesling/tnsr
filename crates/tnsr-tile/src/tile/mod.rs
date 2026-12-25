@@ -7,8 +7,8 @@ mod index_egraph;
 mod index_optimization;
 pub mod ir;
 mod layout;
-#[cfg(any(feature = "cuda", test))]
 mod matmul_copy;
+mod matmul_search;
 pub mod shared_layout;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
@@ -41,7 +41,7 @@ pub mod online_region;
 pub mod reduction_region;
 pub mod row_tree;
 pub use online_region::{OnlineConsumer, OnlineExpr, OnlineRegion};
-mod pointwise;
+pub mod pointwise;
 pub mod region;
 pub use pointwise::F32Pointwise;
 pub mod scalar;

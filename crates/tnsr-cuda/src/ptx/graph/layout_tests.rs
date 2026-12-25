@@ -91,3 +91,72 @@ fn standalone_layout_cuda_matches_source_offsets() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn legacy_layout_statements_match_canonical_loads() -> anyhow::Result<()> {
+    for (expr, _, _) in cases() {
+        let graph: TensorGraph<f32> = expr.into();
+        let mut tiles = TileGraph::from_graph(&graph);
+        let expected = PtxGraph::from(tiles.clone()).to_ptx();
+        let node = graph.toposort().pop().unwrap();
+        let input_shape = graph[graph.inputs(node)[0]].shape().clone();
+        let load = tiles.graph[node]
+            .body
+            .stmts
+            .iter_mut()
+            .find(|s| matches!(s, Stmt::Load { .. }))
+            .unwrap();
+        let Stmt::Load { dest, .. } = *load else {
+            unreachable!()
+        };
+        *load = match &graph[node] {
+            crate::graph::TensorGraphNode::Permute { axes, shape } => Stmt::Reindex {
+                dest,
+                src: dest,
+                input_shape,
+                output_shape: shape.clone(),
+                axes: axes.clone(),
+            },
+            crate::graph::TensorGraphNode::BroadcastAxis { axis, shape } => Stmt::BroadcastAxis {
+                dest,
+                src: dest,
+                input_shape,
+                output_shape: shape.clone(),
+                axis: *axis,
+            },
+            _ => unreachable!(),
+        };
+        assert_eq!(expected, PtxGraph::from(tiles).to_ptx());
+    }
+    Ok(())
+}
+
+#[test]
+fn typed_embedding_uses_indexed_scalar_loads() -> anyhow::Result<()> {
+    use crate::tensor::IndexTensor;
+    for width in [1, 7, 64] {
+        let weights = TensorExpr::<f32>::input("w", vec![12, width]);
+        for typed in [false, true] {
+            let expr = if typed {
+                weights
+                    .clone()
+                    .embedding_indices(IndexTensor::constant(vec![5, 0, 5], vec![3])?)
+            } else {
+                weights.clone().embedding(TensorExpr::input("ids", vec![3]))
+            };
+            let graph: TensorGraph<f32> = expr.into();
+            let mut tiles = TileGraph::from_graph(&graph);
+            tiles.optimize_indices()?;
+            let out = graph.toposort().pop().unwrap();
+            let body = &tiles.graph[out].body.stmts;
+            assert_eq!(
+                body.iter().any(|s| matches!(s, Stmt::LoadIndex { .. })),
+                typed
+            );
+            let src = PtxGraph::from(tiles).to_ptx();
+            assert_eq!(src.contains("ld.global.u32"), typed);
+            assert!(src.contains("st.global.f32"));
+        }
+    }
+    Ok(())
+}

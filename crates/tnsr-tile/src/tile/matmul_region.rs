@@ -30,6 +30,24 @@ pub struct MatMulRegion {
 }
 
 impl MatMulRegion {
+    /// External values loaded once per output element, in binding order.
+    /// A matrix operand can also be an input to the epilogue.
+    pub fn epilogue_inputs(&self) -> impl Iterator<Item = (usize, &RegionInput)> {
+        self.inputs.iter().enumerate().filter(|(_, input)| {
+            self.epilogue_operations
+                .iter()
+                .any(|operation| match operation.kind {
+                    RegionOpKind::Unary { input: value, .. } => value == input.value,
+                    RegionOpKind::Binary { lhs, rhs, .. } | RegionOpKind::Gt { lhs, rhs } => {
+                        lhs == input.value || rhs == input.value
+                    }
+                    RegionOpKind::Mask { values, condition } => {
+                        values == input.value || condition == input.value
+                    }
+                })
+        })
+    }
+
     /// Prove async groups independently; an unaligned operand can use scalar
     /// staging in the other stage while aligned copies overlap its loads.
     #[cfg(feature = "cuda")]
@@ -46,7 +64,6 @@ impl MatMulRegion {
     }
 
     /// Evaluate a candidate schedule without modifying the region or its input maps.
-    #[cfg(feature = "cuda")]
     pub fn pipeline_schedule(
         &self,
         base: super::MatMulSchedule,

@@ -11,15 +11,17 @@ struct Fiber<'a> {
 }
 
 impl<'a> Fiber<'a> {
+    fn serial(func: &mut Function<'a>) -> Self {
+        Self {
+            output: global_linear_tid(func),
+            lane: Operand::imm_u64(0),
+            threads: 1,
+        }
+    }
+
     fn new(func: &mut Function<'a>, ctx: &LoweringContext<'a>, region: &ReductionRegion) -> Self {
         let thread_count = match region.schedule {
-            ReductionSchedule::Serial => {
-                return Self {
-                    output: global_linear_tid(func),
-                    lane: Operand::imm_u64(0),
-                    threads: 1,
-                };
-            }
+            ReductionSchedule::Serial => return Self::serial(func),
             ReductionSchedule::Subgroup { width } => u64::from(width),
             ReductionSchedule::Block { threads } => u64::from(threads),
         };
@@ -57,20 +59,26 @@ impl<'a> Fiber<'a> {
         }
     }
 
-    fn base(&self, func: &mut Function<'a>, region: &ReductionRegion) -> (Operand<'a, U64>, usize) {
-        let input_strides = contiguous_strides(&region.input_shape);
-        let output_strides = contiguous_strides(&region.output_shape);
+    fn base(
+        &self,
+        func: &mut Function<'a>,
+        input_shape: &[usize],
+        output_shape: &[usize],
+        axis: usize,
+    ) -> (Operand<'a, U64>, usize) {
+        let input_strides = contiguous_strides(input_shape);
+        let output_strides = contiguous_strides(output_shape);
         let base_offset = func.add_u64_register();
         func.add_inst(Inst::mov_u64(base_offset.clone(), Operand::imm_u64(0)));
-        for dimension in 0..region.output_shape.len() {
-            if dimension == region.axis {
+        for dimension in 0..output_shape.len() {
+            if dimension == axis {
                 continue;
             }
             let coordinate = decode_coordinate(
                 func,
                 self.output.clone(),
                 output_strides[dimension],
-                region.output_shape[dimension],
+                output_shape[dimension],
             );
             let contribution = multiply_u64(func, coordinate, input_strides[dimension]);
             func.add_inst(Inst::add_u64(
@@ -80,7 +88,7 @@ impl<'a> Fiber<'a> {
             ));
         }
 
-        (base_offset, input_strides[region.axis])
+        (base_offset, input_strides[axis])
     }
 }
 
@@ -97,6 +105,54 @@ pub(super) fn fold<'a>(
     func.add_inst(combine(acc.clone(), acc.clone(), value));
 }
 
+fn element_offset<'a>(
+    func: &mut Function<'a>,
+    base: &Operand<'a, U64>,
+    stride: usize,
+    counter: Operand<'a, U64>,
+) -> Operand<'a, U64> {
+    let contribution = multiply_u64(func, counter, stride);
+    let input_offset = func.add_u64_register();
+    func.add_inst(Inst::add_u64(
+        input_offset.clone(),
+        base.clone(),
+        contribution,
+    ));
+    input_offset
+}
+
+/// Bare strict reductions share fiber addressing, the counted loop and the
+/// FP32 fold with regions, but take the public single-input kernel ABI.
+pub(super) fn lower_axis<'a>(
+    func: &mut Function<'a>,
+    ctx: &mut LoweringContext<'a>,
+    dest: Operand<'a, F32>,
+    op: ReduceOp,
+    axis: usize,
+    input_shape: &[usize],
+    output_shape: &[usize],
+) {
+    let fiber = Fiber::serial(func);
+    let (base, stride) = fiber.base(func, input_shape, output_shape, axis);
+    let limit = input_shape[axis];
+    let acc = func.add_f32_register();
+    func.add_inst(Inst::mov_f32(
+        acc.clone(),
+        Operand::imm_f32(op.identity_f32()),
+    ));
+    let state = begin_counted_loop(func, ctx, "reduce_axis", limit);
+    let offset = element_offset(func, &base, stride, state.counter.clone());
+    let value = load_param_f32_at(func, ctx, "input", offset);
+    fold(func, op, &acc, value);
+    end_counted_loop(func, state);
+    // The standalone operation historically divides even for an empty mean.
+    if op == ReduceOp::Mean {
+        func.add_inst(Inst::div_f32(dest, acc, Operand::imm_f32(limit as f32)));
+    } else {
+        func.add_inst(Inst::mov_f32(dest, acc));
+    }
+}
+
 /// Recompute full-domain producers in the second pass only when the
 /// epilogue needs the original per-element values alongside the reduction.
 pub(super) fn produce<'a>(
@@ -108,13 +164,7 @@ pub(super) fn produce<'a>(
     counter: Operand<'a, U64>,
     values: &mut HashMap<RegionValue, Operand<'a, F32>>,
 ) -> Operand<'a, U64> {
-    let contribution = multiply_u64(func, counter, stride);
-    let input_offset = func.add_u64_register();
-    func.add_inst(Inst::add_u64(
-        input_offset.clone(),
-        base.clone(),
-        contribution,
-    ));
+    let input_offset = element_offset(func, base, stride, counter);
     for (index, input) in region.inputs.iter().enumerate() {
         if input.domain == ReductionInputDomain::Full {
             let offset = reduction_region_input_offset(
@@ -290,7 +340,7 @@ pub(super) fn lower_fibers<'a>(
 ) {
     let fiber = Fiber::new(func, ctx, region);
     let serial = region.schedule == ReductionSchedule::Serial;
-    let (base, stride) = fiber.base(func, region);
+    let (base, stride) = fiber.base(func, &region.input_shape, &region.output_shape, region.axis);
     let limit = region.input_shape[region.axis];
     let accumulator = func.add_f32_register();
     func.add_inst(Inst::mov_f32(
@@ -430,6 +480,36 @@ mod tests {
         ptx::{PtxExecutionPlan, PtxReductionMode},
         tensor::TensorExpr,
     };
+    #[test]
+    fn standalone_axis_loop_has_constant_size_and_ordered_f32_fold() -> anyhow::Result<()> {
+        for axis in 0..2 {
+            for width in [1, 8192] {
+                let mut shape = vec![16, 16];
+                shape[axis] = width;
+                let x = TensorExpr::<f32>::input("x", shape);
+                for (expr, instruction, mean) in [
+                    (x.clone().reduce_sum(axis), "add.f32", false),
+                    (x.clone().reduce_max(axis), "max.f32", false),
+                    (x.clone().reduce_mean(axis), "add.f32", true),
+                ] {
+                    let graph: TensorGraph<f32> = expr.into();
+                    let plan = tnsr_compiler::ExecutionPlan::build(&graph)?;
+                    let src = PtxGraph::from(plan.lower(&graph)?).to_ptx();
+                    assert!(src.contains("reduce_axis_loop"), "{src}");
+                    assert_eq!(src.matches("ld.global.f32").count(), 1);
+                    assert_eq!(src.matches(instruction).count(), 1, "{src}");
+                    assert_eq!(
+                        src.lines()
+                            .any(|l| l.contains("div.") && l.contains(".f32")),
+                        mean
+                    );
+                    assert!(!src.contains("shfl."));
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn full_epilogue_replays_producer_after_the_selected_tree() -> anyhow::Result<()> {
         for (width, barriers, broadcasts) in [(7, 0, 0), (127, 0, 1), (1024, 8, 0)] {

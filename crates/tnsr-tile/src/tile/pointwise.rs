@@ -1,4 +1,4 @@
-//! Extract a contiguous FP32 pointwise graph between caller-specified
+//! Extract FP32 graphs and lower contiguous pointwise programs between explicit
 //! boundaries. Input and output positions are ABI slots, independent of
 //! the graph's construction order or which inputs the slice actually uses.
 use super::{
@@ -117,74 +117,172 @@ impl F32Pointwise {
             shape == self.shape() || self.shape().iter().all(|&n| n == 1),
             "pointwise shape mismatch"
         );
-        let index = Expr::Mul(
-            Box::new(Expr::BlockIdx(Dim::X)),
-            Box::new(Expr::BlockDim(Dim::X)),
-        ) + Expr::ThreadIdx(Dim::X);
-        let mut builder = ScalarBuilder::default();
-        builder.stmts.push(Stmt::BoundsCheck {
-            extent: extent(shape)?,
-        });
-        let mut registers: Vec<TileVar> = Vec::with_capacity(self.operation_count());
         let mut inputs = self.region.inputs.iter().zip(&self.sources).peekable();
         let mut operations = self.operations().iter();
+        let mut steps = Vec::with_capacity(self.operation_count());
         for i in 0..self.operation_count() {
-            let dest = if let Some((_, source)) = inputs.next_if(|(input, _)| input.value.0 == i) {
+            let value = if let Some((_, source)) = inputs.next_if(|(input, _)| input.value.0 == i) {
                 match source {
-                    Source::Slot(slot) => {
-                        builder.load(ScalarMemory::Global(format!("input_{slot}")), index.clone())
-                    }
-                    Source::Literal(value) => builder.value(ScalarExpr::Constant(*value)),
+                    Source::Slot(slot) => Value::Input(*slot),
+                    Source::Literal(value) => Value::Constant(*value),
                 }
             } else {
-                match operations
-                    .next()
-                    .context("missing pointwise operation")?
-                    .kind
-                {
-                    RegionOpKind::Unary { op, input } => {
-                        builder.value(ScalarExpr::unary(op, registers[input.0]))
-                    }
-                    RegionOpKind::Binary { op, lhs, rhs } => builder.value(ScalarExpr::binary(
-                        ScalarBinaryOp::Arithmetic(op),
-                        registers[lhs.0],
-                        registers[rhs.0],
-                    )),
-                    RegionOpKind::Gt { lhs, rhs } => builder.gt(registers[lhs.0], registers[rhs.0]),
-                    RegionOpKind::Mask { values, condition } => {
-                        builder.mask(registers[values.0], registers[condition.0])
-                    }
-                }
+                Value::Apply(
+                    operations
+                        .next()
+                        .context("missing pointwise operation")?
+                        .kind
+                        .clone(),
+                )
             };
-            registers.push(dest);
+            steps.push(Step {
+                value,
+                checkpoint_f32: false,
+                round_bf16: false,
+            });
         }
-        for (index_out, out) in self.region.outputs.iter().enumerate() {
-            builder.store(
-                ScalarMemory::Global(format!("output_{index_out}")),
-                index.clone(),
-                registers[out.value.0],
+        let outputs: Vec<_> = self.region.outputs.iter().map(|o| o.value.0).collect();
+        lower(
+            name,
+            shape,
+            self.input_count,
+            &steps,
+            &outputs,
+            Storage::F32,
+        )
+    }
+}
+
+/// Contiguous input/output ABI. Mixed programs compute in FP32 and use
+/// private per-lane slots for explicit storage boundaries.
+pub enum Storage {
+    F32,
+    Bf16 { threads: usize },
+}
+
+pub enum Value {
+    Input(usize),
+    Constant(f32),
+    Apply(RegionOpKind),
+    Alias(usize),
+}
+
+/// References are indices of earlier steps. A saved FP32 boundary precedes
+/// any BF16 narrowing on the same value.
+pub struct Step {
+    pub value: Value,
+    pub checkpoint_f32: bool,
+    pub round_bf16: bool,
+}
+
+/// Emit one thread per element, without reordering operands or eliding
+/// checkpoints. Callers prove input contiguity and own output lifetimes.
+pub fn lower(
+    name: &str,
+    shape: &[usize],
+    inputs: usize,
+    steps: &[Step],
+    outputs: &[usize],
+    storage: Storage,
+) -> Result<TileIR> {
+    ensure!(!outputs.is_empty(), "empty pointwise output list");
+    let mut b = ScalarBuilder::default();
+    b.stmts.push(Stmt::BoundsCheck {
+        extent: extent(shape)?,
+    });
+    let (dtype, index, slots, shared_mem_bytes) = match storage {
+        Storage::F32 => (
+            DType::F32,
+            Expr::Mul(
+                Box::new(Expr::BlockIdx(Dim::X)),
+                Box::new(Expr::BlockDim(Dim::X)),
+            ) + Expr::ThreadIdx(Dim::X),
+            None,
+            0,
+        ),
+        Storage::Bf16 { threads } => {
+            ensure!(
+                (1..=1024).contains(&threads),
+                "invalid pointwise block width"
+            );
+            let slots = (
+                b.shared(1, threads, DType::BF16),
+                b.shared(1, threads, DType::F32),
+            );
+            (
+                DType::BF16,
+                Expr::BlockIdx(Dim::X) * threads + Expr::ThreadIdx(Dim::X),
+                Some(slots),
+                threads * (DType::BF16.size_bytes() + DType::F32.size_bytes()),
+            )
+        }
+    };
+    let mut values: Vec<TileVar> = Vec::with_capacity(steps.len());
+    for step in steps {
+        let get = |id: usize| {
+            values
+                .get(id)
+                .copied()
+                .context("pointwise operand must precede its consumer")
+        };
+        let mut value = match step.value {
+            Value::Input(i) => {
+                ensure!(i < inputs, "missing pointwise input {i}");
+                b.load(ScalarMemory::Global(format!("input_{i}")), index.clone())
+            }
+            Value::Constant(v) => b.value(ScalarExpr::Constant(v)),
+            Value::Alias(i) => get(i)?,
+            Value::Apply(ref op) => match *op {
+                RegionOpKind::Unary { op, input } => b.value(ScalarExpr::unary(op, get(input.0)?)),
+                RegionOpKind::Binary { op, lhs, rhs } => b.value(ScalarExpr::binary(
+                    ScalarBinaryOp::Arithmetic(op),
+                    get(lhs.0)?,
+                    get(rhs.0)?,
+                )),
+                RegionOpKind::Gt { lhs, rhs } => b.gt(get(lhs.0)?, get(rhs.0)?),
+                RegionOpKind::Mask { values, condition } => {
+                    b.mask(get(values.0)?, get(condition.0)?)
+                }
+            },
+        };
+        if step.checkpoint_f32 {
+            value = b.lane_checkpoint(
+                slots.context("FP32 checkpoint requires lane storage")?.1,
+                value,
             );
         }
-        let params = (0..self.input_count)
-            .map(|i| (format!("input_{i}"), true))
-            .chain((0..self.region.outputs.len()).map(|i| (format!("output_{i}"), false)))
-            .map(|(name, is_input)| KernelParam {
-                name,
-                is_input,
-                dtype: DType::F32,
-            })
-            .collect();
-        let ir = TileIR {
-            kernel_name: name.into(),
-            params,
-            body: Block {
-                stmts: builder.stmts,
-            },
-            shared_mem_bytes: 0,
-        };
-        ir.validate_layouts()?;
-        Ok(ir)
+        if step.round_bf16 {
+            value = b.lane_checkpoint(
+                slots.context("BF16 checkpoint requires lane storage")?.0,
+                value,
+            );
+        }
+        values.push(value);
     }
+    for (i, id) in outputs.iter().enumerate() {
+        b.store(
+            ScalarMemory::Global(format!("output_{i}")),
+            index.clone(),
+            *values.get(*id).context("unknown pointwise output")?,
+        );
+    }
+    let params = (0..inputs)
+        .map(|i| (format!("input_{i}"), true))
+        .chain((0..outputs.len()).map(|i| (format!("output_{i}"), false)))
+        .map(|(name, is_input)| KernelParam {
+            name,
+            dtype,
+            is_input,
+        })
+        .collect();
+    let ir = TileIR {
+        kernel_name: name.into(),
+        params,
+        body: Block { stmts: b.stmts },
+        shared_mem_bytes,
+    };
+    ir.validate_layouts()?;
+    Ok(ir)
 }
 
 // Scalar constants acquire reshape and broadcast nodes when combined

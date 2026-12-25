@@ -1,6 +1,6 @@
 //! General scalar expressions and explicit loop-carried state for scheduled kernels.
 //! These constructs describe execution, not new tensor operations.
-use super::{Block, Expr, TileVar};
+use super::{Block, DType, Dim, Expr, MemorySpace, SharedLayout, Stmt, TileLayout, TileVar};
 use crate::tensor::{BinaryOp, ReduceOp, UnaryOp};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,6 +183,18 @@ impl ScalarBuilder {
         dest
     }
 
+    /// Caller proves 16-byte base alignment and a complete F32 group.
+    pub fn load_f32x4(&mut self, param: &str, group_index: Expr, extent: usize) -> [TileVar; 4] {
+        let dests = std::array::from_fn(|_| self.register());
+        self.stmts.push(Stmt::LoadGlobalF32x4 {
+            dests,
+            param: param.into(),
+            group_index,
+            extent,
+        });
+        dests
+    }
+
     pub fn gt(&mut self, a: TileVar, b: TileVar) -> TileVar {
         let dest = self.register();
         self.stmts.push(super::Stmt::Gt { dest, a, b });
@@ -197,6 +209,59 @@ impl ScalarBuilder {
             condition,
         });
         dest
+    }
+
+    /// Allocate a dense row-major shared tile. The kernel owns byte accounting.
+    pub fn shared(&mut self, rows: usize, cols: usize, dtype: DType) -> TileVar {
+        self.shared_layout(rows, cols, dtype, SharedLayout::row_major(cols))
+    }
+    pub fn shared_layout(
+        &mut self,
+        rows: usize,
+        cols: usize,
+        dtype: DType,
+        physical: SharedLayout,
+    ) -> TileVar {
+        let var = self.var();
+        self.stmts.push(Stmt::AllocTile {
+            var,
+            space: MemorySpace::Shared,
+            layout: TileLayout::Shared(physical),
+            dtype,
+            rows,
+            cols,
+        });
+        var
+    }
+
+    /// Private round-trip through a shared slot in a one-dimensional block.
+    /// A lane must own the same slot for both accesses.
+    pub fn lane_checkpoint(&mut self, slot: TileVar, value: TileVar) -> TileVar {
+        let lane = Expr::ThreadIdx(Dim::X);
+        self.store(ScalarMemory::Shared(slot), lane.clone(), value);
+        self.load(ScalarMemory::Shared(slot), lane)
+    }
+
+    /// Bind a U32 index in this scope. Dependent reads must remain after the load.
+    pub fn load_index(&mut self, name: &str, source: &str, index: Expr) -> Expr {
+        self.stmts.push(super::Stmt::LoadIndex {
+            name: name.into(),
+            source: source.into(),
+            index,
+        });
+        Expr::Var(name.into())
+    }
+
+    /// Read one column of an indirectly addressed dense row. The caller
+    /// checks the row range and predicates any incomplete final columns.
+    pub fn gather(
+        &mut self,
+        source: ScalarMemory,
+        row: Expr,
+        width: usize,
+        column: Expr,
+    ) -> TileVar {
+        self.load(source, row * width + column)
     }
 
     pub fn load(&mut self, source: ScalarMemory, index: Expr) -> TileVar {
@@ -266,6 +331,27 @@ impl ScalarBuilder {
             .push(super::Stmt::WarpBroadcastLeader { dest, src });
         dest
     }
+    /// Fold a power of two logical groups onto one full physical warp.
+    /// Each lane owns partials for logical lanes x + 32*g in group order.
+    /// Preserve the descending tree and broadcast only the leader's bits.
+    pub fn warp_merge(&mut self, groups: &mut [TileVar], op: ReduceOp) -> anyhow::Result<TileVar> {
+        anyhow::ensure!(groups.len().is_power_of_two(), "invalid warp group count");
+        let combine = match op {
+            ReduceOp::Sum => ScalarBinaryOp::Arithmetic(BinaryOp::Add),
+            ReduceOp::Max => ScalarBinaryOp::Max,
+            ReduceOp::Mean => anyhow::bail!("divide after merging warp sums"),
+        };
+        let mut active = groups.len();
+        while active > 1 {
+            active /= 2;
+            for i in 0..active {
+                groups[i] = self.value(ScalarExpr::binary(combine, groups[i], groups[i + active]));
+            }
+        }
+        let leader = self.warp_reduce(groups[0], op);
+        Ok(self.warp_broadcast_leader(leader))
+    }
+
     pub fn warp_reduce(&mut self, src: TileVar, op: ReduceOp) -> TileVar {
         let dest = self.var();
         self.stmts.push(super::Stmt::WarpReduce {

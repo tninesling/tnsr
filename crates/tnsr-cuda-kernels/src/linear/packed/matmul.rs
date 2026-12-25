@@ -2,7 +2,7 @@
 //! 32 packed rows in BF16. One warp owns each 16x16 output fragment.
 //! All warps reach both barriers, including on the last K block.
 use super::{Format, blocks, global, kernel, lane, unpack};
-use crate::mma::{bf16_schedule, fragment, mma, shared, shared_layout, to_shared};
+use crate::mma::{bf16_schedule, exchange, fragment, mma};
 use crate::tensor::BinaryOp::Add;
 use crate::tile::{DType, Dim, Expr, ScalarBuilder, ScalarMemory, SharedLayout, Stmt, TileIR};
 use crate::{extent, index, math};
@@ -68,10 +68,10 @@ impl Linear {
             xor_mask: 0,
         };
         let mut b = ScalarBuilder::default();
-        let x = shared(&mut b, TILE, K, DType::BF16);
-        let w = shared_layout(&mut b, K, TILE, DType::BF16, schedule.operand_layouts.1);
+        let x = b.shared(TILE, K, DType::BF16);
+        let w = b.shared_layout(K, TILE, DType::BF16, schedule.operand_layouts.1);
         let accum = fragment(&mut b, schedule);
-        let out = shared(&mut b, TILE, TILE, DType::F32);
+        let out = b.shared(TILE, TILE, DType::F32);
         let first_token = Expr::BlockIdx(Dim::Y) * TILE;
         let first_weight = Expr::BlockIdx(Dim::X) * TILE;
         let local_row = |turn: Expr| turn * WARPS + Expr::ThreadIdx(Dim::Y);
@@ -94,7 +94,7 @@ impl Linear {
             b.barrier();
             Ok(())
         })?;
-        to_shared(&mut b, out, accum);
+        exchange(&mut b, out, accum);
         let mut inputs = vec!["input"];
         let col = first_weight + lane();
         let bias = self.bias.then(|| {

@@ -4,7 +4,7 @@ use anyhow::anyhow;
 use super::builder::TileIRBuilder;
 use super::ir::{
     Conv2dGeometry, DType, Dim, Expr, MatMulLayout, MatMulPlan, MatrixLayout, MaxPool2dGeometry,
-    ReduceOp, TileDType, TileIR, TileVar,
+    Stmt, TileDType, TileIR, TileVar,
 };
 use super::matmul_schedule::{MatMulCapabilities, MatMulPrecision, MatMulSchedule};
 use super::region::input_coordinate_index;
@@ -186,14 +186,6 @@ impl TileGraph {
                         .get(&idx)
                         .map(|v| v.iter().map(|s| s.as_slice()).collect::<Vec<_>>())
                         .unwrap_or_default();
-                    let mut ir = Self::lower_node(
-                        node.clone(),
-                        D::TILE_DTYPE,
-                        &shape,
-                        &input_shapes,
-                        supports_tf32,
-                        schedules.get(&idx).copied(),
-                    );
                     let inputs = tensor_graph.inputs(idx);
                     let index_slot = match node {
                         TensorGraphNode::Embedding { .. }
@@ -202,12 +194,22 @@ impl TileGraph {
                         TensorGraphNode::EmbeddingBackward { .. } => Some(0),
                         _ => None,
                     };
-                    if let Some(slot) = index_slot
-                        && matches!(
+                    let typed_slot = index_slot.filter(|&slot| {
+                        matches!(
                             tensor_graph[inputs[slot]],
                             TensorGraphNode::IndexSource { .. }
                         )
-                    {
+                    });
+                    let mut ir = Self::lower_node(
+                        node.clone(),
+                        D::TILE_DTYPE,
+                        &shape,
+                        &input_shapes,
+                        typed_slot.is_some(),
+                        supports_tf32,
+                        schedules.get(&idx).copied(),
+                    );
+                    if let Some(slot) = typed_slot {
                         ir.params[slot].dtype = DType::U32;
                     }
                     ir
@@ -345,6 +347,7 @@ impl TileGraph {
         dtype: DType,
         shape: &[usize],
         input_shapes: &[&[usize]],
+        typed_indices: bool,
         supports_tf32: bool,
         schedule: Option<MatMulSchedule>,
     ) -> TileIR {
@@ -399,7 +402,13 @@ impl TileGraph {
             TensorGraphNode::Embedding { .. } => {
                 let weight_shape = input_shapes[0];
                 assert_eq!(weight_shape.len(), 2, "embedding weight must have rank 2");
-                Self::lower_embedding(dtype, weight_shape[0], weight_shape[1], input_shapes[1])
+                Self::lower_embedding(
+                    dtype,
+                    weight_shape[0],
+                    weight_shape[1],
+                    input_shapes[1],
+                    typed_indices,
+                )
             }
             TensorGraphNode::EmbeddingBackward { .. } => {
                 assert_eq!(shape.len(), 2, "embedding gradient must have rank 2");
@@ -505,6 +514,7 @@ impl TileGraph {
         vocabulary: usize,
         width: usize,
         indices_shape: &[usize],
+        typed_indices: bool,
     ) -> TileIR {
         let index_count = indices_shape.iter().product();
         let mut builder = TileIRBuilder::new();
@@ -513,7 +523,23 @@ impl TileGraph {
         builder.add_param("indices", dtype, true);
         builder.add_param("output", dtype, false);
         builder.bounds_check(index_count * width);
-        builder.embedding(vocabulary, width, index_count);
+        if typed_indices {
+            use super::{ScalarBuilder, ScalarMemory::Global};
+            let mut b = ScalarBuilder::default();
+            let tid = Self::global_tid();
+            let width = width.max(1);
+            let row = b.load_index(
+                "row",
+                "indices",
+                Expr::FloorDiv(Box::new(tid.clone()), width),
+            );
+            let col = Expr::Mod(Box::new(tid.clone()), width);
+            let value = b.gather(Global("weight".into()), row, width, col);
+            b.store(Global("output".into()), tid, value);
+            builder.extend_body(b.stmts);
+        } else {
+            builder.embedding(vocabulary, width, index_count);
+        }
         builder.finish()
     }
 
@@ -658,8 +684,8 @@ impl TileGraph {
         builder.finish()
     }
 
-    #[allow(dead_code)]
-    fn lower_matmul_region(region: &MatMulRegion, region_id: usize) -> Result<TileIR> {
+    /// Lower one planned matrix region without rebuilding the surrounding graph.
+    pub fn lower_matmul_region(region: &MatMulRegion, region_id: usize) -> Result<TileIR> {
         let operand = |value| {
             region
                 .inputs
@@ -1191,21 +1217,7 @@ impl TileGraph {
                         )),
                         Box::new(global_col.clone()),
                     );
-                for (index, input) in region.inputs.iter().enumerate().filter(|(_, input)| {
-                    region
-                        .epilogue_operations
-                        .iter()
-                        .any(|operation| match operation.kind {
-                            RegionOpKind::Unary { input: value, .. } => value == input.value,
-                            RegionOpKind::Binary { lhs, rhs, .. }
-                            | RegionOpKind::Gt { lhs, rhs } => {
-                                lhs == input.value || rhs == input.value
-                            }
-                            RegionOpKind::Mask { values, condition } => {
-                                values == input.value || condition == input.value
-                            }
-                        })
-                }) {
+                for (index, input) in region.epilogue_inputs() {
                     let value = builder.alloc_register(DType::F32, 1, 1);
                     let element_index =
                         input_element_index(input, &region.output_shape, &linear_element)
@@ -1456,9 +1468,9 @@ impl TileGraph {
         output_shape: &[usize],
         axes: Vec<usize>,
     ) -> TileIR {
-        let input_strides = layout_strides(&input_shape);
-        let strides = axes.into_iter().map(|axis| input_strides[axis]);
-        Self::lower_layout("reindex", dtype, output_shape, strides)
+        Self::lower_layout("reindex", dtype, output_shape, |dest| {
+            permutation_load(dest, &input_shape, output_shape, &axes)
+        })
     }
 
     fn lower_broadcast_axis(
@@ -1467,9 +1479,9 @@ impl TileGraph {
         input_shape: Vec<usize>,
         output_shape: &[usize],
     ) -> TileIR {
-        let mut strides = layout_strides(&input_shape);
-        strides[axis] = 0;
-        Self::lower_layout("broadcast_axis", dtype, output_shape, strides)
+        Self::lower_layout("broadcast_axis", dtype, output_shape, |dest| {
+            broadcast_load(dest, &input_shape, output_shape, axis)
+        })
     }
 
     // Express standalone copies as ordinary indexed loads. This exposes the
@@ -1478,7 +1490,7 @@ impl TileGraph {
         name: &str,
         dtype: DType,
         shape: &[usize],
-        strides: impl IntoIterator<Item = usize>,
+        load: impl FnOnce(TileVar) -> Stmt,
     ) -> TileIR {
         let mut builder = TileIRBuilder::new();
         builder.start_kernel(name);
@@ -1487,8 +1499,7 @@ impl TileGraph {
         builder.bounds_check(shape.iter().product());
         let value = builder.alloc_register(dtype, 1, 1);
         let linear = Self::global_tid();
-        let offset = layout_offset(shape, strides, &linear);
-        builder.load_global_to_shared(value, "input", offset, Expr::Const(0));
+        builder.extend_body([load(value)]);
         builder.store("output", value, linear, Expr::Const(0));
         builder.finish()
     }
@@ -1515,15 +1526,10 @@ impl TileGraph {
         // Don't load here - ReduceAxis will load directly from global memory
         // Each thread handles one output element
 
-        let tile_op = match op {
-            tensor::ReduceOp::Sum => ReduceOp::Sum,
-            tensor::ReduceOp::Max => ReduceOp::Max,
-            tensor::ReduceOp::Mean => ReduceOp::Mean,
-        };
         builder.reduce_axis(
             tile_out,
             tile_in,
-            tile_op,
+            op,
             axis,
             input_shape,
             output_shape.to_vec(),
@@ -1596,6 +1602,28 @@ impl TileGraph {
             )),
             Box::new(Expr::ThreadIdx(Dim::X)),
         )
+    }
+}
+
+/// Canonical load for a permuted contiguous input, indexed by global thread ID.
+pub fn permutation_load(dest: TileVar, input: &[usize], output: &[usize], axes: &[usize]) -> Stmt {
+    let strides = layout_strides(input);
+    layout_load(dest, output, axes.iter().map(|&axis| strides[axis]))
+}
+
+/// A broadcast is an indexed load with a zero stride on the repeated axis.
+pub fn broadcast_load(dest: TileVar, input: &[usize], output: &[usize], axis: usize) -> Stmt {
+    let mut strides = layout_strides(input);
+    strides[axis] = 0;
+    layout_load(dest, output, strides)
+}
+
+fn layout_load(dest: TileVar, shape: &[usize], strides: impl IntoIterator<Item = usize>) -> Stmt {
+    Stmt::Load {
+        dest,
+        src_param: "input".into(),
+        row_offset: layout_offset(shape, strides, &TileGraph::global_tid()),
+        col_offset: Expr::Const(0),
     }
 }
 

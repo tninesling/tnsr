@@ -364,7 +364,6 @@ impl MatMulSchedule {
     /// existing conservative128-register/thread reserve. This is not measured
     /// occupancy; the compiled function's registers/local memory remain evidence
     /// to collect during qualification.
-    #[cfg(any(feature = "cuda", test))]
     pub fn conservative_two_block_fit(&self, resources: MatMulResources) -> bool {
         let threads = self.thread_count();
         let shared = self.shared_mem_bytes();

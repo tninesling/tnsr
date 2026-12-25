@@ -371,33 +371,14 @@ fn matmul_features(
     let batch = count(&shape[..shape.len() - 2]);
     let m = shape[shape.len() - 2];
     let n = shape[shape.len() - 1];
-    let row_tiles = m.div_ceil(tile.m);
-    let col_tiles = n.div_ceil(tile.n);
-    // Each row of A is staged once per output-column tile; each column of B
-    // once per output-row tile. Independent source predicates may remove
-    // loads. Broadcast batches still execute separate CTAs, even when the
-    // backing tensor was counted only once in unique_input_bytes.
-    features.matmul_global_load_bytes = Some(
-        col_tiles
-            .saturating_mul(m)
-            .saturating_mul(k)
-            .saturating_add(row_tiles.saturating_mul(k).saturating_mul(n))
-            .saturating_mul(batch)
-            .saturating_mul(schedule.storage_dtype.size_bytes()),
-    );
-    features.matmul_shared_operand_bytes = schedule.register_thread_tile().map(|(rows, cols)| {
-        row_tiles
-            .saturating_mul(col_tiles)
-            .saturating_mul(batch)
-            .saturating_mul(schedule.thread_count())
-            .saturating_mul(k.div_ceil(tile.k))
-            .saturating_mul(tile.k)
-            .saturating_mul(rows.saturating_add(cols))
-            .saturating_mul(4)
-    });
+    let (loads, reads) =
+        crate::traffic::operand_bytes(schedule, crate::tile::MatMulTile { m, n, k }, batch);
+    features.matmul_global_load_bytes = Some(loads);
+    // Keep the historical feature restricted to register-tiled SIMT plans.
+    features.matmul_shared_operand_bytes = schedule.register_thread_tile().map(|_| reads);
     features.active_threads = batch
-        .saturating_mul(shape[shape.len() - 2].div_ceil(tile.m))
-        .saturating_mul(shape[shape.len() - 1].div_ceil(tile.n))
+        .saturating_mul(m.div_ceil(tile.m))
+        .saturating_mul(n.div_ceil(tile.n))
         .saturating_mul(schedule.thread_count());
     features.estimated_registers_per_thread += 48;
     features.shared_bytes_per_block = schedule.shared_mem_bytes();

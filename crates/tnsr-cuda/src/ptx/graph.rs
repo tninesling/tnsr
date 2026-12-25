@@ -50,11 +50,10 @@ pub struct PtxGraph {
     // SAFETY INVARIANT: Functions contain references into `arena` whose lifetimes are
     // forged to 'static. `graph` is private, is declared before `arena` so it drops
     // first, and no API may return an owned Function or a borrow not tied to `&self`.
-    graph: Graph<Function<'static>, usize>,
+    graph: Graph<Option<Function<'static>>, usize>,
     region_functions: Vec<(usize, Function<'static>)>,
     reduction_region_functions: Vec<(usize, Function<'static>)>,
     matmul_region_functions: Vec<(usize, Function<'static>)>,
-    physical_nodes: Option<HashSet<NodeIndex>>,
     target: PtxTarget,
     conv_weight_threads: HashMap<NodeIndex, u32>,
     indexed_loss_rows: HashMap<NodeIndex, indexed_loss::RowSchedule>,
@@ -96,13 +95,8 @@ impl PtxGraph {
 
     fn emitted_functions(&self) -> impl Iterator<Item = &Function<'static>> {
         self.graph
-            .node_indices()
-            .filter(|node| {
-                self.physical_nodes
-                    .as_ref()
-                    .is_none_or(|nodes| nodes.contains(node))
-            })
-            .map(|node| &self.graph[node])
+            .node_weights()
+            .flatten()
             .chain(self.region_functions.iter().map(|(_, function)| function))
             .chain(
                 self.reduction_region_functions
@@ -138,6 +132,7 @@ impl PtxGraph {
     pub(crate) fn kernel_name(&self, node: NodeIndex) -> Option<&str> {
         self.graph
             .node_weight(node)
+            .and_then(Option::as_ref)
             .map(|function| self.canonical_name(function.name))
     }
 
@@ -204,15 +199,7 @@ impl PtxGraph {
     fn cooperative_nodes(&self, pass: indexed_loss::Pass) -> Vec<NodeIndex> {
         self.indexed_loss_rows
             .iter()
-            .filter_map(|(&node, s)| {
-                (s.cooperative
-                    && s.pass == pass
-                    && self
-                        .physical_nodes
-                        .as_ref()
-                        .is_none_or(|nodes| nodes.contains(&node)))
-                .then_some(node)
-            })
+            .filter_map(|(&node, s)| (s.cooperative && s.pass == pass).then_some(node))
             .collect()
     }
 
@@ -293,8 +280,13 @@ impl From<TileGraph> for PtxGraph {
             matmul_region_kernels,
             physical_nodes,
         } = tile_graph;
+        // Keep the graph indices used by launch plans and region suffixes, but
+        // skip standalone code generation for nodes owned by fused regions.
+        let physical =
+            |node: &NodeIndex| physical_nodes.as_ref().is_none_or(|set| set.contains(node));
         let conv_weight_threads = tile_nodes
             .node_indices()
+            .filter(physical)
             .filter_map(|node| {
                 tile_nodes[node]
                     .body
@@ -308,6 +300,7 @@ impl From<TileGraph> for PtxGraph {
             .collect();
         let indexed_loss_rows = tile_nodes
             .node_indices()
+            .filter(physical)
             .filter_map(|node| indexed_loss::schedule_for_ir(&tile_nodes[node]).map(|s| (node, s)))
             .collect();
         let graph = tile_nodes.map_owned(
@@ -318,7 +311,8 @@ impl From<TileGraph> for PtxGraph {
                 let arena_ref: &'static bumpalo::Bump =
                     unsafe { &*(arena.as_ref() as *const bumpalo::Bump) };
 
-                tile_ir_to_function(tile_ir, arena_ref, node_idx.index())
+                physical(&node_idx)
+                    .then(|| tile_ir_to_function(tile_ir, arena_ref, node_idx.index()))
             },
             |_, weight| weight,
         );
@@ -375,7 +369,6 @@ impl From<TileGraph> for PtxGraph {
             region_functions,
             reduction_region_functions,
             matmul_region_functions,
-            physical_nodes,
             target: PtxTarget::sm80(),
             conv_weight_threads,
             indexed_loss_rows,
@@ -1515,34 +1508,9 @@ fn lower_stmt<'a>(func: &mut Function<'a>, ctx: &mut LoweringContext<'a>, stmt: 
             index_count: _,
         } => {
             let tid = global_linear_tid(func);
-            let width = (*width).max(1);
-            let index_position = func.add_u64_register();
-            func.add_inst(Inst::div_u64(
-                index_position.clone(),
-                tid.clone(),
-                Operand::imm_u64(width as u64),
-            ));
-            let row_start = func.add_u64_register();
-            func.add_inst(Inst::mul_u64(
-                row_start.clone(),
-                index_position.clone(),
-                Operand::imm_u64(width as u64),
-            ));
-            let column = func.add_u64_register();
-            func.add_inst(Inst::sub_u64(column.clone(), tid, row_start));
-
-            let index = load_index_at(func, ctx, "indices", index_position);
-            let source_row = func.add_u64_register();
-            func.add_inst(Inst::mul_u64(
-                source_row.clone(),
-                index,
-                Operand::imm_u64(width as u64),
-            ));
-            let source_offset = func.add_u64_register();
-            func.add_inst(Inst::add_u64(source_offset.clone(), source_row, column));
+            let source_offset = indexed_row_offset(func, ctx, tid.clone(), *width);
             let value = load_param_f32_at(func, ctx, "weight", source_offset);
-            let output_offset = global_linear_tid(func);
-            store_param_f32_at(func, ctx, "output", output_offset, value);
+            store_param_f32_at(func, ctx, "output", tid, value);
         }
         Stmt::EmbeddingBackward {
             vocabulary: _,
@@ -1554,34 +1522,7 @@ fn lower_stmt<'a>(func: &mut Function<'a>, ctx: &mut LoweringContext<'a>, stmt: 
                 return;
             }
             let tid = global_linear_tid(func);
-            let width = (*width).max(1);
-            let index_position = func.add_u64_register();
-            func.add_inst(Inst::div_u64(
-                index_position.clone(),
-                tid.clone(),
-                Operand::imm_u64(width as u64),
-            ));
-            let row_start = func.add_u64_register();
-            func.add_inst(Inst::mul_u64(
-                row_start.clone(),
-                index_position.clone(),
-                Operand::imm_u64(width as u64),
-            ));
-            let column = func.add_u64_register();
-            func.add_inst(Inst::sub_u64(column.clone(), tid.clone(), row_start));
-            let index = load_index_at(func, ctx, "indices", index_position);
-            let destination_row = func.add_u64_register();
-            func.add_inst(Inst::mul_u64(
-                destination_row.clone(),
-                index,
-                Operand::imm_u64(width as u64),
-            ));
-            let destination_offset = func.add_u64_register();
-            func.add_inst(Inst::add_u64(
-                destination_offset.clone(),
-                destination_row,
-                column,
-            ));
+            let destination_offset = indexed_row_offset(func, ctx, tid.clone(), *width);
             let gradient = load_param_f32_at(func, ctx, "grad_output", tid);
             let output_ptr = ctx
                 .param_ptrs
@@ -1648,220 +1589,40 @@ fn lower_stmt<'a>(func: &mut Function<'a>, ctx: &mut LoweringContext<'a>, stmt: 
             let src = ctx.get_or_alloc_reg(func, *src);
             func.add_inst(Inst::SqrtF32(super::instructions::UnaryInst::new(dst, src)));
         }
+        // Direct users can still construct the old statements. Graph and
+        // builder paths already expose these addresses to index optimization.
         Stmt::Reindex {
             dest,
-            src: _,
             input_shape,
             output_shape,
             axes,
-        } => {
-            let dest_reg = ctx.get_or_alloc_reg(func, *dest);
-            let src_ptr = ctx
-                .param_ptrs
-                .get("input")
-                .expect("Input parameter not found")
-                .clone();
-            let dtype = *ctx
-                .param_dtypes
-                .get("input")
-                .expect("Input parameter dtype not found");
-            let tid = global_linear_tid(func);
-            let input_strides = contiguous_strides(input_shape);
-            let output_strides = contiguous_strides(output_shape);
-            let input_offset = func.add_u64_register();
-            func.add_inst(Inst::mov_u64(input_offset.clone(), Operand::imm_u64(0)));
-            for output_axis in 0..output_shape.len() {
-                let coordinate = decode_coordinate(
-                    func,
-                    tid.clone(),
-                    output_strides[output_axis],
-                    output_shape[output_axis],
-                );
-                let contribution = func.add_u64_register();
-                func.add_inst(Inst::mul_u64(
-                    contribution.clone(),
-                    coordinate,
-                    Operand::imm_u64(input_strides[axes[output_axis]] as u64),
-                ));
-                func.add_inst(Inst::add_u64(
-                    input_offset.clone(),
-                    input_offset.clone(),
-                    contribution,
-                ));
-            }
-            load_at(func, dtype, dest_reg, src_ptr, input_offset);
-        }
+            ..
+        } => lower_stmt(
+            func,
+            ctx,
+            &crate::tile::graph::permutation_load(*dest, input_shape, output_shape, axes),
+        ),
         Stmt::BroadcastAxis {
             dest,
-            src: _,
-            axis,
             input_shape,
             output_shape,
-        } => {
-            let dest_reg = ctx.get_or_alloc_reg(func, *dest);
-            let src_ptr = ctx
-                .param_ptrs
-                .get("input")
-                .expect("Input parameter not found")
-                .clone();
-            let dtype = *ctx
-                .param_dtypes
-                .get("input")
-                .expect("Input parameter dtype not found");
-
-            let tid = global_linear_tid(func);
-            let input_strides = contiguous_strides(input_shape);
-            let output_strides = contiguous_strides(output_shape);
-            let input_offset = func.add_u64_register();
-            func.add_inst(Inst::mov_u64(input_offset.clone(), Operand::imm_u64(0)));
-            for dimension in 0..output_shape.len() {
-                if dimension == *axis {
-                    continue;
-                }
-                let coordinate = decode_coordinate(
-                    func,
-                    tid.clone(),
-                    output_strides[dimension],
-                    output_shape[dimension],
-                );
-                let contribution = func.add_u64_register();
-                func.add_inst(Inst::mul_u64(
-                    contribution.clone(),
-                    coordinate,
-                    Operand::imm_u64(input_strides[dimension] as u64),
-                ));
-                func.add_inst(Inst::add_u64(
-                    input_offset.clone(),
-                    input_offset.clone(),
-                    contribution,
-                ));
-            }
-            load_at(func, dtype, dest_reg, src_ptr, input_offset);
-        }
+            axis,
+            ..
+        } => lower_stmt(
+            func,
+            ctx,
+            &crate::tile::graph::broadcast_load(*dest, input_shape, output_shape, *axis),
+        ),
         Stmt::ReduceAxis {
             dest,
-            src: _,
             op,
             axis,
             input_shape,
             output_shape,
+            ..
         } => {
-            // Each thread computes one output element by reducing along the specified axis
-            // Example: input shape [2, 3], axis=1, output shape [2, 1]
-            //   Thread 0 computes output[0] = reduce(input[0, :])
-            //   Thread 1 computes output[1] = reduce(input[1, :])
-
-            let dest_reg = ctx.get_or_alloc_reg(func, *dest);
-
-            // Get parameter pointers for direct access
-            let src_ptr = ctx
-                .param_ptrs
-                .get("input")
-                .expect("Input parameter not found")
-                .clone();
-            let dtype = *ctx
-                .param_dtypes
-                .get("input")
-                .expect("Input parameter dtype not found");
-            let input_strides = contiguous_strides(input_shape);
-            let output_strides = contiguous_strides(output_shape);
-            let tid = global_linear_tid(func);
-            let base_offset = func.add_u64_register();
-            func.add_inst(Inst::mov_u64(base_offset.clone(), Operand::imm_u64(0)));
-            for dimension in 0..output_shape.len() {
-                if dimension == *axis {
-                    continue;
-                }
-                let coordinate = decode_coordinate(
-                    func,
-                    tid.clone(),
-                    output_strides[dimension],
-                    output_shape[dimension],
-                );
-                let contribution = func.add_u64_register();
-                func.add_inst(Inst::mul_u64(
-                    contribution.clone(),
-                    coordinate,
-                    Operand::imm_u64(input_strides[dimension] as u64),
-                ));
-                func.add_inst(Inst::add_u64(
-                    base_offset.clone(),
-                    base_offset.clone(),
-                    contribution,
-                ));
-            }
-
-            // Initialize accumulator based on reduce operation
-            let accumulator = func.add_f32_register();
-            match op {
-                crate::tile::ReduceOp::Sum | crate::tile::ReduceOp::Mean => {
-                    func.add_inst(Inst::mov_f32(accumulator.clone(), Operand::imm_f32(0.0)));
-                }
-                crate::tile::ReduceOp::Max => {
-                    func.add_inst(Inst::mov_f32(
-                        accumulator.clone(),
-                        Operand::imm_f32(f32::NEG_INFINITY),
-                    ));
-                }
-            }
-
-            // Calculate the size of the reduction axis
-            let reduce_size = input_shape[*axis];
-
-            // Loop over the reduction axis
-            for k in 0..reduce_size {
-                let input_offset = func.add_u64_register();
-                let k_contribution = func.add_u64_register();
-                func.add_inst(Inst::mul_u64(
-                    k_contribution.clone(),
-                    Operand::imm_u64(k as u64),
-                    Operand::imm_u64(input_strides[*axis] as u64),
-                ));
-                func.add_inst(Inst::add_u64(
-                    input_offset.clone(),
-                    base_offset.clone(),
-                    k_contribution,
-                ));
-
-                // Convert element offset to byte offset
-                let byte_offset = func.add_u64_register();
-                func.add_inst(Inst::mul_u64(
-                    byte_offset.clone(),
-                    input_offset,
-                    Operand::imm_u64(dtype.size_bytes() as u64),
-                ));
-
-                // Load input element
-                let addr = func.add_u64_register();
-                func.add_inst(Inst::add_u64(addr.clone(), src_ptr.clone(), byte_offset));
-
-                let value = func.add_f32_register();
-                load_global_as_f32(func, dtype, value.clone(), addr);
-
-                // Accumulate based on operation
-                match op {
-                    crate::tile::ReduceOp::Sum | crate::tile::ReduceOp::Mean => {
-                        let new_acc = func.add_f32_register();
-                        func.add_inst(Inst::add_f32(new_acc.clone(), accumulator.clone(), value));
-                        func.add_inst(Inst::mov_f32(accumulator.clone(), new_acc));
-                    }
-                    crate::tile::ReduceOp::Max => {
-                        let new_acc = func.add_f32_register();
-                        func.add_inst(Inst::max_f32(new_acc.clone(), accumulator.clone(), value));
-                        func.add_inst(Inst::mov_f32(accumulator.clone(), new_acc));
-                    }
-                }
-            }
-
-            // For Mean operation, divide by the reduction size
-            if matches!(op, crate::tile::ReduceOp::Mean) {
-                let divisor = Operand::imm_f32(reduce_size as f32);
-                let result = func.add_f32_register();
-                func.add_inst(Inst::div_f32(result.clone(), accumulator, divisor));
-                func.add_inst(Inst::mov_f32(dest_reg, result));
-            } else {
-                func.add_inst(Inst::mov_f32(dest_reg, accumulator));
-            }
+            let dest = ctx.get_or_alloc_reg(func, *dest);
+            reduction::lower_axis(func, ctx, dest, *op, *axis, input_shape, output_shape);
         }
         Stmt::LoadPacked32 { .. } | Stmt::Fp8Mma { .. } => fp8::lower(func, ctx, stmt),
         Stmt::StoreFp8x4 { .. }
@@ -3386,6 +3147,25 @@ fn element_address<'a>(
 
 /// Indexed arguments load and widen integer bits directly. Legacy floating
 /// indices keep their separately validated conversion path.
+// Legacy numeric indices and atomic scatter share the same row map.
+fn indexed_row_offset<'a>(
+    func: &mut Function<'a>,
+    ctx: &LoweringContext<'a>,
+    tid: Operand<'a, U64>,
+    width: usize,
+) -> Operand<'a, U64> {
+    let width = width.max(1);
+    let position = quotient_u64(func, tid.clone(), width);
+    let start = multiply_u64(func, position.clone(), width);
+    let column = func.add_u64_register();
+    func.add_inst(Inst::sub_u64(column.clone(), tid, start));
+    let row = load_index_at(func, ctx, "indices", position);
+    let offset = multiply_u64(func, row, width);
+    let result = func.add_u64_register();
+    func.add_inst(Inst::add_u64(result.clone(), offset, column));
+    result
+}
+
 fn load_index_at<'a>(
     func: &mut Function<'a>,
     ctx: &LoweringContext<'a>,
@@ -3489,24 +3269,6 @@ fn decode_coordinate<'a>(
     let coordinate = func.add_u64_register();
     func.add_inst(Inst::sub_u64(coordinate.clone(), quotient, consumed));
     coordinate
-}
-
-fn load_at<'a>(
-    func: &mut Function<'a>,
-    dtype: crate::tile::DType,
-    destination: Operand<'a, F32>,
-    base: Operand<'a, U64>,
-    element_offset: Operand<'a, U64>,
-) {
-    let byte_offset = func.add_u64_register();
-    func.add_inst(Inst::mul_u64(
-        byte_offset.clone(),
-        element_offset,
-        Operand::imm_u64(dtype.size_bytes() as u64),
-    ));
-    let address = func.add_u64_register();
-    func.add_inst(Inst::add_u64(address.clone(), base, byte_offset));
-    load_global_as_f32(func, dtype, destination, address);
 }
 
 /// Lower an expression to a U64 operand (for address calculations)
@@ -3766,6 +3528,28 @@ mod tests {
         Block, DType, KernelParam, MatMulPipeline, MatMulPrecision, MatMulSharedLayout,
         MemorySpace, Stmt, TileIR,
     };
+
+    #[test]
+    fn nonphysical_nodes_skip_lowering_and_preserve_region_names() -> anyhow::Result<()> {
+        let x = TensorExpr::<f32>::input("x", vec![16, 8192]);
+        let graph: TensorGraph<f32> = (x.clone() * x).reduce_sum(1).into();
+        let plan = tnsr_compiler::ExecutionPlan::build(&graph)?;
+        let mut tiles = plan.lower(&graph)?;
+        let expected = PtxGraph::from(tiles.clone()).to_ptx();
+        let n = tiles.graph.node_indices().next_back().unwrap();
+        assert!(!tiles.physical_nodes.as_ref().unwrap().contains(&n));
+        // This would require a missing argument if the discarded body were lowered.
+        tiles.graph[n].body.stmts.push(Stmt::LoadIndex {
+            name: "absent".into(),
+            source: "absent".into(),
+            index: Expr::Const(0),
+        });
+        let graph = PtxGraph::from(tiles);
+        assert!(graph.kernel_name(n).is_none());
+        assert!(expected.contains(graph.reduction_region_kernel_name(0).unwrap()));
+        assert_eq!(expected, graph.to_ptx());
+        Ok(())
+    }
 
     #[test]
     fn identical_raw_kernels_share_entries_but_operations_stay_distinct() {

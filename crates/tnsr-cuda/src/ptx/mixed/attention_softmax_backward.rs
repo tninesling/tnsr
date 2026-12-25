@@ -205,7 +205,13 @@ fn recognize_one<G>(
 
 /// Keep the product and its row sum together in the compact softmax VJP.
 fn lower(program: &RowProgram) -> Result<TileIR> {
-    RowKernel {
+    with_kernel(program, |k| k.lower_streamed(&[DType::BF16]))
+}
+fn with_kernel<T>(
+    program: &RowProgram,
+    build: impl FnOnce(RowKernel<'_>) -> Result<T>,
+) -> Result<T> {
+    build(RowKernel {
         name: "attention_softmax_backward_512",
         width: COLUMNS,
         lanes: THREADS,
@@ -213,8 +219,7 @@ fn lower(program: &RowProgram) -> Result<TileIR> {
         precision: &program.precision,
         inputs: &[("probability", DType::F32), ("incoming", DType::BF16)],
         outputs: &[("narrowed", program.output, Matrix)],
-    }
-    .lower_streamed(&[DType::BF16])
+    })
 }
 
 #[cfg(test)]

@@ -3,9 +3,13 @@ use crate::tensor::{BinaryOp, ReduceOp, UnaryOp};
 use anyhow::{Result, ensure};
 
 mod extract;
+pub mod fold;
 pub use extract::RowProgram;
 mod lower;
+mod search;
+pub use lower::warp::{WarpCandidate, WarpFeatures, WarpLoads};
 pub use lower::{Precision, RowKernel};
+pub use search::{RowCandidate, RowFeatures, RowMode, RowSearch, Scratch};
 
 /// Input indexing within a logical matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

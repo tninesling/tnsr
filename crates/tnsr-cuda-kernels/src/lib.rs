@@ -14,7 +14,7 @@ pub mod fp8;
 pub mod fp8_conversion;
 pub mod fp8_training;
 pub mod linear;
-mod mma;
+pub mod mma;
 pub mod norm;
 pub mod optimizer;
 pub mod quantization;

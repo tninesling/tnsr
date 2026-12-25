@@ -7,9 +7,8 @@
 //! descriptor. Outputs retain dense BHxx order. No runtime integration exists.
 use super::*;
 use crate::tile::{
-    Block, Dim, Expr, KernelParam, MatMulAccumulatorExchange, MatMulAccumulatorLayout,
-    MatMulFragmentLoad, MatMulLayout, MatMulPlan, MatMulSchedule, MatMulTile, ScalarBuilder,
-    ScalarMemory, SharedLayout, Stmt, TileIR, TileVar,
+    Block, Dim, Expr, KernelParam, MatMulSchedule, MatMulTile, ScalarBuilder, ScalarMemory,
+    SharedLayout, Stmt, TileIR, TileVar,
 };
 
 #[cfg(test)]
@@ -97,87 +96,22 @@ fn sm(var: TileVar) -> ScalarMemory {
 fn global(name: &str) -> ScalarMemory {
     ScalarMemory::Global(name.into())
 }
-fn view(
-    b: &mut ScalarBuilder,
-    arena: TileVar,
-    offset: usize,
-    dtype: DType,
-    rows: usize,
-    cols: usize,
-    layout: SharedLayout,
-) -> TileVar {
-    let dest = b.var();
-    b.stmts.push(Stmt::ViewSharedArena {
-        dest,
-        arena,
-        byte_offset: offset,
-        dtype,
-        rows,
-        cols,
-        layout,
-    });
-    dest
-}
+use tnsr_cuda_kernels::mma::{exchange, fragment, mma, view};
+
 fn schedule(query_tile: usize, lhs: SharedLayout, rhs: SharedLayout) -> MatMulSchedule {
-    let tile = MatMulTile {
-        m: query_tile,
-        n: WIDTH,
-        k: KEYS,
-    };
-    MatMulSchedule {
-        plan: MatMulPlan::TensorCoreBF16,
-        logical_shape: tile,
-        grid_group_m: 1,
-        block_tile: tile,
-        instruction_tile: MatMulTile {
-            m: 16,
-            n: 16,
-            k: 16,
+    tnsr_cuda_kernels::mma::schedule(
+        MatMulTile {
+            m: query_tile,
+            n: WIDTH,
+            k: KEYS,
         },
-        block_threads: (32, 8, 1),
-        warp_topology: (query_tile / 16, 4),
-        warp_fragments: (1, 1),
-        accumulator_exchange: MatMulAccumulatorExchange::FullTile,
-        fragment_load: MatMulFragmentLoad::PreloadAll,
-        operand_layouts: (lhs, rhs),
-        pipeline_stages: 1,
-        reuse_shared_memory: false,
-        copy_bytes: 0,
-        async_operands: (false, false),
-        operand_dtype: DType::BF16,
-        storage_dtype: DType::BF16,
-        accumulator_layout: MatMulAccumulatorLayout::WarpFragment,
-    }
+        WARPS as u32,
+        (query_tile / 16, 4),
+        (1, 1),
+        (lhs, rhs),
+    )
 }
-fn fragment(b: &mut ScalarBuilder, s: MatMulSchedule) -> TileVar {
-    let var = b.var();
-    b.stmts.push(Stmt::AllocTile {
-        var,
-        space: crate::tile::MemorySpace::Fragment,
-        layout: s.accumulator_tile_layout(),
-        dtype: DType::F32,
-        rows: s.block_tile.m,
-        cols: s.block_tile.n,
-    });
-    var
-}
-fn mma(b: &mut ScalarBuilder, dest: TileVar, a: TileVar, rhs: TileVar, schedule: MatMulSchedule) {
-    b.stmts.push(Stmt::MatMul {
-        dest,
-        a,
-        b: rhs,
-        layout: MatMulLayout::NN,
-        schedule,
-    });
-}
-fn exchange(b: &mut ScalarBuilder, dest: TileVar, src: TileVar) {
-    b.stmts.push(Stmt::ConvertLayout {
-        dest,
-        src,
-        coordinates: None,
-    });
-    b.barrier();
-}
+
 fn distribute(
     b: &mut ScalarBuilder,
     count: usize,
@@ -189,10 +123,7 @@ fn distribute(
         "prototype has no scalar staging tail"
     );
     let name = b.loop_name(prefix);
-    b.fold(name, ix(count / THREADS), vec![], |b, round| {
-        let index = round * THREADS + Expr::ThreadIdx(Dim::Y) * 32usize + Expr::ThreadIdx(Dim::X);
-        f(b, index)
-    })
+    tnsr_cuda_kernels::mma::distribute(b, name, count / THREADS, THREADS, f)
 }
 
 /// Actual compiled leaf resource limits, never achieved occupancy. Neither the
@@ -350,8 +281,7 @@ pub(super) fn ir_with_input_layout(
                 narrowed_row: row,
                 narrowed_checkpoint: Some((global("narrowed"), global_row)),
             },
-        );
-        Ok(())
+        )
     })?;
     // Each warp loaded all16 old scores before its inplace writes. Rows are
     // independent; this final CTA barrier publishes all P16 before PV readers.

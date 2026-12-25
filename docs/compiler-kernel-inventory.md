@@ -17,6 +17,12 @@ backward schedules because a cheaper forward pass can make backward costlier.
 
 ## Shared lowering and remaining specializations
 
+The PTX backend skips standalone bodies for nodes owned by fused regions.
+It retains their graph indices so region names stay stable. Strict standalone
+reductions use a counted loop with the same fiber indexing and FP32 fold as
+reduction regions. A bare mean still divides by the axis length even when
+empty, while the region path retains its existing zero result.
+
 The compiler can choose a reduction schedule independently of the pointwise
 expressions around it. Some kernels still require explicit layout and storage
 decisions. Keep those choices separate from the arithmetic they reuse.
@@ -91,6 +97,12 @@ let (forward, backward) = plan.lower("swiglu_forward", "swiglu_backward")?;
    wrapper uses the same extraction and lowering with a fixed recomputation
    schedule. The mixed BF16 matcher shares the trace helper and keeps its
    own rounding, selection and replay rules.
+
+The [pointwise emitter](../crates/tnsr-tile/src/tile/pointwise.rs) also
+accepts BF16 buffers with explicit per-value rounding and saved FP32
+checkpoints. The mixed SwiGLU matcher still proves contiguity, identifies
+saved primals and decides which values need rounding. Private per-lane
+checkpoint storage uses the same builder as the row kernels.
 
 The planner covers contiguous FP32 pointwise expressions and scalar
 constants. It rejects reductions and mixed storage. It preserves primitive
@@ -228,3 +240,231 @@ cargo test --locked -p tnsr-cuda --features cuda,decoder-test-support --lib -- \
   emitted_row_ir_preserves_full_tree_and_nonfinite_ieee_arithmetic \
   backward_emitted_ir_zero_nonfinite_rows_and_bf16_rounding
 ```
+
+## Discovering row schedules offline
+
+[RowKernel::discover](../crates/tnsr-compiler/src/row/search.rs) takes an
+extracted row program, an arithmetic and storage contract, resource limits,
+and a function that ranks the legal candidates. Each result pairs actual
+Tile IR with its launch width and resource counts. The list is stable on
+ties, with the original kernel first when it fits. An empty search returns
+an error. The existing training and inference paths keep their schedules.
+
+Try the [softmax example](../crates/tnsr-compiler/examples/row_search.rs)
+without a CUDA build. The example ranks by the number of block barriers,
+breaking ties by shared bytes. This determines what to measure first.
+It cannot predict latency or occupancy.
+
+```sh
+cargo run --locked -p tnsr-compiler --example row_search
+cargo run --locked -p tnsr-compiler --example row_search -- --shared-bytes=512
+cargo run --locked -p tnsr-compiler --example row_search -- --allow-tree-change
+```
+
+| 512-column softmax, 128 lanes | Shared bytes per block | Block barriers |
+| --- | ---: | ---: |
+| Original streamed lowering | 512 | 18 |
+| Reuse one buffer | 512 | 17 |
+| Alternate two buffers | 1,024 | 16 |
+
+The last broadcast can retire without a fence when no lane writes the
+buffer again. A single buffer needs a fence between consecutive reductions.
+Alternating buffers lets the first barrier of the intervening tree protect
+the previous read before reuse. Rounding checkpoints always have private
+storage. For ordered LayerNorm, using one tree buffer instead of two
+reduces total shared storage from 1,536 to 1,024 bytes at the cost of
+one extra barrier. Keeping the default lane count preserves the reduction
+tree. Exploring other widths requires explicit permission because the
+grouping of floating-point sums changes.
+
+The offline tests build kernels from the actual softmax and LayerNorm
+matchers. Softmax also runs in the host interpreter with a reference tree
+for each width, including fully masked rows, infinities and NaNs.
+
+```sh
+cargo test --locked -p tnsr-compiler --lib -- row::search
+cargo test --locked -p tnsr-cuda --features cuda,decoder-test-support --lib -- \
+  row_discovery softmax_pre_refactor_ptx layer_norm_pre_refactor_ptx
+```
+
+For device qualification, start with the three fixed-width softmax variants.
+Compile each candidate separately using its own launch geometry. Check
+compiled resource limits and compare results with the original before timing.
+Interleave warmed trials using the same inputs and record timing spread,
+registers and spills alongside the static features. A learned ranker can
+later use those observations to choose a shortlist. Any cached selection
+needs to distinguish the program, numerical contract, device and compiler
+version. Keep the original schedule available for fallback.
+
+### Register reductions within a warp
+
+[RowKernel::discover_warps](../crates/tnsr-compiler/src/row/lower/warp.rs)
+uses the same row program and precision policies. A warp owns a row.
+The caller must launch the returned grid and block with independent
+input and output allocations. Blocks contain one, two, four or eight
+complete warps, subject to the thread limit and divisibility of the row
+count. The compiler guards tail reads, contributions and stores. All
+lanes participate in the final shuffles.
+
+For a 128-lane tree each physical lane holds four logical partials.
+The first two levels combine groups as `(0 + 2) + (1 + 3)`. Five descending
+shuffle steps produce the leader's value, which is broadcast by bits.
+The attention prototype uses this same merge. Private shared slots for
+precision checkpoints are indexed by both thread dimensions.
+
+```sh
+cargo run --locked -p tnsr-compiler --example row_search -- --warps
+cargo run --locked -p tnsr-compiler --example row_search -- --warps --allow-tree-change --aligned16
+```
+
+For the example's 512-column FP32 softmax the four order-preserving
+warp schedules use zero shared bytes and no block barriers. Estimated
+peak live words per thread rise from 7 to 22. This tradeoff needs device
+measurements. Allowing reassociation adds a 32-lane tree. Four-wide
+loads also require proof of 16-byte input alignment, FP32 inputs and a
+width divisible by 128. The flag models that proof for the example.
+The estimate is independent of JIT register allocation.
+
+### Counted reductions and indexed loss
+
+[RowFold](../crates/tnsr-compiler/src/row/fold.rs) emits counted loops for
+rows that would be too large to unroll. It shares one scratch allocation
+across stages. Each reduction explicitly chooses serial or tree order.
+The [indexed cross-entropy tests](../crates/tnsr-cuda/src/ptx/graph/indexed_loss_tests.rs)
+exercise the generated forward and backward kernels with an ordered
+exponential sum and either maximum schedule. Launch one block per row
+with the declared number of X threads. Validate U32 targets against the
+vocabulary before launch. FP32 and BF16 logits produce FP32 outputs.
+
+```sh
+cargo test --locked -p tnsr-cuda --features cuda,decoder-test-support --lib -- counted_fold_ row_discovery
+```
+
+These tests interpret the emitted statements on the CPU and inspect PTX.
+Keep the existing dispatch until device checks cover rounding, register
+usage and latency for the full forward and backward pair.
+
+## Discovering matrix schedules offline
+
+[MatMulSearch::discover](../crates/tnsr-compiler/src/matmul.rs) takes a planned
+matrix region, explicit target limits and a scoring function. Each result
+contains a standalone region-zero kernel and its features. Compile the
+candidates separately. Neither search nor its ranking runs during training
+or inference.
+
+1. [Enumerate schedules](../crates/tnsr-tile/src/tile/matmul_search.rs) for
+   the existing arithmetic plan. Ordinary full-tile accumulator exchange
+   supports contiguous, padded and swizzled shared layouts. Each input must
+   independently prove its physical copy groups for asynchronous staging.
+   The search keeps existing split-K and broadcast maps.
+2. Try BF16 block tiles of 32×32×32, 32×32×64 and 64×64×32, including
+   eight computing warps where supported. Output tails are predicated.
+   Changing the K tile must preserve the number and order of 16-wide
+   instructions, including padding. Scalar F32 can also try register tiling.
+   Other arithmetic plans keep their original geometry.
+3. Keep distinct schedules that fit the existing conservative two-block
+   budget. This leaves at most 30 candidates per region. Lower and validate
+   each one, then score once. Lower scores come first. Ties preserve
+   enumeration order with the incumbent first when admitted.
+
+| Feature | Unit and scope | What it leaves out |
+| --- | --- | --- |
+| [Register pressure](../crates/tnsr-compiler/src/registers.rs) | Peak live 32-bit words per thread in lowered row or matrix code, including matrix operand fragments | Address arithmetic, predicates, unnamed temporaries, physical register allocation and spills |
+| [Memory traffic](../crates/tnsr-compiler/src/traffic.rs) | Logical bytes across the entire GEMM grid for dense homogeneous storage, including staging, fragment reads, exchange and epilogue | Extra masks, cache reuse, memory transactions and bank conflicts |
+| Shared allocation | Bytes reserved per block by the schedule | Occupancy limits imposed by compiled code |
+
+The [host sweep](../crates/tnsr-cuda/src/ptx/graph/bf16_tuning.rs) uses a
+synthetic SM 8.9 target. This command emits PTX without creating a device
+context. The separate ignored timing experiment requires a GPU.
+
+```sh
+cargo test --locked -p tnsr-compiler -p tnsr-tile --lib
+cargo test --locked -p tnsr-cuda --features cuda,decoder-test-support --lib -- \
+  gemm_discovery_sweep --nocapture --test-threads=1 | sed -n 's/^.*GEMM,//p' > gemm-search.csv
+```
+
+The eight projection cases yielded 162 schedules, including 75 using
+asynchronous copies. All six tile, warp, padding and staging combinations
+selected in the [earlier sweep](benchmarks/training-parity/bf16-gemm-idle-acceptance.json)
+were present. That sweep stored F32 outputs and varied index sharing.
+The host sweep keeps BF16 outputs and the compiler's index policy.
+
+Sorting by global bytes, shared traffic and then live words placed the
+previous weight-gradient choices 11th of 18 in all three cases. A top-five
+cut would miss them. For the first device pass, measure the full set with
+matched output precision, validate results and collect timing, register
+and spill data before deciding how to prune.
+
+### Benchmarking the discovered GEMMs
+
+The [launcher](../benches/gemm-discovery.sh) needs Bash, Cargo, jq and
+GNU coreutils. Run the preparation step on the CPU in a fresh directory.
+It saves a release test executable, the revision and worktree status,
+and a checksummed CSV from the host sweep. The device step uses that
+same executable and the same [candidate generator](../crates/tnsr-cuda/src/ptx/graph/bf16_tuning/discovery.rs).
+
+```sh
+benches/gemm-discovery.sh prepare target/gemm-benchmark
+# After training finishes, pass the existing lock shared by both jobs.
+benches/gemm-discovery.sh run target/gemm-benchmark "$GPU_LOCK"
+```
+
+The device step requires the SM 8.9 profile used during discovery.
+It holds an exclusive flock through worker exit. It returns 75 before
+launch if the lock is busy, a sibling `forty-five.waiting` marker exists,
+or either of two nvidia-smi checks five seconds apart finds compute clients.
+A failed GPU query also stops the launch. Reuse the prepared directory
+after a busy exit. Each actual run needs a fresh results directory.
+
+The benchmark retains BF16 inputs and outputs, including the four separate
+split-K partitions for weight gradients. It checks sampled incumbent dots
+against an independent CPU reference with BF16 rounding and compares each
+candidate's entire output against the incumbent. Unwritten outputs start
+as NaNs. Only passing candidates enter CUDA graph timing. Each round
+times eight launches per candidate using CUDA events. The order rotates
+and reverses over 48 rounds. The denominator for speedup is the candidate
+time in the same round as its incumbent.
+
+`results/report.json` is replaced atomically after each case. It contains
+raw per-launch microseconds, medians, percentiles, median paired speedups,
+static estimates, compiled register counts, local and shared bytes,
+occupancy limits and rejection reasons. Local bytes alone cannot establish
+spill counts. The worker returns an error unless all 162 pass. Inspect
+the individual PTX files and `results/summary.csv` before considering a
+dispatch change. To summarize a partial report, run the following command.
+
+```sh
+benches/gemm-discovery.sh summary target/gemm-benchmark/results/report.json
+```
+
+### Offline cost-model records
+
+The [exporter](../crates/tnsr-cuda/examples/gemm_dataset.rs) can validate
+the prepared runner and workload plan before any GPU is available.
+After the sweep, supply a new output file for the second command.
+
+```sh
+cargo run --locked -p tnsr-cuda --example gemm_dataset -- target/gemm-benchmark --check-plan
+cargo run --locked -p tnsr-cuda --example gemm_dataset -- target/gemm-benchmark target/gemm.jsonl
+```
+
+The exporter joins by workload and rank, validates the incumbent and static
+estimates, and rejects partial or duplicate reports. Each line uses schema
+`tnsr.gemm.bf16.v1`. The `features` object contains the shape, layout, split,
+schedule and static resource counts available before compilation.
+`label.paired_speedup` is the median of the ratios of incumbent time to
+trial time within each round. Values above one indicate a faster schedule.
+Failed trials retain their diagnostics with a null label. Exclude them
+from latency fitting. Raw measurements and compiled resources stay in
+`diagnostics`. The source records the runner and plan hashes, revision,
+dirty flag, driver and device UUID. Keep these identifiers local.
+
+For a first ranking experiment, hold out entire workloads across all
+repeated runs. Keep candidate identifiers, rank, incumbent flags, labels
+and diagnostics out of the input features. Compare the fastest verified
+candidate in each predicted shortlist with both the incumbent and the
+best measured schedule for the held-out workload. Eight workloads on
+one device are a pilot for this procedure. Collect more shapes and
+hardware profiles before enabling a learned dispatch policy.
+
+See the [SM 8.9 qualification results](benchmarks/training-parity/schedule-qualification.md) for the first two device sweeps.

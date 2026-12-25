@@ -464,3 +464,50 @@ fn layer_norm_pre_refactor_ptx() {
         ]
     );
 }
+
+#[test]
+fn row_discovery_layer_norm_preserves_checkpoints_and_tree() -> anyhow::Result<()> {
+    use tnsr_compiler::row::{RowMode, RowSearch, Scratch};
+    for (width, heads) in [(512, 8), (1024, 16)] {
+        let (graph, _) = decoder_with_shape(2, width, heads, 128, 31).training_graph()?;
+        let pair = recognize(&graph)?.remove(0);
+        for pass in [
+            None,
+            Some((kernel::TailBoundary::SeparateMeanTerm, DType::BF16)),
+        ] {
+            let candidates = kernel::with_kernel(&pair, pass, |k| {
+                k.discover(RowMode::Ordered, RowSearch::default(), |f| f.shared_bytes)
+            })?;
+            assert_eq!(candidates.len(), 2);
+            assert_eq!(candidates[0].features.scratch, Scratch::Reuse);
+            for c in candidates {
+                let f = c.features;
+                assert_eq!(f.lanes, 128);
+                let reuse = f.scratch == Scratch::Reuse;
+                assert_eq!(f.shared_bytes, if reuse { 1024 } else { 1536 });
+                assert_eq!(f.barriers, if reuse { 17 } else { 16 });
+                assert_eq!(render_ptx(c.ir).matches("bar.sync").count(), f.barriers);
+                println!("layer_norm {width} {pass:?} {f:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires exclusive CUDA device"]
+fn qualify_gpu_rows_norm() -> Result<()> {
+    for (width, heads) in [(512, 8), (1024, 16)] {
+        let (graph, _) = decoder_with_shape(2, width, heads, 128, 31).training_graph()?;
+        let pair = recognize(&graph)?.remove(0);
+        for pass in [
+            None,
+            Some((kernel::TailBoundary::SeparateMeanTerm, DType::BF16)),
+        ] {
+            kernel::with_kernel(&pair, pass, |k| {
+                crate::ptx::row_tuning::compare(k, tnsr_compiler::row::RowMode::Ordered, 256)
+            })?;
+        }
+    }
+    Ok(())
+}

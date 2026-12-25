@@ -8,11 +8,9 @@
 //! gradient/weight qualification gates still apply to this opt-in experiment.
 use super::*;
 use crate::tensor::{BinaryOp, ReduceOp, UnaryOp};
-use crate::tile::TileIR;
 #[cfg(test)]
-use crate::tile::{
-    Block, Dim, Expr, ScalarBinaryOp, ScalarExpr, ScalarMemory, ScalarPredicate, Stmt, TileVar,
-};
+use crate::tile::Stmt;
+use crate::tile::TileIR;
 use petgraph::Direction;
 use std::collections::HashSet;
 use tnsr_compiler::row::{
@@ -452,7 +450,16 @@ fn recognize_one<G>(
 
 /// Both stores consume the same FP32 probability. Only the second store rounds.
 fn lower(program: &RowProgram) -> Result<TileIR> {
-    RowKernel {
+    with_kernel(program, |kernel| {
+        kernel.lower_streamed(&[DType::F32, DType::BF16])
+    })
+}
+
+fn with_kernel<T>(
+    program: &RowProgram,
+    build: impl FnOnce(RowKernel<'_>) -> Result<T>,
+) -> Result<T> {
+    build(RowKernel {
         name: "attention_softmax_512",
         width: COLUMNS,
         lanes: THREADS,
@@ -463,8 +470,7 @@ fn lower(program: &RowProgram) -> Result<TileIR> {
             ("probability", program.output, Matrix),
             ("narrowed", program.output, Matrix),
         ],
-    }
-    .lower_streamed(&[DType::F32, DType::BF16])
+    })
 }
 
 #[cfg(test)]

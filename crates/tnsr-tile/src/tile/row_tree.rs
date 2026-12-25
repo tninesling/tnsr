@@ -1,8 +1,8 @@
 //! Ordered FP32 reductions for fused row programs.
 
 use super::{
-    DType, Dim, Expr, MemorySpace, ScalarBinaryOp, ScalarBuilder, ScalarExpr, ScalarMemory,
-    ScalarPredicate, SharedLayout, Stmt, TileLayout, TileVar,
+    DType, Dim, Expr, ScalarBinaryOp, ScalarBuilder, ScalarExpr, ScalarMemory, ScalarPredicate,
+    TileVar,
 };
 use crate::tensor::{BinaryOp, ReduceOp};
 use anyhow::{Result, ensure};
@@ -29,25 +29,14 @@ impl RowTree {
     }
 
     pub fn scratch(&self, b: &mut ScalarBuilder) -> TileVar {
-        let var = b.var();
-        b.stmts.push(Stmt::AllocTile {
-            var,
-            space: MemorySpace::Shared,
-            layout: TileLayout::Shared(SharedLayout::row_major(self.lanes)),
-            dtype: DType::F32,
-            rows: 1,
-            cols: self.lanes,
-        });
-        var
+        b.shared(1, self.lanes, DType::F32)
     }
 
     /// Materialize an FP32 rounding boundary. Use a separate allocation for
     /// checkpoints. Each lane reads only its own slot, so it can reuse that
     /// slot across checkpoints without a barrier.
     pub fn checkpoint(&self, b: &mut ScalarBuilder, scratch: TileVar, value: TileVar) -> TileVar {
-        let lane = Expr::ThreadIdx(Dim::X);
-        b.store(ScalarMemory::Shared(scratch), lane.clone(), value);
-        b.load(ScalarMemory::Shared(scratch), lane)
+        b.lane_checkpoint(scratch, value)
     }
 
     /// Add each lane's inputs in order, then halve the active lanes at each
@@ -146,6 +135,7 @@ impl RowTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tile::Stmt;
 
     #[test]
     fn guards_invalid_trees_and_empty_input() -> Result<()> {

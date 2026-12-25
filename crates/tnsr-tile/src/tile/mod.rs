@@ -74,3 +74,6 @@ pub use indexed_sum::{IndexedOperand, IndexedSource, IndexedSum};
 mod segments;
 
 pub mod swiglu;
+
+mod vjp;
+pub use vjp::PointwiseVjp;

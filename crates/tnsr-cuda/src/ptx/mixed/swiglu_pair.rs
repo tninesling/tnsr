@@ -6,7 +6,8 @@
 //! former saved-primal stores. Their final contraction policy still requires a
 //! baseline/fused PTX+SASS and real-device bit audit before enabling integration.
 use super::*;
-use crate::tensor::{BinaryOp, Parameter, UnaryOp};
+use crate::tensor::{BinaryOp, UnaryOp};
+use crate::tile::PointwiseVjp;
 use crate::tile::{
     Block, Dim, Expr, KernelParam, MemorySpace, RegionInput, ScalarBinaryOp, ScalarBuilder,
     ScalarExpr, ScalarMemory, SharedLayout, Stmt, TileIR, TileLayout, TileVar,
@@ -190,24 +191,18 @@ struct Pattern {
 }
 impl Pattern {
     fn new() -> Result<Self> {
-        let gate = Parameter::new(vec![0_f32], vec![1]);
-        let up = Parameter::new(vec![0_f32], vec![1]);
-        let x = crate::tensor::TensorExpr::from(gate.clone()).cast(ValueDType::BF16);
-        let u = crate::tensor::TensorExpr::from(up.clone()).cast(ValueDType::BF16);
-        let hidden =
-            crate::tensor::silu(x.clone().cast(ValueDType::F32)).cast(ValueDType::BF16) * u;
-        let mut graph = TensorGraph::new();
-        let forward = graph.add_expr(&hidden, false);
-        let prefix = graph.len();
-        let graph = graph.with_gradients(forward);
+        let PointwiseVjp {
+            graph,
+            inputs: [gate, up],
+            forward,
+            incoming,
+            gradients: [a, b],
+        } = PointwiseVjp::trace(|[gate, up]| {
+            let x = gate.cast(ValueDType::BF16).cast(ValueDType::F32);
+            crate::tensor::silu(x).cast(ValueDType::BF16) * up.cast(ValueDType::BF16)
+        })?;
         let dtypes = value_dtypes(&graph);
-        let source = |id| {
-            graph
-                .graph
-                .node_indices()
-                .find(|&n| matches!(graph[n],TensorGraphNode::Parameter {id:i,..} if i==id))
-                .context("mixed SwiGLU template source absent")
-        };
+        // Bind after storage conversion. Keep all internal BF16 round trips.
         let cast = |source| {
             graph
                 .graph
@@ -221,29 +216,10 @@ impl Pattern {
                         }
                     )
                 })
-                .context("mixed SwiGLU template BF16 source absent")
+                .context("mixed SwiGLU template BF16 boundary absent")
         };
-        let x = cast(source(gate.id())?)?;
-        let up_id = up.id();
-        let up = cast(source(up_id)?)?;
-        let seed = graph
-            .graph
-            .node_indices()
-            .find(|&n| {
-                n.index() >= prefix
-                    && matches!(
-                        graph[n],
-                        TensorGraphNode::Cast {
-                            dtype: ValueDType::BF16,
-                            ..
-                        }
-                    )
-                    && one(&graph, n).is_some_and(|s| s.index() == prefix)
-            })
-            .context("mixed SwiGLU seed contract changed")?;
-        let gradients = &graph.gradient_metadata().param_to_grad;
-        let a = normalize(&graph, &dtypes, gradients[&gate.id()], &mut HashMap::new());
-        let b = normalize(&graph, &dtypes, gradients[&up_id], &mut HashMap::new());
+        let (x, up, seed) = (cast(gate)?, cast(up)?, cast(incoming)?);
+        let [a, b] = [a, b].map(|n| normalize(&graph, &dtypes, n, &mut HashMap::new()));
         let program = ScalarProgram::extract(
             &graph,
             &[forward, a, b],

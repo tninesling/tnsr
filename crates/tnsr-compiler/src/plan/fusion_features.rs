@@ -341,7 +341,7 @@ fn count(shape: &[usize]) -> usize {
     shape.iter().copied().fold(1, usize::saturating_mul)
 }
 
-fn operation_weight<D: TileDType>(node: &TensorGraphNode<D>) -> usize {
+pub(crate) fn operation_weight<D: TileDType>(node: &TensorGraphNode<D>) -> usize {
     match node {
         TensorGraphNode::Unary {
             op: UnaryOp::Exp | UnaryOp::Log,
@@ -412,7 +412,10 @@ fn matmul_features(
             });
 }
 
-fn live_values<D: TileDType, G>(graph: &TensorGraph<D, G>, members: &[NodeIndex]) -> usize {
+pub(crate) fn live_values<D: TileDType, G>(
+    graph: &TensorGraph<D, G>,
+    members: &[NodeIndex],
+) -> usize {
     let mut last_use = HashMap::new();
     for (position, &node) in members.iter().enumerate() {
         for input in graph.inputs(node) {

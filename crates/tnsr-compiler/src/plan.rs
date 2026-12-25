@@ -2,7 +2,7 @@
 use crate::{MatMulCapabilities, MatMulPrecision};
 mod cycles;
 mod fusion;
-mod fusion_features;
+pub(crate) mod fusion_features;
 mod online;
 mod views;
 pub use fusion::{FusionAlternative, FusionAlternativeKind, FusionDecision, FusionPolicy};

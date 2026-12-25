@@ -147,12 +147,14 @@ the test stops after PTX generation and inspection.
 export TNSR_QWEN_GGUF="$PWD/target/qwen/qwen.gguf"
 cargo build --release --locked --features cuda -p tnsr-hf -p tnsr-serve
 target/release/tnsr-hf cuda-plan "$TNSR_QWEN_GGUF" --context 8192
-cargo test --locked -p tnsr-cuda-kernels --lib decoder::packed
+cargo test --locked -p tnsr-cuda-kernels --lib linear::packed
 cargo test --locked -p tnsr-cuda --features cuda --lib rotary::quantized
 ```
 
-The pinned model passed payload validation. All 40 kernel variants
-assembled with ptxas 12.9. At 8,192 tokens the plan reports the following
+The pinned model passed payload validation. All 54 kernel variants
+assembled with ptxas 12.9, including 40 for the default path and 14 for
+[experimental BF16 prefill](qwen-throughput.md#experimental-bf16-prefill).
+The device results below apply to the original FP32 configuration. At 8,192 tokens the plan reports the following
 allocation sizes. The KV cache grows by 112 KiB per token.
 
 | Device payload | Bytes |

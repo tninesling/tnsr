@@ -32,14 +32,20 @@ enum Action {
         #[command(flatten)]
         session: SessionArgs,
     },
+    /// Export a native Rust LM checkpoint as a standalone CPU inference GGUF.
+    Quantize(tnsr_hf::Quantize),
     ExportHf {
         source: PathBuf,
         tokenizer: PathBuf,
         to: PathBuf,
     },
     ExportGguf {
+        /// Use Q8_0 for aligned weight matrices.
         #[arg(long)]
         q8: bool,
+        /// Use Q4_0 for aligned weight matrices.
+        #[arg(long, conflicts_with = "q8")]
+        q4: bool,
         source: PathBuf,
         to: PathBuf,
     },
@@ -66,12 +72,25 @@ fn main() -> Result<()> {
             );
             Ok(())
         }
+        Action::Quantize(args) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&tnsr_hf::quantize(&args)?)?
+            );
+            Ok(())
+        }
         Action::ExportHf {
             source,
             tokenizer,
             to,
         } => tnsr_hf::export_hf(&source, &tokenizer, &to),
-        Action::ExportGguf { source, to, q8 } => tnsr_hf::export_gguf(&source, &to, q8),
+        Action::ExportGguf { source, to, q8, q4 } => {
+            if q4 {
+                tnsr_hf::export_gguf_with_format(&source, &to, tnsr_hf::Quantization::Q4_0)
+            } else {
+                tnsr_hf::export_gguf(&source, &to, q8)
+            }
+        }
         Action::Generate {
             model,
             prompt,

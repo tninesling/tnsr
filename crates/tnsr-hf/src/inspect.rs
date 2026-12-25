@@ -12,6 +12,9 @@ pub fn inspect(path: &Path) -> Result<Value> {
         let mut prefix = vec![];
         file.take(64 << 20).read_to_end(&mut prefix)?;
         let header = Header::parse(&prefix, len).context("inspect GGUF (64 MiB header limit)")?;
+        if ptq::is_native(&header.metadata) {
+            return ptq::inspect(&header, len);
+        }
         let shapes = header
             .tensors
             .iter()
@@ -37,7 +40,7 @@ pub fn inspect(path: &Path) -> Result<Value> {
             "container":"tnsr.safetensors.v1","application":bundle.application,
             "identity":identity,"model_tensors":bundle.model.tensors.len(),
             "training_state":bundle.optimizer.is_some(),"config":bundle.config,
-            "inference":"requires application adapter or export-hf"
+            "inference":"requires application adapter, quantize or export-hf"
         }));
     } else {
         let spec = parse_config(&json(&path.join("config.json"))?)?.0;

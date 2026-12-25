@@ -19,8 +19,6 @@ tnsr-inference = { path = "../tnsr-inference", default-features = false }
 ring = "0.17"
 half = "2"
 clap = { version = "4", features = ["derive"] }
-
-[dev-dependencies]
 tempfile = "3"
 
 [[example]]

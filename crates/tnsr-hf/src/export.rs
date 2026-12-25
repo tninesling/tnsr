@@ -102,8 +102,21 @@ pub(super) fn row_index(index: usize, rows: usize, heads: usize) -> usize {
 
 /// Dense or Q8_0 GGUF export. Use the original local tokenizer as sidecar.
 pub fn export_gguf(source: &Path, to: &Path, q8: bool) -> Result<()> {
+    export_gguf_with_format(
+        source,
+        to,
+        if q8 {
+            Quantization::Q8_0
+        } else {
+            Quantization::F32
+        },
+    )
+}
+
+/// Export a compatible Llama HF directory with an explicit weight-only policy.
+pub fn export_gguf_with_format(source: &Path, to: &Path, format: Quantization) -> Result<()> {
     let (spec, eos) = parse_config(&json(&source.join("config.json"))?)?;
-    ensure!(!spec.qkv_bias, "dense reference export supports Llama");
+    ensure!(!spec.qkv_bias, "GGUF export supports Llama");
     let map = checked_weights(source, spec)?;
     let c = spec.config;
     let mut tensors = TensorMap::new();
@@ -127,17 +140,18 @@ pub fn export_gguf(source: &Path, to: &Path, q8: bool) -> Result<()> {
         "llama.rope.freq_base":c.theta,"llama.attention.layer_norm_rms_epsilon":c.epsilon,
         "tokenizer.ggml.eos_token_id":eos,"tokenizer.chat_template":meta["chat_template"].as_str().unwrap_or_default(),"tnsr.tokenizer_sha256":sha(&fs::read(source.join("tokenizer.json"))?)
     }))?;
-    let bytes = if q8 {
-        gguf::encode_q8(&metadata, &tensors)?
-    } else {
-        gguf::encode(&metadata, &tensors)?
-    };
+    let bytes = gguf::encode_quantized(&metadata, &tensors, format)?;
     let checked = gguf::Gguf::decode(bytes.clone())?;
     for (key, tensor) in &tensors {
+        let actual = checked
+            .tensors
+            .get(key)
+            .with_context(|| format!("missing {key}"))?;
         ensure!(
-            checked.tensors[key].shape() == tensor.shape()
-                && (q8 || checked.tensors[key].data() == tensor.data()),
-            "GGUF export mismatch"
+            actual.shape() == tensor.shape()
+                && actual.encoding() == format.encoding(tensor.shape())
+                && (actual.encoding() != gguf::Encoding::F32 || actual.data() == tensor.data()),
+            "GGUF export mismatch for {key}"
         );
     }
     let mut file = fs::File::create_new(to)?;
@@ -198,6 +212,20 @@ fn native_hf_gguf_round_trip_and_tokenizer_integrity() -> Result<()> {
             assert_eq!(actual, expected);
         }
     }
+    let q4 = hf.join("q4.gguf");
+    export_gguf_with_format(&hf, &q4, Quantization::Q4_0)?;
+    let packed = gguf::Gguf::open(&q4)?;
+    assert_eq!(
+        packed.tensors["token_embd.weight"].encoding(),
+        gguf::Encoding::Q4_0
+    );
+    let actual = Model::load(&q4)?.session().prefill(&ids)?;
+    assert!(
+        actual
+            .iter()
+            .zip(&expected)
+            .all(|(x, y)| (x - y).abs() < 1.)
+    );
     fs::write(&tokenizer, b"{}")?;
     assert!(export_hf(&source, root.path(), &root.path().join("changed")).is_err());
     fs::write(hf.join("tokenizer.json"), b"{}")?;

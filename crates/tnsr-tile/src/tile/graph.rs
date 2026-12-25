@@ -1172,21 +1172,7 @@ impl TileGraph {
                         )),
                         Box::new(global_col.clone()),
                     );
-                for (index, input) in region.inputs.iter().enumerate().filter(|(_, input)| {
-                    region
-                        .epilogue_operations
-                        .iter()
-                        .any(|operation| match operation.kind {
-                            RegionOpKind::Unary { input: value, .. } => value == input.value,
-                            RegionOpKind::Binary { lhs, rhs, .. }
-                            | RegionOpKind::Gt { lhs, rhs } => {
-                                lhs == input.value || rhs == input.value
-                            }
-                            RegionOpKind::Mask { values, condition } => {
-                                values == input.value || condition == input.value
-                            }
-                        })
-                }) {
+                for (index, input) in region.epilogue_inputs() {
                     let value = builder.alloc_register(DType::F32, 1, 1);
                     let element_index =
                         input_element_index(input, &region.output_shape, &linear_element)

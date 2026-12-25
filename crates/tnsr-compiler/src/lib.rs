@@ -13,6 +13,7 @@ mod lowering;
 mod pointwise;
 pub mod registers;
 pub mod row;
+pub mod traffic;
 pub use fusion_cost::{AnalyticalFusionScorer, FusionCost, FusionFeatures, FusionScorer};
 pub use pointwise::PointwisePlan;
 pub use tile::{DType, MatMulCapabilities, MatMulPrecision, MatMulSchedule, ReductionSchedule};

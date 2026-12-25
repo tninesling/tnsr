@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 // barrier. This exercises the actual schedule without a GPU or approximate exp.
 #[derive(Default)]
 pub(super) struct RowMachine {
+    indices: HashMap<String, usize>,
+    pub targets: Vec<u32>,
     y: usize,
     row: usize,
     registers: Vec<HashMap<TileVar, f32>>,
@@ -32,6 +34,7 @@ impl RowMachine {
 
     fn index(&self, e: &Expr, lane: usize) -> usize {
         match e {
+            Expr::Var(v) => self.indices[v],
             Expr::Const(n) => usize::try_from(*n).unwrap(),
             Expr::ThreadIdx(Dim::X) => lane,
             Expr::BlockIdx(Dim::X) => self.row,
@@ -51,6 +54,27 @@ impl RowMachine {
                 op: UnaryOp::Exp,
                 value,
             } => self.value(value, lane).exp(),
+            ScalarExpr::Unary {
+                op: UnaryOp::Log,
+                value,
+            } => self.value(value, lane).ln(),
+            ScalarExpr::Select {
+                condition,
+                then_value,
+                else_value,
+            } => {
+                let ScalarPredicate::IndexLt { lhs, rhs } = &**condition else {
+                    panic!("expected integer comparison")
+                };
+                self.value(
+                    if self.index(lhs, lane) < self.index(rhs, lane) {
+                        then_value
+                    } else {
+                        else_value
+                    },
+                    lane,
+                )
+            }
             ScalarExpr::Binary { op, lhs, rhs } => {
                 let (a, b) = (self.value(lhs, lane), self.value(rhs, lane));
                 match op {
@@ -79,6 +103,44 @@ impl RowMachine {
                 assert!(active.iter().all(|x| *x));
                 self.shared.extend(self.pending.drain());
                 self.reads.clear();
+                continue;
+            }
+            if let Stmt::LoadIndex {
+                name,
+                source,
+                index,
+            } = stmt
+            {
+                assert_eq!(source, "targets");
+                assert!(active.iter().all(|a| *a));
+                let i = self.index(index, 0);
+                assert!((1..active.len()).all(|l| self.index(index, l) == i));
+                self.indices.insert(name.clone(), self.targets[i] as usize);
+                continue;
+            }
+            if let Stmt::ForLoop {
+                loop_var,
+                start,
+                end,
+                carries,
+                body,
+            } = stmt
+            {
+                // Only uniform loop bounds occur in counted row folds.
+                let range = self.index(start, 0)..self.index(end, 0);
+                for (lane, &enabled) in active.iter().enumerate() {
+                    if enabled {
+                        for c in carries {
+                            let v = self.value(&c.initial, lane);
+                            self.registers[lane].insert(c.var, v);
+                        }
+                    }
+                }
+                for i in range {
+                    self.indices.insert(loop_var.clone(), i);
+                    self.block(body, active);
+                }
+                self.indices.remove(loop_var);
                 continue;
             }
             if let Stmt::WarpReduce {

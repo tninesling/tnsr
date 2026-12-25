@@ -416,3 +416,50 @@ fn counted_fold_ptx_keeps_the_ordered_sum_bounded() {
         }
     }
 }
+
+#[test]
+fn counted_fold_matches_ordered_loss_and_gradient() {
+    use crate::ptx::row_machine::RowMachine;
+    use tnsr_compiler::row::fold::{LossPass, Order, indexed_cross_entropy};
+    for (width, lanes) in [(1, 1), (3, 32), (33, 32), (257, 128), (4096, 256)] {
+        let logits: Vec<_> = (0..2 * width)
+            .map(|i| (i * 79 % 127) as f32 * 0.125 - 10.)
+            .collect();
+        let row = &logits[width..];
+        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let exp: Vec<_> = row.iter().map(|x| (x - max).exp()).collect();
+        let sum = exp.iter().fold(0f32, |a, &b| a + b);
+        for order in [Order::Serial, Order::Tree] {
+            for pass in [LossPass::Forward, LossPass::Backward] {
+                let ir = indexed_cross_entropy(width, lanes, DType::F32, order, pass).unwrap();
+                for target in [0, width - 1] {
+                    let mut m = RowMachine::new(1, lanes, 0);
+                    m.targets = vec![0, u32::try_from(target).unwrap()];
+                    let (offset, expected) = match pass {
+                        LossPass::Forward => (1, vec![(max - row[target]) + sum.ln()]),
+                        LossPass::Backward => (
+                            width,
+                            exp.iter()
+                                .enumerate()
+                                .map(|(i, x)| (x / sum - f32::from(i == target)) * (-0.375))
+                                .collect(),
+                        ),
+                    };
+                    m.global.insert("logits".into(), logits.clone());
+                    m.global.insert("grad_output".into(), vec![0., -0.375]);
+                    m.global.insert("output".into(), vec![f32::NAN; 2 * offset]);
+                    m.run(&ir);
+                    let out = &m.global["output"];
+                    assert!(out[..offset].iter().all(|x| x.is_nan()));
+                    for (i, (a, b)) in out[offset..].iter().zip(expected).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            b.to_bits(),
+                            "{order:?} {pass:?} width {width} column {i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

@@ -296,6 +296,54 @@ later use those observations to choose a shortlist. Any cached selection
 needs to distinguish the program, numerical contract, device and compiler
 version. Keep the original schedule available for fallback.
 
+### Register reductions within a warp
+
+[RowKernel::discover_warps](../crates/tnsr-compiler/src/row/lower/warp.rs)
+uses the same row program and precision policies. A warp owns a row.
+The caller must launch the returned grid and block with independent
+input and output allocations. Blocks contain one, two, four or eight
+complete warps, subject to the thread limit and divisibility of the row
+count. The compiler guards tail reads, contributions and stores. All
+lanes participate in the final shuffles.
+
+For a 128-lane tree each physical lane holds four logical partials.
+The first two levels combine groups as `(0 + 2) + (1 + 3)`. Five descending
+shuffle steps produce the leader's value, which is broadcast by bits.
+The attention prototype uses this same merge. Private shared slots for
+precision checkpoints are indexed by both thread dimensions.
+
+```sh
+cargo run --locked -p tnsr-compiler --example row_search -- --warps
+cargo run --locked -p tnsr-compiler --example row_search -- --warps --allow-tree-change --aligned16
+```
+
+For the example's 512-column FP32 softmax the four order-preserving
+warp schedules use zero shared bytes and no block barriers. Estimated
+peak live words per thread rise from 7 to 22. This tradeoff needs device
+measurements. Allowing reassociation adds a 32-lane tree. Four-wide
+loads also require proof of 16-byte input alignment, FP32 inputs and a
+width divisible by 128. The flag models that proof for the example.
+The estimate is independent of JIT register allocation.
+
+### Counted reductions and indexed loss
+
+[RowFold](../crates/tnsr-compiler/src/row/fold.rs) emits counted loops for
+rows that would be too large to unroll. It shares one scratch allocation
+across stages. Each reduction explicitly chooses serial or tree order.
+The [indexed cross-entropy tests](../crates/tnsr-cuda/src/ptx/graph/indexed_loss_tests.rs)
+exercise the generated forward and backward kernels with an ordered
+exponential sum and either maximum schedule. Launch one block per row
+with the declared number of X threads. Validate U32 targets against the
+vocabulary before launch. FP32 and BF16 logits produce FP32 outputs.
+
+```sh
+cargo test --locked -p tnsr-cuda --features cuda,decoder-test-support --lib -- counted_fold_ row_discovery
+```
+
+These tests interpret the emitted statements on the CPU and inspect PTX.
+Keep the existing dispatch until device checks cover rounding, register
+usage and latency for the full forward and backward pair.
+
 ## Discovering matrix schedules offline
 
 [MatMulSearch::discover](../crates/tnsr-compiler/src/matmul.rs) takes a planned
@@ -388,3 +436,33 @@ dispatch change. To summarize a partial report, run the following command.
 ```sh
 benches/gemm-discovery.sh summary target/gemm-benchmark/results/report.json
 ```
+
+### Offline cost-model records
+
+The [exporter](../crates/tnsr-cuda/examples/gemm_dataset.rs) can validate
+the prepared runner and workload plan before any GPU is available.
+After the sweep, supply a new output file for the second command.
+
+```sh
+cargo run --locked -p tnsr-cuda --example gemm_dataset -- target/gemm-benchmark --check-plan
+cargo run --locked -p tnsr-cuda --example gemm_dataset -- target/gemm-benchmark target/gemm.jsonl
+```
+
+The exporter joins by workload and rank, validates the incumbent and static
+estimates, and rejects partial or duplicate reports. Each line uses schema
+`tnsr.gemm.bf16.v1`. The `features` object contains the shape, layout, split,
+schedule and static resource counts available before compilation.
+`label.paired_speedup` is the median of the ratios of incumbent time to
+trial time within each round. Values above one indicate a faster schedule.
+Failed trials retain their diagnostics with a null label. Exclude them
+from latency fitting. Raw measurements and compiled resources stay in
+`diagnostics`. The source records the runner and plan hashes, revision,
+dirty flag, driver and device UUID. Keep these identifiers local.
+
+For a first ranking experiment, hold out entire workloads across all
+repeated runs. Keep candidate identifiers, rank, incumbent flags, labels
+and diagnostics out of the input features. Compare the fastest verified
+candidate in each predicted shortlist with both the incumbent and the
+best measured schedule for the held-out workload. Eight workloads on
+one device are a pilot for this procedure. Collect more shapes and
+hardware profiles before enabling a learned dispatch policy.

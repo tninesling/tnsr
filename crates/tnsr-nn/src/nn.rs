@@ -9,7 +9,7 @@ pub use chunked_loss::{
 };
 pub use kv_cache::{GptAttentionPrecision, GptDecoder, GptDecoderOptions, GptPrefillMode};
 pub use rotary::{RotaryEmbedding, rms_norm};
-pub use rotary_decoder::{LayerLoop, RotaryDecoder, RotaryDecoderConfig};
+pub use rotary_decoder::{KvProjection, LayerLoop, RotaryDecoder, RotaryDecoderConfig};
 
 use std::collections::HashMap;
 

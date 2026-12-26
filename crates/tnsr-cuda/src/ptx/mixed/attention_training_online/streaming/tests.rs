@@ -322,6 +322,7 @@ fn checkpointed_attention_elides_primal_and_replayed_squares() -> Result<()> {
             window: Some(512),
             global_every: Some(2),
             kv_heads: None,
+            ..Default::default()
         },
     };
     let model = tnsr_lm::Decoder::new(config, 17)?;

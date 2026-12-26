@@ -53,6 +53,11 @@ impl Decoder {
         let mut activations = HashSet::new();
         let mut projections = HashMap::new();
         let mut in_attention = false;
+        let input_projection = if self.config().attention.mla_rank.is_some() {
+            "mla_down"
+        } else {
+            "qkv"
+        };
         let params: HashMap<_, _> = self
             .parameters()
             .iter()
@@ -84,9 +89,10 @@ impl Decoder {
                         && let Some(name) =
                             parameter_id(&graph, *weight).and_then(|id| params.get(&id))
                     {
-                        if name.ends_with(".qkv.weight") {
+                        if name.ends_with(".qkv.weight") || name.ends_with(".mla_down.weight") {
                             ensure!(
-                                !in_attention && **name == format!("layer.{layer}.qkv.weight"),
+                                !in_attention
+                                    && **name == format!("layer.{layer}.{input_projection}.weight"),
                                 "unexpected packed projection at depth {depth}"
                             );
                             in_attention = true;

@@ -452,6 +452,7 @@ fn hybrid_checkpoint_plan_for_weighted_pretraining() -> Result<()> {
             window: Some(67),
             global_every: Some(2),
             kv_heads: Some(1),
+            ..Default::default()
         },
     };
     let model = RotaryDecoder::new(config, 42)?;

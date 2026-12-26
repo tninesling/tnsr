@@ -25,6 +25,7 @@ fn fixture(root: &Path) -> Result<Quantize> {
             window: Some(3),
             global_every: Some(2),
             kv_heads: Some(2),
+            ..Default::default()
         },
     };
     let model = tnsr_lm::Decoder::new(config, 42)?;

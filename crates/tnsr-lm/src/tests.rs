@@ -32,6 +32,7 @@ fn legacy_archives_and_capacity() -> Result<()> {
             window: Some(512),
             global_every: Some(4),
             kv_heads: None,
+            ..Default::default()
         },
     };
     assert_eq!(hybrid.kv_elements(8192)? * 4, 114 << 20);
@@ -61,6 +62,7 @@ fn logical_depth_and_invalid_settings() -> Result<()> {
             window: Some(3),
             global_every: Some(2),
             kv_heads: Some(2),
+            ..Default::default()
         },
     };
     assert_eq!(cfg.windows()?, vec![Some(3), None, Some(3), None, Some(3)]);
@@ -128,6 +130,7 @@ fn band_includes_current_and_excludes_future() -> Result<()> {
             window: Some(3),
             global_every: Some(2),
             kv_heads: None,
+            ..Default::default()
         },
     };
     for (i, mask) in cfg.masks(6)?.into_iter().enumerate() {
@@ -162,6 +165,7 @@ fn checkpoint_gradients_match_for_grouped_looped_hybrid() -> Result<()> {
                 window: Some(3),
                 global_every: Some(2),
                 kv_heads: Some(2),
+                ..Default::default()
             },
         },
         17,
@@ -258,6 +262,7 @@ fn chunked_projection_preserves_tied_decoder_gradients() -> Result<()> {
                 window: Some(2),
                 global_every: None,
                 kv_heads: Some(2),
+                ..Default::default()
             },
         },
         42,
@@ -384,4 +389,5 @@ fn combined_replay_releases_each_chunks_logits_before_the_next_projection() -> R
     Ok(())
 }
 
+mod latent;
 mod qat;

@@ -381,14 +381,38 @@ mod window;
 
 #[test]
 fn checkpointed_attention_elides_primal_and_replayed_squares() -> Result<()> {
-    // Eight lanes and two heads exercise the same 2^32 logical score
-    // elements as a single 16-head decoder, without large host weights.
-    let (batch, s) = (8, 16_384);
+    verify_checkpointed_attention(16_384, 128, 2, None, None)
+}
+
+#[test]
+fn latent_attention_elides_primal_and_replayed_squares() -> Result<()> {
+    verify_checkpointed_attention(8192, 256, 4, None, Some(128))?;
+    verify_checkpointed_attention(16_384, 256, 4, None, Some(256))
+}
+
+#[test]
+fn grouped_attention_elides_primal_and_replayed_squares() -> Result<()> {
+    // Second case halves the attention projection relative to residual width.
+    verify_checkpointed_attention(8192, 128, 2, Some(1), None)?;
+    verify_checkpointed_attention(16_384, 256, 2, Some(1), None)
+}
+
+fn verify_checkpointed_attention(
+    s: usize,
+    width: usize,
+    heads: usize,
+    kv_heads: Option<usize>,
+    mla_rank: Option<usize>,
+) -> Result<()> {
+    // Exercise the same logical score count as a 16-head decoder (2^32 at
+    // 16K) with small host weights. Narrow GQA uses eight total query heads.
+    let batch = 1024 / width;
     let config = tnsr_lm::ModelConfig {
         base: RotaryDecoderConfig {
             max_sequence: s,
-            width: 128,
-            heads: 2,
+            width,
+            heads,
+            head_dim: Some(64),
             hidden: 384,
             layers: 4,
             vocab: 128,
@@ -397,8 +421,8 @@ fn checkpointed_attention_elides_primal_and_replayed_squares() -> Result<()> {
         attention: tnsr_lm::Attention {
             window: Some(512),
             global_every: Some(2),
-            kv_heads: None,
-            ..Default::default()
+            kv_heads,
+            mla_rank,
         },
     };
     let model = tnsr_lm::Decoder::new(config, 17)?;
@@ -421,7 +445,7 @@ fn checkpointed_attention_elides_primal_and_replayed_squares() -> Result<()> {
     let mut last = HashMap::new();
     let plan = Plan::new(&g, 4, &mut last)?;
     assert_eq!(plan.primals.len(), 4);
-    assert_eq!(plan.pairs[0].shape, [batch, 2, s, s]);
+    assert_eq!(plan.pairs[0].shape, [batch, heads, s, s]);
     let peak = plan.graph_peak(&g, &last)?;
     let retained = model.checkpoint_streaming_blocks(graph, 1)?.0;
     let mut retained_last = HashMap::new();

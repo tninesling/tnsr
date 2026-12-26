@@ -75,6 +75,17 @@ fn field<'a>(meta: &'a Metadata, name: &str) -> Result<&'a str> {
         .with_context(|| format!("missing {name}"))
 }
 
+// QAT also reads native training configs. Only GGUF requires an inference
+// adapter, so keep this check separate from the training loader.
+fn gguf_config(bytes: &[u8]) -> Result<ModelConfig> {
+    let c = config(bytes)?;
+    ensure!(
+        c.attention.mla_rank.is_none(),
+        "native GGUF does not support MLA projections"
+    );
+    Ok(c)
+}
+
 pub(super) fn config(bytes: &[u8]) -> Result<ModelConfig> {
     let value = tnsr_io::parse_json(bytes)?;
     let c: ModelConfig = serde_json::from_value(value.clone())?;
@@ -115,7 +126,7 @@ fn layout<'a>(
         matrices,
         embedding,
     };
-    let c = config(field(meta, "tnsr.config")?.as_bytes())?;
+    let c = gguf_config(field(meta, "tnsr.config")?.as_bytes())?;
     let mut expected: BTreeMap<_, _> = c.parameter_shapes(c.kv_heads())?.into_iter().collect();
     for (name, shape, encoding) in tensors {
         let wanted = expected
@@ -263,7 +274,7 @@ pub fn quantize(args: &Quantize) -> Result<Value> {
     );
     let policy = export_policy(args, &bundle.application, bundle.state.as_ref())?;
     let config_json = serde_json::to_string(&bundle.config)?;
-    config(config_json.as_bytes())?;
+    gguf_config(config_json.as_bytes())?;
     let path = if args.tokenizer.is_dir() {
         args.tokenizer.join("tokenizer.json")
     } else {

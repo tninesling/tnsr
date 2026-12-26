@@ -11,6 +11,15 @@ pub fn export_hf(source: &Path, tokenizer: &Path, to: &Path) -> Result<()> {
         "unsupported native model"
     );
     let config: tnsr_lm::ModelConfig = serde_json::from_value(native.config)?;
+    config.parameter_count()?;
+    ensure!(
+        config.attention.mla_rank.is_none(),
+        "Llama export does not support MLA projections"
+    );
+    ensure!(
+        config.head_width() * config.heads == config.width,
+        "Llama export requires full-width attention"
+    );
     ensure!(
         config.attention.window.is_none()
             && config.attention.global_every.is_none()

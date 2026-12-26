@@ -81,6 +81,14 @@ fn small() -> RotaryDecoderConfig {
     }
 }
 
+#[test]
+fn cached_decoder_rejects_latent_weights() -> Result<()> {
+    let model = RotaryDecoder::new_with_projection(small(), KvProjection::Latent(8), 42)?;
+    let error = Decoder::new(&model).err().unwrap();
+    assert!(error.to_string().contains("MLA"));
+    Ok(())
+}
+
 fn close(actual: &[f32], expected: &[f32]) {
     assert_eq!(actual.len(), expected.len());
     for (a, b) in actual.iter().zip(expected) {

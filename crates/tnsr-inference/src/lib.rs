@@ -31,7 +31,7 @@ use matrix::{Embedding, Projection};
 pub use session::{GptSession, TokenSession};
 use std::sync::Arc;
 use tnsr_core::parameters::NamedParameters;
-use tnsr_nn::{RotaryDecoder, RotaryDecoderConfig};
+use tnsr_nn::{KvProjection, RotaryDecoder, RotaryDecoderConfig};
 
 struct Layer {
     attention_norm: Vec<f32>,
@@ -179,13 +179,16 @@ impl Decoder {
     /// globally, Some(n) includes the current token and n-1 recent positions.
     /// A local window changes attention semantics, never the RoPE position.
     pub fn with_windows(model: &RotaryDecoder, windows: &[Option<usize>]) -> Result<Self> {
+        let KvProjection::Grouped(kv_heads) = model.projection() else {
+            anyhow::bail!("cached decoding does not support MLA projections")
+        };
         let config = model.config();
-        Self::from_grouped_parameters(config, model.parameters(), model.kv_heads(), windows)
+        Self::from_grouped_parameters(config, model.parameters(), kv_heads, windows)
     }
 
     /// Pack a grouped-query decoder without expanding K/V weights or states.
     /// Q has config.heads heads; K and V each have kv_heads heads. Each packed
-    /// projection has shape [width + 2 * kv_heads * head_dim, width] with
+    /// projection has shape [(heads + 2 * kv_heads) * head_dim, width] with
     /// Q, K and V in that order. Contiguous query groups share a KV head.
     pub fn from_grouped_parameters(
         config: RotaryDecoderConfig,

@@ -90,3 +90,57 @@ fn latent_weighted_loss_and_replay_preserve_gradients() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn latent_branches_match_central_differences() -> Result<()> {
+    let model = Decoder::new(config(8), 42)?;
+    let ids = |values| IndexTensor::constant(values, vec![1, 4]);
+    let loss = model.loss(
+        ids(vec![1, 2, 1, 5])?,
+        ids(vec![2, 1, 5, 3])?,
+        ValueDType::F32,
+    )?;
+    let mut graph = TensorGraph::new();
+    let out = graph.add_expr(&loss, false);
+    let graph = graph.with_gradients(out);
+    let mut cpu = SimpleExecutor::new();
+    cpu.execute(&graph, HashMap::new())?;
+    let gradients = cpu.get_gradients(&graph);
+    let forward = TensorGraph::from(loss);
+    // Check query, shared positional key, latent, content key and value
+    // independently. The norm vector sits on both content branches.
+    for (name, shape, rows) in [
+        ("mla_down", vec![26, 16], vec![0..16, 16..18, 18..26]),
+        ("mla_norm", vec![8], std::iter::once(0..8).collect()),
+        ("mla_up", vec![24, 8], vec![0..8, 8..24]),
+    ] {
+        let p = model
+            .parameters()
+            .get(&format!("layer.0.{name}.weight"), &shape)?;
+        let grad = &gradients[&p.id()];
+        let mut values = p.values()?;
+        let stride = values.len() / shape[0];
+        for row in rows {
+            let i = (row.start * stride..row.end * stride)
+                .max_by(|&a, &b| grad[a].abs().total_cmp(&grad[b].abs()))
+                .unwrap();
+            assert!(grad[i].abs() > 1e-5, "{name} rows {row:?}");
+            let initial = values[i];
+            let delta = 1e-3;
+            let mut sample = |dx| -> Result<f32> {
+                values[i] = initial + dx;
+                p.set_values(values.clone())?;
+                Ok(SimpleExecutor::new().execute(&forward, HashMap::new())?[0])
+            };
+            let numerical = (sample(delta)? - sample(-delta)?) / (2. * delta);
+            values[i] = initial;
+            p.set_values(values.clone())?;
+            assert!(
+                (numerical - grad[i]).abs() < 2e-3 + 0.01 * numerical.abs(),
+                "{name} rows {row:?} expected {numerical} got {}",
+                grad[i]
+            );
+        }
+    }
+    Ok(())
+}

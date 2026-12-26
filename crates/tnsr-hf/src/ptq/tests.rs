@@ -335,3 +335,37 @@ fn train_export_and_score(packed_moments: bool) -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn unsupported_attention_is_rejected_before_export() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut args = fixture(root)?;
+    let mut bundle = Bundle::open(&args.source)?;
+    bundle.optimizer = None;
+    let mut cfg: ModelConfig = serde_json::from_value(bundle.config.clone())?;
+    cfg.base.layer_loop = None;
+    for (mla_rank, head_dim, expected) in [(Some(8), None, "MLA"), (None, Some(4), "full-width")] {
+        cfg.attention = Attention {
+            mla_rank,
+            ..Default::default()
+        };
+        cfg.base.head_dim = head_dim;
+        let model = tnsr_lm::Decoder::new(cfg, 42)?;
+        bundle.config = serde_json::to_value(cfg)?;
+        bundle.model = Snapshot::capture(model.parameters())?;
+        args.source = root.join(expected);
+        bundle.publish(&args.source)?;
+        let dest = root.join("hf");
+        let err = export_hf(&args.source, root, &dest).unwrap_err();
+        assert!(err.to_string().contains(expected), "{err}");
+        assert!(!dest.exists());
+        if mla_rank.is_some() {
+            assert_eq!(config(&serde_json::to_vec(&cfg)?)?.attention, cfg.attention);
+            let err = quantize(&args).unwrap_err();
+            assert!(err.to_string().contains("MLA"), "{err}");
+            assert!(!args.to.exists());
+        }
+    }
+    Ok(())
+}

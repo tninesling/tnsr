@@ -115,8 +115,7 @@ pub(super) fn convert(bytes: &[u8]) -> Result<(Vec<u8>, Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    const FIXTURE: &[u8] =
-        include_bytes!("../../../integrations/rust_agent/fixtures/tokenizer.json");
+    const FIXTURE: &[u8] = include_bytes!("../tests/fixtures/tokenizer.json");
 
     #[test]
     fn byte_ids_whitespace_merges_and_explicit_controls() -> Result<()> {

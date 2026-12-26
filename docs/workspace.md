@@ -78,7 +78,7 @@ The GPT decoder keeps its original `tnsr::nn` API. Its session validates
 shapes, parameter revisions and cache capacity. The CUDA crate owns the
 compiled programs and their device buffers. The separate rotary decoder in
 `tnsr-inference` has different weights and cache semantics. See the
-[context experiments](rust-agent-context.md) for the window and grouping
+[context experiments](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/docs/rust-agent-context.md) for the window and grouping
 options.
 
 ## Using the three execution packages

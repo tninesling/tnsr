@@ -9,7 +9,7 @@ stored in Git except small test fixtures.
 
 Use a Python 3.11+ environment with NumPy, Jinja2, tokenizers, safetensors,
 OpenAI and llama.cpp's `gguf` package (0.19.0 for the quantizer comparison).
-The explicit [fetch script](../integrations/inference/fetch.py) pins file
+The explicit [fetch script](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/integrations/inference/fetch.py) pins file
 hashes and repository revisions. Pass `--offline` to verify an existing
 directory. The Rust loader and server never fetch files. Use fresh output
 paths for exports. The following commands run from the workspace root.
@@ -17,7 +17,7 @@ paths for exports. The following commands run from the workspace root.
 ```sh
 cargo build --release --locked -p tnsr-hf -p tnsr-serve
 hf=target/release/tnsr-hf
-checks=integrations/inference
+checks=../tnsr-research/integrations/inference
 python "$checks/fetch.py" smol target/smol
 python "$checks/fetch.py" qwen target/qwen
 "$hf" inspect target/smol
@@ -193,8 +193,8 @@ a streamed reply.
 ```sh
 cargo test --locked -p tnsr-cuda --features cuda --lib rotary::quantized -- --ignored --test-threads=1
 cargo test --release --locked -p tnsr-hf --features cuda --lib qwen_cuda -- --ignored --test-threads=1
-python integrations/inference/check_cuda.py target/release/tnsr-hf "$TNSR_QWEN_GGUF"
-python integrations/inference/check_tools.py target/release/tnsr-serve "$TNSR_QWEN_GGUF" --cuda
+python ../tnsr-research/integrations/inference/check_cuda.py target/release/tnsr-hf "$TNSR_QWEN_GGUF"
+python ../tnsr-research/integrations/inference/check_tools.py target/release/tnsr-serve "$TNSR_QWEN_GGUF" --cuda
 ```
 
 The original qualification used the 16 GiB RTX 4080 with the pinned GGUF. The

@@ -115,9 +115,9 @@ export TNSR_REQUIRE_CUDA=1
 cargo test --release --locked --features cuda --test chunked_loss_cuda -- --ignored
 cargo test --release --locked --features cuda --test ffn_checkpoint -- --ignored
 cargo test --release --locked --features cuda -p tnsr-cuda muon -- --include-ignored --test-threads=1
-cargo test --release --locked --features cuda --example forty_five_worker resident_restart
-cargo build --release --locked --features cuda --example rust_agent
-python3 -m integrations.rust_agent.qualify target/release/examples/rust_agent
+cargo test --manifest-path ../forty-five-integration/Cargo.toml --release --locked --features cuda --example forty_five_worker resident_restart
+cargo build --manifest-path ../rust-agent/Cargo.toml --release --locked --features cuda --example rust_agent
+(cd ../rust-agent && python3 -m integrations.rust_agent.qualify target/release/examples/rust_agent)
 ```
 
 Some older kernel diagnostics require separate PTX fixtures. The comparison

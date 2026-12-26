@@ -159,13 +159,13 @@ throughput or production-corpus quality claim follows from those runs.
 
 ## Hardware verification
 
-The [benchmark driver](../integrations/transformer_bench/compare_rotary.py)
+The [benchmark driver](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/integrations/transformer_bench/compare_rotary.py)
 previews its commands by default. With `--plan-only` it runs the CPU
 planner for BF16 and FP8 with dense, packed and fused packed AdamW.
 
 ```sh
 cargo build --release --example rotary_decoder_probe --features cuda,fusion
-python3 integrations/transformer_bench/compare_rotary.py --plan-only --model 32m
+python3 ../tnsr-research/integrations/transformer_bench/compare_rotary.py --plan-only --model 32m
 ```
 
 Run the ignored tests on an SM89 or newer GPU. They check native conversion,
@@ -175,7 +175,7 @@ forward-only validation and cold restart with dense and packed Adam moments.
 ```sh
 cargo test -p tnsr-cuda --features cuda,fusion --lib -- \
   fp8 packed_adamw quantized_codec_device_parity --ignored --test-threads=1
-tool=integrations/transformer_bench/compare_rotary.py
+tool=../tnsr-research/integrations/transformer_bench/compare_rotary.py
 python3 "$tool" --gpu --model 32m > target/adamw-32m.json
 python3 "$tool" --gpu --model 32m --accumulations 4 --fp8-weight-cache > target/cache-32m.json
 python3 "$tool" --gpu --model 126m --accumulations 4 --fp8-weight-cache > target/cache-126m.json

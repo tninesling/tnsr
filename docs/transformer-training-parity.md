@@ -2034,9 +2034,9 @@ The bundle embeds `cudagraph_controls`, its audit, and
 `reference_cuda_graph_replay_verifications`. Native code maps to immutable V16.
 The 167 source checks comprise 164 archived compilation inputs and three actual
 Python inputs saved separately as
-[reference control v1](benchmarks/transformer-training-sources/reference-cudagraph-control-v1.py),
-[runner control v1](benchmarks/transformer-training-sources/run-cudagraph-control-v1.py)
-and [validator control v1](benchmarks/transformer-training-sources/validate-cudagraph-control-v1.py).
+[reference control v1](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/docs/benchmarks/transformer-training-sources/reference-cudagraph-control-v1.py),
+[runner control v1](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/docs/benchmarks/transformer-training-sources/run-cudagraph-control-v1.py)
+and [validator control v1](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/docs/benchmarks/transformer-training-sources/validate-cudagraph-control-v1.py).
 Their hashes match the recorded live campaign/profile sources; the older Python
 files inside the V16 Rust archive were not used for these reference runs. All
 47 new F32 files (43 campaign/smoke and four actual-profile snapshots) have
@@ -3623,7 +3623,7 @@ nonfinite rollback, recovery, immutable publications and graph replay. These
 results precede the later first-accumulation experiment.
 
 ```sh
-python3 integrations/transformer_bench/run.py \
+python3 ../tnsr-research/integrations/transformer_bench/run.py \
   --output target/transformer-training/new-health-comparison \
   --binary target/release/examples/transformer_training_bench.parity-v1 \
   --baseline-binary target/release/examples/transformer_training_bench.pre-parity \

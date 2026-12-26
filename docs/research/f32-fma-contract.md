@@ -143,7 +143,7 @@ new validation and performance evidence, not a free hardening change.
 | `src/ptx/graph/matmul.rs`, `graph.rs` | Apply the choice consistently to register-tiled and one-output scalar paths; preserve increasing-K dependencies and epilogue order. |
 | `src/ptx/executor.rs` | Setter invalidates compiled signatures and replay. Encode the policy in graph signatures and bump signature schema version when encoding changes. Repartitioned final schedules must retain it. |
 | `src/ptx/linear/program.rs`, mixed/resident constructors | Thread the policy into every executor/program that recompiles graphs; do not configure only an inference executor. |
-| `examples/forty_five/ppo.rs` | Add an explicit setting if PPO prototypes proceed, include it in cached-setting compatibility, configure the resident-created executor near line 516, and report it in result metadata near line 746. The generic worker `runtime()` setting alone does not control resident PPO. |
+| `../forty-five-integration/examples/forty_five/ppo.rs` | Add an explicit setting if PPO prototypes proceed, include it in cached-setting compatibility, configure the resident-created executor near line 516, and report it in result metadata near line 746. The generic worker `runtime()` setting alone does not control resident PPO. |
 | Benchmark harness | Reject unsupported combinations, hash/freeze workers and sources, expose arithmetic metadata and create new profile labels. Do not mutate existing historical rows. |
 
 Qualification must keep the existing metrics, gradients, weights and Adam-moment

@@ -42,7 +42,7 @@ cudarc = { version = "0.17.3", features = ["cuda-12090", "f16"], optional = true
 
 [features]
 default = ["parallel"]
-cuda = ["tnsr-inference/cuda", "tnsr-runtime/cuda", "cudarc", "tnsr-core/cuda", "tnsr-tile/cuda", "tnsr-cuda/cuda", "tnsr-nn/cuda"]
+cuda = ["tnsr-runtime/cuda", "cudarc", "tnsr-core/cuda", "tnsr-tile/cuda", "tnsr-cuda/cuda", "tnsr-nn/cuda"]
 fusion = ["tnsr-runtime/fusion", "tnsr-compiler/fusion", "tnsr-core/fusion", "tnsr-tile/fusion", "tnsr-cuda?/fusion", "tnsr-nn/fusion"]
 parallel = ["tnsr-runtime/parallel", "tnsr-core/parallel", "tnsr-tile/parallel", "tnsr-cuda?/parallel", "tnsr-nn/parallel"]
 # Preserve the old optional dependency feature for downstream manifests.
@@ -75,16 +75,11 @@ harness = false
 required-features = ["cuda"]
 
 [dev-dependencies]
-rustix = { version = "1", features = ["fs"] }
 tnsr-io = { path = "crates/tnsr-io", features = ["optimizer"] }
-tempfile = "3"
-safetensors = "0.8"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 arbitrary = "1.4"
-itertools = "0.14.0"
 rand = "0.9.2"
-tnsr-inference = { path = "crates/tnsr-inference", default-features = false }
 tnsr-lm = { path = "crates/tnsr-lm", default-features = false }
 clap = { version = "4.3.7", features = ["derive"] }
 criterion = "0.7.0"
@@ -99,14 +94,6 @@ test-log = "0.2.18"
 [[example]]
 name = "matmul_profile"
 required-features = ["cuda"]
-
-[[example]]
-name = "coding_agent"
-test = true
-
-[[example]]
-name = "forty_five_worker"
-test = true
 
 [[example]]
 name = "bf16_gemm_probe"
@@ -148,7 +135,3 @@ test = true
 [[example]]
 name = "rotary_decoder_probe"
 required-features = ["cuda"]
-
-[[example]]
-name = "rust_agent"
-test = true

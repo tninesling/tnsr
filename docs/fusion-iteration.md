@@ -106,7 +106,7 @@ cargo run --release --features cuda --example fusion_probe -- \
   --samples 20 --block-ms 10 --reverse-order --output /tmp/fusion.jsonl
 ```
 
-`integrations/rewrite_cost_model/summarize_fusion.py --help` describes comparison
+`../tnsr-research/integrations/rewrite_cost_model/summarize_fusion.py --help` describes comparison
 and compiler-feature export. Baseline files are merged in argument order so a
 corrected or repeated subset can replace earlier measurements.
 

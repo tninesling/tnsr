@@ -167,11 +167,11 @@ inputs. The ignored performance sweep runs separately from ordinary tests.
 Use the accepted pre-staging worker as the baseline and a fresh output directory:
 
 ```bash
-cargo build --release --features cuda --example forty_five_worker
+cargo build --manifest-path ../forty-five-integration/Cargo.toml --release --features cuda --example forty_five_worker
 OPENBLAS_NUM_THREADS=1 TNSR_PROFILE_PPO=1 /path/to/forty-five/.venv/bin/python \
-  integrations/forty_five/benchmark_native_pair.py /path/to/archive \
+  ../tnsr-research/integrations/forty_five/benchmark_native_pair.py /path/to/archive \
   --batch /path/to/fixed-batch.json --baseline-worker /path/to/baseline-worker \
-  --worker target/release/examples/forty_five_worker --output target/staging-repeat \
+  --worker ../forty-five-integration/target/release/examples/forty_five_worker --output target/staging-repeat \
   --microbatch 64 --warmups 3 --repeats 64 --mixed-bf16 --baseline-mixed-bf16 \
   --tree-reductions --tf32x3 --cuda-graphs
 ```

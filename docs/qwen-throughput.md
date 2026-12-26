@@ -3,7 +3,7 @@
 This covers the first scenario in the [performance plan](inference-and-model-io.md#benchmark-and-handoff).
 One request runs at a time on a 16 GiB RTX 4080 with driver 595.112.07
 and a Ryzen 7 3700X. The model is Qwen2.5-Coder-7B-Instruct Q4_K_M.
-The [fixture manifest](../integrations/inference/fetch.py) pins both the
+The [fixture manifest](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/integrations/inference/fetch.py) pins both the
 GGUF and tokenizer by commit and SHA-256.
 
 ## Results
@@ -77,7 +77,7 @@ builds to include the 32-token control and GPU offload diagnostics.
 
 ```sh
 set -eu
-checks=integrations/inference
+checks=../tnsr-research/integrations/inference
 d="$PWD/target/throughput"
 model="$PWD/target/qwen/qwen.gguf"
 python "$checks/fetch.py" qwen target/qwen
@@ -113,7 +113,7 @@ prefill, leaving 15 decode steps. There is no batching or speculation.
 
 The [tnsr example](../crates/tnsr-hf/examples/bench_qwen.rs) times through
 the synchronized logits copy. Decode includes CPU selection. The
-[llama.cpp runner](../integrations/inference/bench_llama.py) checks full
+[llama.cpp runner](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/integrations/inference/bench_llama.py) checks full
 GPU offload and uncached prompt counts and uses server stage timers for
 throughput. Time to first token (TTFT) and total latency use the caller's
 clock, in process for tnsr and over loopback HTTP with streaming for
@@ -197,16 +197,16 @@ with the first archived trial.
 ```sh
 cargo build --release --locked -p tnsr-hf --features cuda --example bench_qwen
 d=$(mktemp -d "$PWD/target/qwen-prefill.XXXXXX")
-python3 integrations/inference/trace_qwen.py "$(dirname "$TNSR_QWEN_GGUF")/tokenizer.json" "$d"
+python3 ../tnsr-research/integrations/inference/trace_qwen.py "$(dirname "$TNSR_QWEN_GGUF")/tokenizer.json" "$d"
 bench=target/release/examples/bench_qwen
 for n in 32 512 8192; do
     "$bench" "$TNSR_QWEN_GGUF" "$d/$n.json" \
         --logits "$d/f32-$n.f32" >"$d/f32-$n.jsonl"
     "$bench" "$TNSR_QWEN_GGUF" "$d/$n.json" --bf16-prefill \
         --logits "$d/bf16-$n.f32" >"$d/bf16-$n.jsonl"
-    python3 integrations/inference/summarize_qwen.py \
+    python3 ../tnsr-research/integrations/inference/summarize_qwen.py \
         "docs/benchmarks/qwen/optimized-$n.jsonl" "$d/f32-$n.jsonl"
-    python3 integrations/inference/summarize_qwen.py \
+    python3 ../tnsr-research/integrations/inference/summarize_qwen.py \
         "$d/f32-$n.jsonl" "$d/bf16-$n.jsonl" \
         --logits "$d/f32-$n.f32" "$d/bf16-$n.f32"
 done

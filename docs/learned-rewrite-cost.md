@@ -10,7 +10,7 @@ as a candidate. A learned model should remain opt-in until it wins on held-out
 shapes and held-out rewrite families. Eight diagnostic cases, including layout
 round trips with extreme wins, cannot establish a general model.
 
-The prototype at `integrations/rewrite_cost_model/train.py` fits ridge regression
+The prototype at `../tnsr-research/integrations/rewrite_cost_model/train.py` fits ridge regression
 from log-transformed graph features to log measured latency. This is deliberately
 small: the exported model is numerical JSON, inference is a few logarithms and a
 dot product, and no ML dependency is required in Rust. Python training uses NumPy.
@@ -85,11 +85,11 @@ session or a final locked test corpus for the eventual deployment decision.
 ## Training and validation
 
 ```sh
-python3 integrations/rewrite_cost_model/train.py path/to/cpu-candidates.jsonl \
+python3 ../tnsr-research/integrations/rewrite_cost_model/train.py path/to/cpu-candidates.jsonl \
   --output docs/benchmarks/rewrite-model-cpu.json \
   --report docs/benchmarks/rewrite-model-cpu-report.json --feature-mode static
 # Repeat the CUDA dataset using --feature-mode static and --feature-mode all.
-python3 -m unittest discover -s integrations/rewrite_cost_model -p 'test_*.py'
+python3 -m unittest discover -s ../tnsr-research/integrations/rewrite_cost_model -p 'test_*.py'
 ```
 
 The fixed default ridge penalty is 1.0. No test-set tuning chooses it. All feature

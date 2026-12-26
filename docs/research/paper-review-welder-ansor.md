@@ -84,7 +84,7 @@ principles rather than replace our native BF16/TF32 lowering with its backend.
   produce one multi-output kernel when all operands are available. Different
   recomputation boundaries in real training need a new candidate and control;
   integrating the rejected pair unchanged is not a recommendation.
-- **Learned ranking research:** `integrations/rewrite_cost_model/train.py` and
+- **Learned ranking research:** `../tnsr-research/integrations/rewrite_cost_model/train.py` and
   [learning rewrite profitability](../learned-rewrite-cost.md) already retain
   original/alternative graph measurements and hold out shapes and families.
   Graph rewrite ranking is not yet general kernel schedule generation.

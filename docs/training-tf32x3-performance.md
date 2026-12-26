@@ -25,8 +25,8 @@ cast/autograd and calibration work.
 Build the worker, then add the new flag to the existing training command:
 
 ```sh
-cargo build --release --features cuda --example forty_five_worker
-/path/to/forty-five/.venv/bin/python integrations/forty_five/train.py \
+cargo build --manifest-path ../forty-five-integration/Cargo.toml --release --features cuda --example forty_five_worker
+/path/to/forty-five/.venv/bin/python ../tnsr-research/integrations/forty_five/train.py \
   /path/to/forty-five/models/v8.4.onnx \
   --forty-five-root /path/to/forty-five --backend cuda \
   --output target/forty_five_training_tf32x3 \
@@ -111,10 +111,10 @@ the benchmark enables TF32x3 only in the candidate worker.
 
 ```sh
 TNSR_PROFILE_PPO=1 /path/to/forty-five/.venv/bin/python \
-  integrations/forty_five/benchmark_training.py ARCHIVE \
+  ../tnsr-research/integrations/forty_five/benchmark_training.py ARCHIVE \
   --forty-five-root /path/to/forty-five \
-  --worker target/release/examples/forty_five_worker \
-  --baseline-worker target/release/examples/forty_five_worker \
+  --worker ../forty-five-integration/target/release/examples/forty_five_worker \
+  --baseline-worker ../forty-five-integration/target/release/examples/forty_five_worker \
   --output target/forty_five_tf32x3_repeat --microbatch 64 --repeats 10 \
   --tf32x3 --tree-reductions --baseline-tree-reductions \
   --cuda-graphs --baseline-cuda-graphs --compile

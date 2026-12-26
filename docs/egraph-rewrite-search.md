@@ -130,7 +130,7 @@ cargo run --release --features cuda --example rewrite_search -- \
 cargo run --release --features cuda --example rewrite_search -- \
   --backend cuda --output /tmp/rewrite-cuda-reverse.jsonl \
   --sizes 256,384 --samples 20 --block-ms 10 --reverse-order
-python3 integrations/rewrite_search/summarize.py
+python3 ../tnsr-research/integrations/rewrite_search/summarize.py
 ```
 
 The summary command audits the checked-in filenames, rather than the `/tmp`

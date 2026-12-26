@@ -80,7 +80,7 @@ export/inference and parameter lifetime after owner destruction.
 Preserve the baseline release worker, build the changed worker and use the
 [paired benchmark commands](training-readback-performance.md#validation-and-reproduction)
 with fresh directories and microbatch 8/64. Run
-`integrations/forty_five/validate_ppo.py` on each actual model separately before
+`../tnsr-research/integrations/forty_five/validate_ppo.py` on each actual model separately before
 profiling. For GPU traces, feed the benchmark's three-request `requests.jsonl`
 to each binary using the [Nsight commands](training-parity-research.md#reproducing-this-research).
 Keep CUDA tests and validation separate from throughput runs.

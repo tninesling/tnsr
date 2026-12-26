@@ -129,9 +129,9 @@ use their time differences as additional speedup.
 ```sh
 cargo build --release --features cuda \
   --example shared_memory_probe --example online_weight_probe
-python3 integrations/kernel_research/benchmark_prototypes.py \
+python3 ../tnsr-research/integrations/kernel_research/benchmark_prototypes.py \
   --output target/paper-kernels/new-screen --trials 2 --samples 48
-python3 integrations/kernel_research/benchmark_prototypes.py \
+python3 ../tnsr-research/integrations/kernel_research/benchmark_prototypes.py \
   --output target/paper-kernels/new-confirmation --trials 4 --samples 64 \
   --cases bf16_gate_forward,bf16_down_forward,bf16_qkv_forward,bf16_longk_transposed_gradient,bf16_aligned,online_tiny,online_s64_d32_rows4096,online_s64_d32_rows32768,online_s512_d128,online_serial_control
 ```

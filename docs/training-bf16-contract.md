@@ -5,7 +5,7 @@ storage and explicit rounding boundaries. tnsr's existing homogeneous BF16
 executor is useful infrastructure; converting the entire f32 model graph would
 change indices, reductions and optimizer state incorrectly.
 
-`integrations/forty_five/audit_precision.py` runs the original, unmodified eager
+`../tnsr-research/integrations/forty_five/audit_precision.py` runs the original, unmodified eager
 CUDA `ppo_update` with metadata-only module hooks and `TorchDispatchMode`.
 Both actual shared/separate models were audited on RTX 4080 with PyTorch
 2.11.0+cu130: eight transitions split into full/partial microbatches 3/3/2, one
@@ -87,7 +87,7 @@ before quality or model-promotion claims. The audit alone does not close #94.
 ## Reproduction
 
 ```sh
-/path/to/forty-five/.venv/bin/python integrations/forty_five/audit_precision.py \
+/path/to/forty-five/.venv/bin/python ../tnsr-research/integrations/forty_five/audit_precision.py \
   MODEL_SOURCE --forty-five-root /path/to/forty-five \
   --output FRESH_REPORT.json
 ```

@@ -119,9 +119,9 @@ also permits offline PTX emission without opening a device context.
 
 ```sh
 cargo build --release --locked --features cuda --example swiglu_training_probe
-python3 -m integrations.kernel_research.compare_swiglu \
+PYTHONPATH=../tnsr-research python3 -m integrations.kernel_research.compare_swiglu \
   "$REFERENCE_PROBE" "$CANDIDATE_PROBE" --require-identical-ptx
-python3 -m unittest integrations.kernel_research.test_compare_swiglu
+PYTHONPATH=../tnsr-research python3 -m unittest integrations.kernel_research.test_compare_swiglu
 ```
 
 For two routes in one build, supply the same executable twice and pass
@@ -131,7 +131,7 @@ the probe-only commit before the lowering changes.
 
 ```sh
 probe=target/release/examples/swiglu_training_probe
-python3 -m integrations.kernel_research.compare_swiglu "$probe" "$probe" \
+PYTHONPATH=../tnsr-research python3 -m integrations.kernel_research.compare_swiglu "$probe" "$probe" \
   --candidate-arg=--generated --require-identical-ptx
 ```
 

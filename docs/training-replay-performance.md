@@ -94,7 +94,7 @@ output directory:
 
 ```sh
 TNSR_PROFILE_PPO=1 TORCHINDUCTOR_COMPILE_THREADS=4 \
-  /path/to/forty-five/.venv/bin/python integrations/forty_five/benchmark_training.py \
+  /path/to/forty-five/.venv/bin/python ../tnsr-research/integrations/forty_five/benchmark_training.py \
   ARCHIVE --forty-five-root /path/to/forty-five \
   --baseline-worker /tmp/before --worker /tmp/after --cuda-graphs \
   --microbatch 8 --repeats 10 --compile --output FRESH_OUTPUT

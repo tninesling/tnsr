@@ -322,3 +322,49 @@ fn mixed_decoder_matches_cpu_loss_and_gradients() -> Result<()> {
 }
 
 mod loops;
+
+#[test]
+fn narrow_heads_preserve_residual_shape_and_gradient_flow() -> Result<()> {
+    for bad in [0, 1, 6, usize::MAX - 1] {
+        assert!(
+            RotaryDecoderConfig {
+                head_dim: Some(bad),
+                ..TINY
+            }
+            .parameter_count()
+            .is_err()
+        );
+    }
+    let c = RotaryDecoderConfig {
+        head_dim: Some(2),
+        ..TINY
+    };
+    for kv in [1, 2] {
+        let model = RotaryDecoder::new_grouped(c, kv, 87)?;
+        let projected = c.heads * c.head_width();
+        let packed = projected + 2 * kv * c.head_width();
+        model
+            .parameters()
+            .get("layer.0.qkv.weight", &[packed, c.width])?;
+        model
+            .parameters()
+            .get("layer.0.out.weight", &[c.width, projected])?;
+        let x = IndexTensor::constant(vec![1, 3, 2, 4], vec![1, 4])?;
+        let y = IndexTensor::constant(vec![3, 2, 4, 6], vec![1, 4])?;
+        let loss = model.loss(x, y, ValueDType::F32)?;
+        let mut g = TensorGraph::new();
+        let out = g.add_expr(&loss, false);
+        let g = g.with_gradients(out);
+        let mut cpu = SimpleExecutor::new();
+        cpu.execute(&g, HashMap::new())?;
+        let grads = cpu.get_gradients(&g);
+        for (name, p) in model.parameters().iter() {
+            let grad = &grads[&p.parameter.id()];
+            assert!(
+                grad.iter().all(|x| x.is_finite()) && grad.iter().any(|&x| x != 0.),
+                "{name}"
+            );
+        }
+    }
+    Ok(())
+}

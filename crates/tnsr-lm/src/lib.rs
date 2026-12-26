@@ -120,7 +120,7 @@ impl ModelConfig {
                 .ok_or_else(|| anyhow::anyhow!("KV capacity overflow"))
         })?;
         positions
-            .checked_mul(self.width / self.heads)
+            .checked_mul(self.head_width())
             .and_then(|n| n.checked_mul(self.kv_heads()))
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(|| anyhow::anyhow!("KV capacity overflow"))

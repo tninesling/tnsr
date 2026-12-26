@@ -35,6 +35,10 @@ pub struct RotaryDecoderConfig {
     pub layer_loop: Option<LayerLoop>,
     pub width: usize,
     pub heads: usize,
+    /// Override the default width / heads. The output projection maps
+    /// heads * head_dim features back to the residual width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_dim: Option<usize>,
     pub hidden: usize,
     pub max_sequence: usize,
     pub theta: f32,
@@ -49,6 +53,7 @@ impl RotaryDecoderConfig {
         layer_loop: None,
         width: 768,
         heads: 12,
+        head_dim: None,
         hidden: 2048,
         max_sequence: 8192,
         theta: 10_000.,
@@ -94,16 +99,24 @@ impl RotaryDecoderConfig {
         Ok(order)
     }
 
+    /// Features per head. Invalid configurations are rejected by parameter_shapes.
+    pub fn head_width(self) -> usize {
+        self.head_dim
+            .unwrap_or_else(|| self.width.checked_div(self.heads).unwrap_or(0))
+    }
+
     /// Native physical tensor names and shapes. Repeated logical layers share
     /// one parameter set and the output head shares the token embedding.
     pub fn parameter_shapes(self, kv_heads: usize) -> Result<Vec<(String, Shape)>> {
         self.effective_layers()?;
         let w = self.width;
+        let d = self.head_width();
         ensure!(
             self.heads > 0
                 && w > 0
-                && w.is_multiple_of(self.heads)
-                && (w / self.heads).is_multiple_of(2),
+                && (self.head_dim.is_some() || w.is_multiple_of(self.heads))
+                && d > 0
+                && d.is_multiple_of(2),
             "need an even number of features per head"
         );
         ensure!(
@@ -125,7 +138,15 @@ impl RotaryDecoderConfig {
             "KV heads must be a positive divisor of query heads"
         );
         w.checked_mul(3).context("QKV width overflow")?;
-        let packed = w + 2 * (w / self.heads) * kv_heads;
+        let attention = self
+            .heads
+            .checked_mul(d)
+            .context("attention width overflow")?;
+        ensure!(
+            attention <= w,
+            "attention projection exceeds residual width"
+        );
+        let packed = attention + 2 * d * kv_heads;
         let mut specs = vec![
             ("token.weight".into(), vec![self.vocab, w]),
             ("final_norm.weight".into(), vec![w]),
@@ -135,7 +156,7 @@ impl RotaryDecoderConfig {
             for (name, shape) in [
                 ("attn_norm", vec![w]),
                 ("qkv", vec![packed, w]),
-                ("out", vec![w, w]),
+                ("out", vec![w, attention]),
                 ("ffn_norm", vec![w]),
                 ("gate", vec![self.hidden, w]),
                 ("up", vec![self.hidden, w]),
@@ -348,7 +369,8 @@ impl RotaryDecoder {
             b > 0 && s > 0 && s <= c.max_sequence,
             "invalid decoder input shape [{b}, {s}]"
         );
-        let (w, h, d) = (c.width, c.heads, c.width / c.heads);
+        let (w, h, d) = (c.width, c.heads, c.head_width());
+        let attention = h * d;
         let rows = b.checked_mul(s).context("row count overflow")?;
         let widest = h
             .checked_mul(s)
@@ -421,7 +443,7 @@ impl RotaryDecoder {
             };
             let a = norm(x.clone(), &name("attn_norm"))?;
             let kv = self.kv_heads;
-            let packed = linear(a, "qkv", w, w + 2 * kv * d)?;
+            let packed = linear(a, "qkv", w, attention + 2 * kv * d)?;
             let split = |offset, heads| {
                 let x = packed
                     .clone()
@@ -437,14 +459,14 @@ impl RotaryDecoder {
                 }
             };
             let q = narrow(rope.apply(promote(split(0, h)))?);
-            let k = narrow(rope.apply(promote(split(w, kv)))?);
+            let k = narrow(rope.apply(promote(split(attention, kv)))?);
             let scores =
                 promote(q.matmul(k.transpose())) * (d as f32).sqrt().recip() + mask.clone();
             let context = narrow(softmax(scores, 3))
-                .matmul(split(w + kv * d, kv))
+                .matmul(split(attention + kv * d, kv))
                 .permute(vec![0, 2, 1, 3])
-                .reshape(vec![b, s, w]);
-            x = x + promote(linear(context, "out", w, w)?);
+                .reshape(vec![b, s, attention]);
+            x = x + promote(linear(context, "out", attention, w)?);
             let f = norm(x.clone(), &name("ffn_norm"))?;
             let gate = narrow(silu(promote(linear(f.clone(), "gate", w, c.hidden)?)));
             let up = linear(f, "up", w, c.hidden)?;

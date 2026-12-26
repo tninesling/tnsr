@@ -31,7 +31,8 @@ impl ModelSpec {
         );
         c.parameter_count_with_kv_heads(self.kv_heads)?;
         let w = c.width;
-        let kv = w / c.heads * self.kv_heads;
+        let q = c.head_width() * c.heads;
+        let kv = c.head_width() * self.kv_heads;
         let mut list = Vec::new();
         let mut add = |hf: &str, gguf: &str, target: &str, shape, rotary_heads| {
             list.push(WeightBinding {
@@ -72,7 +73,7 @@ impl ModelSpec {
                     "self_attn.q_proj",
                     "attn_q",
                     "qkv",
-                    vec![w, w],
+                    vec![q, w],
                     Some(c.heads),
                 ),
                 (
@@ -83,7 +84,7 @@ impl ModelSpec {
                     Some(self.kv_heads),
                 ),
                 ("self_attn.v_proj", "attn_v", "qkv", vec![kv, w], None),
-                ("self_attn.o_proj", "attn_output", "out", vec![w, w], None),
+                ("self_attn.o_proj", "attn_output", "out", vec![w, q], None),
                 (
                     "post_attention_layernorm",
                     "ffn_norm",

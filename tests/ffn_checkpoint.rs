@@ -128,6 +128,7 @@ fn first_replayed_gradients_match_at_1k_and_2k() -> Result<()> {
                 let policy = ActivationPolicy {
                     checkpoint_ffn: interval == 0,
                     checkpoint_blocks: std::num::NonZeroUsize::new(interval),
+                    replay_attention: false,
                 };
                 let replay = sample(s, attention, policy)?;
                 assert_eq!(baseline.grads.len(), replay.grads.len());

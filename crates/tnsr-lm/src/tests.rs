@@ -184,8 +184,13 @@ fn checkpoint_gradients_match_for_grouped_looped_hybrid() -> Result<()> {
         let gradients = original.get_gradients(&baseline);
         assert_eq!(gradients.len(), model.parameters().iter().count());
         assert!(gradients.values().flatten().all(|x| x.is_finite()));
-        let streaming = model.checkpoint_streaming_blocks(baseline.clone(), 2)?;
-        let full = model.checkpoint_blocks(baseline.clone(), 2)?;
+        let mut policy = ActivationPolicy {
+            checkpoint_blocks: std::num::NonZeroUsize::new(2),
+            ..Default::default()
+        };
+        let streaming = policy.apply(&model, baseline.clone(), true)?;
+        policy.replay_attention = true;
+        let full = policy.apply(&model, baseline.clone(), true)?;
         assert!(streaming.1.recomputed_nodes > stats.recomputed_nodes);
         assert!(full.1.recomputed_nodes > streaming.1.recomputed_nodes);
         // Every logical layer has a QK and a probability/value product.
@@ -218,6 +223,11 @@ fn checkpoint_gradients_match_for_grouped_looped_hybrid() -> Result<()> {
 
 #[test]
 fn block_boundaries_and_invalid_requests() -> Result<()> {
+    let bad_policy = ActivationPolicy {
+        replay_attention: true,
+        ..Default::default()
+    };
+    assert!(bad_policy.validate(3).is_err());
     let model = Decoder::new(tiny(), 17)?;
     let ids = IndexTensor::constant(vec![1, 2, 3], vec![1, 3])?;
     let mut graph = TensorGraph::new();

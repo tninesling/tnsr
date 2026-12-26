@@ -9,13 +9,20 @@ pub struct ActivationPolicy {
     /// Recompute feed-forward intermediates during backward.
     #[arg(long, conflicts_with = "checkpoint_blocks")]
     pub checkpoint_ffn: bool,
-    /// Keep residuals every N logical blocks. Preserve streaming attention when enabled.
+    /// Keep residuals every N logical blocks. Preserve streaming attention by default.
     #[arg(long, value_name = "N")]
     pub checkpoint_blocks: Option<NonZeroUsize>,
+    /// Recompute the attention region too. Requires a replay-aware streaming backend.
+    #[arg(long, requires = "checkpoint_blocks")]
+    pub replay_attention: bool,
 }
 
 impl ActivationPolicy {
     pub fn validate(self, depth: usize) -> Result<()> {
+        ensure!(
+            !self.replay_attention || self.checkpoint_blocks.is_some(),
+            "attention replay requires block checkpointing"
+        );
         if let Some(interval) = self.checkpoint_blocks {
             ensure!(
                 !self.checkpoint_ffn,
@@ -37,7 +44,9 @@ impl ActivationPolicy {
     ) -> Result<(TensorGraph<f32, WithGrad>, CheckpointStats)> {
         self.validate(model.config().effective_layers()?)?;
         match self.checkpoint_blocks {
-            Some(n) if streaming => model.checkpoint_streaming_blocks(graph, n.get()),
+            Some(n) if streaming && !self.replay_attention => {
+                model.checkpoint_streaming_blocks(graph, n.get())
+            }
             Some(n) => model.checkpoint_blocks(graph, n.get()),
             None if self.checkpoint_ffn => model.checkpoint_ffn(graph),
             None => Ok((graph, CheckpointStats::default())),

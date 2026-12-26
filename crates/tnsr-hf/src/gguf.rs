@@ -76,6 +76,7 @@ pub(super) fn specification(
         layers: number("block_count")?,
         layer_loop: None,
         width: number("embedding_length")?,
+        head_dim: None,
         heads: number("attention.head_count")?,
         hidden: number("feed_forward_length")?,
         max_sequence: number("context_length")?,

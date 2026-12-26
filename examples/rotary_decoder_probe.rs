@@ -29,6 +29,8 @@ struct Args {
     #[command(flatten)]
     attention: tnsr_lm::Attention,
     #[command(flatten)]
+    decoder: tnsr_lm::DecoderOverrides,
+    #[command(flatten)]
     activation: tnsr_lm::ActivationPolicy,
     /// Use Muon for hidden matrices and AdamW for embedding and norms.
     #[arg(long)]
@@ -88,11 +90,11 @@ fn main() -> Result<()> {
     ensure!(
         matches!(s, 128 | 256 | 512 | 1024 | 1536)
             || streaming && matches!(s, 2048 | 3072 | 4096)
-            || fused && s == 8192,
-        "choose 128, 256, 512, 1024 or 1536 tokens. 2048/3072/4096 require streaming and 8192 requires --streaming-swiglu"
+            || fused && matches!(s, 8192 | 12288 | 16384),
+        "choose 128, 256, 512, 1024 or 1536 tokens. 2048/3072/4096 require streaming and 8192/12288/16384 require --streaming-swiglu"
     );
     let config = tnsr_lm::ModelConfig {
-        base: args.model.config(),
+        base: args.decoder.apply(args.model.config(), s)?,
         attention: args.attention,
     };
     ensure!(

@@ -25,6 +25,10 @@ impl CudaDecoder {
     ) -> Result<Self> {
         c.parameter_count_with_kv_heads(kv_heads)?;
         ensure!(
+            c.heads * c.head_width() == c.width,
+            "CUDA decoding requires full-width attention"
+        );
+        ensure!(
             (1..=c.max_sequence).contains(&capacity)
                 && windows.len() == c.effective_layers()?
                 && !windows.contains(&Some(0)),

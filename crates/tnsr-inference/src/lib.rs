@@ -76,7 +76,7 @@ fn norm(x: &[f32], scale: &[f32], epsilon: f32) -> Vec<f32> {
 }
 
 fn rotation_table(config: RotaryDecoderConfig, capacity: usize) -> Result<Vec<(f32, f32)>> {
-    let half = config.width / config.heads / 2;
+    let half = config.head_width() / 2;
     let mut rotations = Vec::new();
     rotations.try_reserve_exact(capacity.checked_mul(half).context("RoPE size overflow")?)?;
     for pos in 0..capacity {
@@ -108,7 +108,13 @@ impl Layer {
                 }
             }
         }
-        let context = cache.attention(&mut qkv, c.width, c.heads, rotations, position);
+        let context = cache.attention(
+            &mut qkv,
+            c.heads * c.head_width(),
+            c.heads,
+            rotations,
+            position,
+        );
         for (v, y) in x.iter_mut().zip(self.out.project(&context)?) {
             *v += y;
         }
@@ -150,7 +156,7 @@ impl AttentionPlan {
             windows.len() == config.effective_layers()? && !windows.contains(&Some(0)),
             "expected one nonzero window or None per logical layer"
         );
-        let kv_width = (config.width / config.heads) * kv_heads;
+        let kv_width = config.head_width() * kv_heads;
         let mut steps = Vec::new();
         steps.try_reserve_exact(windows.len())?;
         for (index, &window) in config.layer_order()?.into_iter().zip(windows) {
@@ -206,12 +212,13 @@ impl Decoder {
             "unexpected decoder parameters"
         );
         let w = config.width;
+        let q = config.heads * config.head_width();
         if let Some(biases) = biases {
             ensure!(
                 biases.len() == config.layers
                     && biases
                         .iter()
-                        .all(|b| b.len() == w + 2 * kv_width && b.iter().all(|x| x.is_finite())),
+                        .all(|b| b.len() == q + 2 * kv_width && b.iter().all(|x| x.is_finite())),
                 "invalid QKV projection biases"
             );
         }
@@ -237,9 +244,9 @@ impl Decoder {
             };
             layers.push(Layer {
                 attention_norm: get("attn_norm", &[w])?,
-                qkv: linear("qkv", w + 2 * kv_width, w)?,
+                qkv: linear("qkv", q + 2 * kv_width, w)?,
                 qkv_bias: biases.map(|b| b[i].clone()),
-                out: linear("out", w, w)?,
+                out: linear("out", w, q)?,
                 ffn_norm: get("ffn_norm", &[w])?,
                 gate: linear("gate", hidden, w)?,
                 up: linear("up", hidden, w)?,

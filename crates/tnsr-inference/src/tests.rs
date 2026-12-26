@@ -363,3 +363,23 @@ fn row_backed_grouped_decoder_matches_packed_output_and_biases() -> Result<()> {
     assert_eq!((invalid.cache_bytes(), invalid.position()), (0, 0));
     Ok(())
 }
+
+#[test]
+fn narrow_attention_keeps_the_residual_width_in_cached_decoding() -> Result<()> {
+    let config = RotaryDecoderConfig {
+        head_dim: Some(2),
+        ..small()
+    };
+    let tokens = [3, 2, 17, 4, 9];
+    for kv in [1, 2, 4] {
+        let model = RotaryDecoder::new_grouped(config, kv, 97)?;
+        let mut decoder = Decoder::with_windows(&model, &[None])?;
+        decoder.prefill(&tokens[..2])?;
+        close(&decoder.append(&tokens[2..])?, &reference(&model, &tokens)?);
+        assert_eq!(
+            decoder.cache_bytes(),
+            8 * config.head_width() * kv * tokens.len()
+        );
+    }
+    Ok(())
+}

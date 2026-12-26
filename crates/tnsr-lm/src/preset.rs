@@ -92,3 +92,88 @@ fn looped_study_presets() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// Training experiments shared by the device probe and real trainer.
+/// Unspecified overrides preserve the preset and old checkpoint metadata.
+#[derive(Clone, Copy, Debug, Default, clap::Args)]
+pub struct DecoderOverrides {
+    /// Change the number of query heads while keeping the preset's head dimension.
+    #[arg(long)]
+    pub query_heads: Option<usize>,
+    /// Intermediate width of the SwiGLU block.
+    #[arg(long)]
+    pub ffn_width: Option<usize>,
+    /// Reserve this many RoPE positions from initialization, including during short stages.
+    #[arg(long)]
+    pub max_sequence: Option<usize>,
+    /// RoPE frequency base for a fresh model.
+    #[arg(long)]
+    pub rope_theta: Option<f32>,
+}
+
+impl DecoderOverrides {
+    pub fn apply(
+        self,
+        mut c: RotaryDecoderConfig,
+        sequence: usize,
+    ) -> anyhow::Result<RotaryDecoderConfig> {
+        c.max_sequence = self
+            .max_sequence
+            .unwrap_or_else(|| c.max_sequence.max(sequence));
+        anyhow::ensure!(
+            (1..=16384).contains(&c.max_sequence) && sequence > 0 && sequence <= c.max_sequence,
+            "context must cover the sequence and fit within 16,384 positions"
+        );
+        if let Some(q) = self.query_heads
+            && q != c.heads
+        {
+            c.head_dim = Some(c.head_width());
+            c.heads = q;
+        }
+        if let Some(h) = self.ffn_width {
+            c.hidden = h;
+        }
+        if let Some(theta) = self.rope_theta {
+            c.theta = theta;
+        }
+        c.parameter_count()?;
+        Ok(c)
+    }
+}
+
+#[test]
+fn capacity_controls_preserve_baseline_and_rebalance_gqa() -> anyhow::Result<()> {
+    let base = Preset::M250.config();
+    let default = DecoderOverrides::default();
+    assert_eq!(default.apply(base, 2048)?.max_sequence, 8192);
+    assert_eq!(default.apply(base, 16384)?.max_sequence, 16384);
+    assert!(default.apply(base, 16385).is_err());
+    let narrow = DecoderOverrides {
+        query_heads: Some(8),
+        ..default
+    }
+    .apply(base, 12288)?;
+    assert_eq!(
+        (narrow.width, narrow.heads, narrow.head_width()),
+        (1024, 8, 64)
+    );
+    assert_eq!(narrow.parameter_count()?, 210_277_376);
+    let balanced = DecoderOverrides {
+        ffn_width: Some(3328),
+        ..default
+    }
+    .apply(base, 16384)?;
+    assert_eq!(
+        balanced.parameter_count_with_kv_heads(4)?,
+        base.parameter_count()?
+    );
+    assert!(
+        DecoderOverrides {
+            query_heads: Some(0),
+            ..default
+        }
+        .apply(base, 1)
+        .is_err()
+    );
+    Ok(())
+}

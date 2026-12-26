@@ -8,7 +8,7 @@ mod checkpoint;
 mod objective;
 pub use objective::LossLayout;
 mod preset;
-pub use preset::Preset;
+pub use preset::{DecoderOverrides, Preset};
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};

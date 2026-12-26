@@ -69,3 +69,44 @@ Run `cargo test -p tnsr-lm --lib latent` for parameter counts, archive
 compatibility, numerical gradients and mixed-precision replay checks.
 Run `cargo test -p tnsr-cuda --features cuda --lib elides_primal_and_replayed_squares`
 for host-side streaming planner tests at 8192 and 16384 positions.
+
+## RTX 4080 training probe
+
+The 250M preset has 248,026,112 trainable parameters. Each run below
+uses batch one, 64-dimensional heads, a 512-token local attention window,
+BF16 matmuls, block replay, fused packed AdamW and 1,024-position logits.
+Global layers occur every fourth block unless indicated. Throughput
+counts all positions over updates 2–4, including the masked first quarter.
+Peak pool usage comes from the CUDA allocator across all four steps. It
+excludes the desktop and allocations outside the pool.
+
+| Configuration | Positions/s | Pool high, MiB |
+|---|---:|---:|
+| 12K, initial allocator | 8,937 | 12,054 |
+| 16K, initial allocator | 8,364 | 14,707 |
+| 16K, initial allocator, global every sixth block | 9,148 | 14,707 |
+| 16K, initial allocator, 8 query and KV heads, 210M parameters | 12,956 | 11,139 |
+| 16K, compact V reads and updated allocator | 8,219 | 8,352 |
+
+The paired full-width 16K runs agree on every printed loss (five decimal
+places) and gradient norm (four). The device tests also check streaming
+outputs and gradients, grouped reductions, BF16 buffer aliasing and
+multi-update replay. The rates above are short samples without error bars.
+The measurements combine three changes, so they cannot assign the full
+benefit to any single one.
+
+- Read the V projection directly when its strides prove the required layout.
+- Reuse dead inputs of same-lane SwiGLU kernels after the last read.
+- Limit the physical sizes of slots assigned to future-live values during
+  prefix compaction. An earlier 8K trace showed about 1,997 MiB of payload
+  holding 4,883 MiB of storage at one prefix. A small cast surviving into
+  backward could keep an entire activation slot occupied.
+
+Reproduce the updated baseline in an exclusive GPU turn.
+
+```sh
+cargo run --release --features cuda --example rotary_decoder_probe -- \
+  16384 --model 250m --window 512 --global-every 4 \
+  --checkpoint-blocks 1 --replay-attention --fused-packed-adamw \
+  --logit-chunk-size 1024 --agent-loss --streaming-swiglu --steps 4
+```

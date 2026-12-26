@@ -289,8 +289,9 @@ fn recognize_one<G>(
         return None;
     }
     let columns = shape[2];
-    if streaming && (!columns.is_multiple_of(64) || columns > 8192) {
-        return None;
+    if streaming {
+        // Share tile alignment and global index limits with the actual kernels.
+        tnsr_cuda_kernels::attention::Shape::tiled(shape[0], shape[1], columns).ok()?;
     }
     let sum = broadcast(g, denominator)?;
     if !matches!(

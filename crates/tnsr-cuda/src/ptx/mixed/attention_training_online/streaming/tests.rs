@@ -142,9 +142,21 @@ fn exact_causal_prefix_means_and_gradient_sums_at_8192() -> Result<()> {
     if !cuda_available() {
         return Ok(());
     }
+    exact_means(8192, 8192, false)
+}
+
+#[test]
+fn long_context_streaming_means_and_gradients() -> Result<()> {
+    if !cuda_available() {
+        return Ok(());
+    }
+    exact_means(12_288, 512, true)?;
+    exact_means(16_384, 16_384, true)
+}
+
+fn exact_means(s: usize, window: usize, replay: bool) -> Result<()> {
     // Zero K gives uniform causal probabilities. Two different step
     // functions expose head-stride, diagonal and last-tile mistakes.
-    let s = 8192;
     let n = 2 * s * 64;
     let steps = [s / 2, 3 * s / 4];
     let mut v = vec![0.; n];
@@ -157,7 +169,7 @@ fn exact_causal_prefix_means_and_gradient_sums_at_8192() -> Result<()> {
         }
     }
     let data = [vec![0.5; n], vec![0.; n], v, dy];
-    check(2, s, s, data, false, |[dq, dk, dv, output]| {
+    check(2, s, window, data, replay, |[dq, dk, dv, output]| {
         let close = |a: f32, b: f64| {
             assert!(
                 (f64::from(a) - b).abs() < 0.0003 + 0.012 * b.abs(),
@@ -166,14 +178,27 @@ fn exact_causal_prefix_means_and_gradient_sums_at_8192() -> Result<()> {
         };
         assert!(dq.iter().all(|&x| x == 0.));
         for (h, &cut) in steps.iter().enumerate() {
+            // Accumulate only the queries that can see this key. Evict the
+            // right boundary when sliding backward for a finite window.
+            let contribution = |row: usize| {
+                let end = row + 1;
+                let start = end.saturating_sub(window);
+                let len = (end - start) as f64;
+                let mean = cut.min(end).saturating_sub(start) as f64 / len;
+                (mean, 0.25 / len)
+            };
             let (mut sum, mut weighted) = (0., 0.);
             for row in (0..s).rev() {
                 let i = (h * s + row) * 64;
-                let len = (row + 1) as f64;
-                let mean = (cut.min(row + 1) as f64) / len;
+                let (mean, weight) = contribution(row);
                 close(output[i], mean);
-                sum += 0.25 / len;
-                weighted += 0.25 * mean / len;
+                sum += weight;
+                weighted += weight * mean;
+                if row + window < s {
+                    let (old_mean, old_weight) = contribution(row + window);
+                    sum -= old_weight;
+                    weighted -= old_weight * old_mean;
+                }
                 close(dv[i], sum);
                 let key_grad = 0.0625 * ((if row < cut { sum } else { 0. }) - weighted);
                 for &x in &dk[i..i + 64] {
@@ -280,8 +305,12 @@ mod window;
 
 #[test]
 fn checkpointed_attention_elides_primal_and_replayed_squares() -> Result<()> {
+    // Eight lanes and two heads exercise the same 2^32 logical score
+    // elements as a single 16-head decoder, without large host weights.
+    let (batch, s) = (8, 16_384);
     let config = tnsr_lm::ModelConfig {
         base: RotaryDecoderConfig {
+            max_sequence: s,
             width: 128,
             heads: 2,
             hidden: 384,
@@ -296,12 +325,11 @@ fn checkpointed_attention_elides_primal_and_replayed_squares() -> Result<()> {
         },
     };
     let model = tnsr_lm::Decoder::new(config, 17)?;
-    let s = 8192;
-    let ids = |name| IndexTensor::input(name, vec![1, s]);
+    let ids = |name| IndexTensor::input(name, vec![batch, s]);
     let loss = model.weighted_loss(
         ids("tokens"),
         ids("targets"),
-        TensorExpr::input("weights", vec![1, s]),
+        TensorExpr::input("weights", vec![batch, s]),
         ValueDType::BF16,
     )?;
     let mut graph = TensorGraph::new();
@@ -316,6 +344,7 @@ fn checkpointed_attention_elides_primal_and_replayed_squares() -> Result<()> {
     let mut last = HashMap::new();
     let plan = Plan::new(&g, 4, &mut last)?;
     assert_eq!(plan.primals.len(), 4);
+    assert_eq!(plan.pairs[0].shape, [batch, 2, s, s]);
     let peak = plan.graph_peak(&g, &last)?;
     let retained = model.checkpoint_streaming_blocks(graph, 1)?.0;
     let mut retained_last = HashMap::new();

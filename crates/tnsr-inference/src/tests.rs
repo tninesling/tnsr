@@ -82,10 +82,38 @@ fn small() -> RotaryDecoderConfig {
 }
 
 #[test]
-fn cached_decoder_rejects_latent_weights() -> Result<()> {
-    let model = RotaryDecoder::new_with_projection(small(), KvProjection::Latent(8), 42)?;
-    let error = Decoder::new(&model).err().unwrap();
-    assert!(error.to_string().contains("MLA"));
+fn latent_cache_matches_full_graph_after_chunking_rewinds_and_forks() -> Result<()> {
+    let ids = [3, 21, 5, 7, 9, 2, 10, 6];
+    for rank in [1, 7, 16] {
+        let config = RotaryDecoderConfig {
+            heads: 2,
+            ..small()
+        };
+        let model = RotaryDecoder::new_with_projection(config, KvProjection::Latent(rank), 42)?;
+        let mut decoder = Decoder::new(&model)?;
+        close(
+            &decoder.prefill_chunked(&ids, 3)?,
+            &reference(&model, &ids)?,
+        );
+        assert_eq!(
+            decoder.cache_bytes(),
+            (rank + 4) * ids.len() * size_of::<f32>()
+        );
+        let mut fork = decoder.fork();
+        assert_eq!(fork.cache_bytes(), 0);
+        close(&fork.append(&ids)?, &reference(&model, &ids)?);
+        close(&decoder.prefill(&ids[..4])?, &reference(&model, &ids[..4])?);
+        assert_eq!(decoder.reused_tokens(), 3);
+        let other = [3, 21, 5, 1, 11, 12];
+        close(&decoder.prefill(&other)?, &reference(&model, &other)?);
+        assert_eq!(decoder.reused_tokens(), 3);
+        assert_eq!(
+            decoder.cache_bytes(),
+            (rank + 4) * other.len() * size_of::<f32>()
+        );
+        decoder.reset();
+        assert_eq!(decoder.cache_bytes(), 0);
+    }
     Ok(())
 }
 
@@ -389,5 +417,27 @@ fn narrow_attention_keeps_the_residual_width_in_cached_decoding() -> Result<()> 
             8 * config.head_width() * kv * tokens.len()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn latent_window_keeps_only_the_suffix_at_the_16k_limit() -> Result<()> {
+    let config = RotaryDecoderConfig {
+        heads: 2,
+        max_sequence: 16384,
+        ..small()
+    };
+    let model = RotaryDecoder::new_with_projection(config, KvProjection::Latent(7), 28)?;
+    let mut decoder = Decoder::with_windows(&model, &[Some(5)])?;
+    let tokens = (0..16384u32).map(|n| (11 * n + 3) % 37).collect::<Vec<_>>();
+    // At one layer only the last window can affect the last logits. Rotating
+    // all positions by a common offset leaves the attention scores unchanged.
+    let logits = decoder.prefill_chunked(&tokens, 113)?;
+    close(&logits, &reference(&model, &tokens[tokens.len() - 5..])?);
+    assert_eq!(decoder.cache_bytes(), 5 * (7 + 4) * size_of::<f32>());
+    assert!(decoder.append(&[0]).is_err());
+    let branch = [4, 7, 11, 10, 2];
+    close(&decoder.prefill(&branch)?, &reference(&model, &branch)?);
+    assert_eq!(decoder.reused_tokens(), 0);
     Ok(())
 }

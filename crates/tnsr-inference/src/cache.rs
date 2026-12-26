@@ -7,9 +7,10 @@ pub(super) struct KvCache {
     pub(super) values: Vec<f32>,
     pub(super) limit: usize,
     pub(super) width: usize,
+    pub(super) value_width: usize,
 }
 
-fn rotate(x: &mut [f32], table: &[(f32, f32)]) {
+pub(super) fn rotate(x: &mut [f32], table: &[(f32, f32)]) {
     for head in x.chunks_exact_mut(2 * table.len()) {
         let (left, right) = head.split_at_mut(table.len());
         for ((a, b), &(sin, cos)) in left.iter_mut().zip(right).zip(table) {
@@ -25,6 +26,7 @@ impl KvCache {
             values: Vec::new(),
             limit,
             width,
+            value_width: width,
         }
     }
 
@@ -39,11 +41,16 @@ impl KvCache {
             .checked_mul(self.width)
             .context("KV cache size overflow")?;
         self.keys.try_reserve_exact(len - self.keys.len())?;
-        self.values.try_reserve_exact(len - self.values.len())?;
+        let values = slots
+            .checked_mul(self.value_width)
+            .context("value cache size overflow")?;
+        self.values.try_reserve_exact(values - self.values.len())?;
         Ok(())
     }
 
-    fn push(&mut self, pos: usize, key: &[f32], value: &[f32]) -> usize {
+    /// Return the offset in keys of the oldest entry, or the end on wrap.
+    pub(super) fn push(&mut self, pos: usize, key: &[f32], value: &[f32]) -> usize {
+        debug_assert_eq!((key.len(), value.len()), (self.width, self.value_width));
         let slot = (pos % self.limit) * self.width;
         if pos < self.limit {
             self.keys.extend_from_slice(key);
@@ -52,7 +59,8 @@ impl KvCache {
         }
         let end = slot + self.width;
         self.keys[slot..end].copy_from_slice(key);
-        self.values[slot..end].copy_from_slice(value);
+        let v = (pos % self.limit) * self.value_width;
+        self.values[v..v + self.value_width].copy_from_slice(value);
         end
     }
 
@@ -96,11 +104,7 @@ impl KvCache {
                         .sum();
                     scores.push(dot * (d as f32).sqrt().recip());
                 }
-                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                for x in &mut scores {
-                    *x = (*x - max).exp();
-                }
-                let total = scores.iter().sum::<f32>();
+                let total = softmax_sum(&mut scores);
                 let out = &mut context[i * w + h * d..i * w + (h + 1) * d];
                 let values = new_values
                     .chunks_exact(self.width)
@@ -115,4 +119,12 @@ impl KvCache {
         }
         context
     }
+}
+
+pub(super) fn softmax_sum(scores: &mut [f32]) -> f32 {
+    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    for x in scores.iter_mut() {
+        *x = (*x - max).exp();
+    }
+    scores.iter().sum()
 }

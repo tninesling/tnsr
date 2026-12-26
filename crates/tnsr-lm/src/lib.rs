@@ -213,6 +213,12 @@ impl Decoder {
     pub fn config(&self) -> ModelConfig {
         self.config
     }
+    /// Underlying decoder for inference adapters. Pass config().windows()
+    /// alongside it to preserve the training attention policy.
+    pub fn rotary(&self) -> &Base {
+        &self.model
+    }
+
     pub fn parameters(&self) -> &NamedParameters {
         self.model.parameters()
     }

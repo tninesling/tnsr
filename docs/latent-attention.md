@@ -35,8 +35,8 @@ with the same sequence length, masks, loss chunk size and checkpoint policy.
 
 These counts keep the 250M preset's 18 layers and 2816-wide feed-forward
 projections. Cache entries count scalar elements per position per layer.
-The MLA cache column estimates the latent and one rotated positional key
-that a future inference implementation could store.
+The CPU decoder stores the normalized latent and a single rotated
+positional key. Training still expands K and V for attention.
 
 | Variant | Parameters | Cache entries |
 | --- | ---: | ---: |
@@ -48,9 +48,27 @@ that a future inference implementation could store.
 
 Native training checkpoints store `attention.mla_rank` and the three tensors
 above in place of each packed QKV matrix. Loading validates every name and
-shape. Cached decoding and the Hugging Face and GGUF exporters reject MLA
-until those adapters implement this layout. Existing dense and grouped
-configs omit the new field.
+shape. Existing dense and grouped configs omit the new field. Batched
+CUDA decoding, Hugging Face export and GGUF export still reject MLA.
+
+## CPU inference
+
+Use `tnsr_inference::Decoder::with_windows(model.rotary(), &model.config().windows()?)`
+for a language model. The decoder uses two independent ring widths. The
+key buffer holds the rotated positional half of the key, and the value
+buffer holds the shared normalized latent. For each query head, multiply
+its content features by the transpose of its key projection once. Dot
+this result into each preceding latent, add the positional dot product
+and scale by the original head width's inverse square root. Multiply the
+softmax-weighted latent by that head's value matrix once. Both projections
+are linear, so the result matches expanded attention up to FP32 roundoff.
+
+For the 18-layer 250M preset with a global layer every fourth block and
+512-token local windows, a 16K prompt retains 72,704 positions summed
+across layers. The corresponding live FP32 payloads are 568 MiB for MHA,
+142 MiB for four KV heads, 79.875 MiB for MLA-256 and 44.375 MiB for
+MLA-128. These are payload calculations. They exclude weights, allocation
+slack, temporary tensors and all training memory.
 
 ## Checks
 

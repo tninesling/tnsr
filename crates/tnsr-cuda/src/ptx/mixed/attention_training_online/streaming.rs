@@ -2,7 +2,7 @@
 //! intermediates before ordinary allocation, including during prefix reuse.
 use super::{
     backward, forward,
-    leaf::{self, ReadLayout, Shape, Transport},
+    leaf::{self, Shape, Transport},
     pair_recognize::{self, CompletePair},
     runtime_screen,
 };
@@ -10,20 +10,23 @@ use crate::{
     graph::{NodeIndex, TensorGraph, TensorGraphNode},
     ptx::{
         linear::program::Kernel,
-        mixed::{MixedExecutor, Value, materialize},
+        mixed::{MixedExecutor, Value},
     },
     tile::{DType, TileIR},
 };
 use anyhow::{Context, Result, ensure};
 use cudarc::driver::LaunchConfig;
 use std::collections::{HashMap, HashSet};
+use tnsr_cuda_kernels::attention::QkvLayout;
+#[cfg(test)]
+use tnsr_cuda_kernels::attention::ReadLayout;
 
 /// Checkpointing can redirect the entire VJP to a copy of attention. The
-/// original emits the same online forward, but its statistics and any V
-/// layout copy die at the end of that kernel.
+/// original emits the same online forward, but its statistics die at the end
+/// of that kernel.
 struct Primal {
     inputs: [NodeIndex; 3],
-    workspace: [NodeIndex; 2],
+    stats: NodeIndex,
     position: usize,
 }
 
@@ -59,13 +62,12 @@ impl Plan {
             skip.extend(p.members.iter().copied());
             emit.insert(p.outputs[0], i);
             emit.insert(p.backward_boundary, i);
-            // Reuse two suppressed IDs privately for row statistics and a
-            // possible V layout copy. Neither has any escaping consumer.
+            // Reuse a suppressed ID privately for row statistics.
             for node in p
                 .inputs
                 .into_iter()
                 .chain(p.outputs)
-                .chain([p.quadratic[0], p.quadratic[1]])
+                .chain([p.quadratic[0]])
             {
                 last.entry(node)
                     .and_modify(|x| *x = (*x).max(p.backward_position))
@@ -109,7 +111,7 @@ impl Plan {
                 );
                 let original = Primal {
                     inputs: [f.query, f.key, f.value],
-                    workspace: [f.qk, f.probability],
+                    stats: f.qk,
                     position,
                 };
                 // Q and K become last-used at the PV emission, after their
@@ -161,44 +163,37 @@ impl Plan {
         })
     }
 
-    /// Mirror early publication and retained inputs in lower(). Reserve a V
-    /// layout copy even when the final runtime layout can alias the input.
+    /// Mirror early publication and retained inputs in lower(). All Q/K/V
+    /// operands alias the original storage through their proven maps.
     pub(in crate::ptx::mixed) fn graph_peak<G>(
         &self,
         g: &TensorGraph<f32, G>,
         last: &HashMap<NodeIndex, usize>,
     ) -> Result<usize> {
-        use tnsr_cuda_kernels::attention::HEAD_WIDTH;
         use tnsr_training::memory::{LiveTensor, scheduled_peak_bytes};
         let mut workspace = HashMap::new();
         let mut published = HashMap::new();
-        let mut reserve =
-            |shape: &[usize], [stats, copy]: [NodeIndex; 2], first, last| -> Result<()> {
-                let rows = shape[..3]
-                    .iter()
-                    .try_fold(1usize, |n, &d| n.checked_mul(d))
-                    .context("streaming row count overflow")?;
-                for (id, stride) in [
-                    (stats, 3 * size_of::<f32>()),
-                    (copy, HEAD_WIDTH * DType::BF16.size_bytes()),
-                ] {
-                    workspace.insert(
-                        id,
-                        LiveTensor {
-                            first,
-                            last,
-                            bytes: rows
-                                .checked_mul(stride)
-                                .context("streaming workspace overflow")?,
-                        },
-                    );
-                }
-                Ok(())
-            };
+        let mut reserve = |shape: &[usize], stats, first, last| -> Result<()> {
+            let rows = shape[..3]
+                .iter()
+                .try_fold(1usize, |n, &d| n.checked_mul(d))
+                .context("streaming row count overflow")?;
+            workspace.insert(
+                stats,
+                LiveTensor {
+                    first,
+                    last,
+                    bytes: rows
+                        .checked_mul(3 * size_of::<f32>())
+                        .context("streaming workspace overflow")?,
+                },
+            );
+            Ok(())
+        };
         for (&node, primal) in &self.primals {
             reserve(
                 &self.pairs[self.emit[&node]].shape,
-                primal.workspace,
+                primal.stats,
                 primal.position,
                 primal.position,
             )?;
@@ -207,7 +202,7 @@ impl Plan {
         for p in &self.pairs {
             reserve(
                 &p.shape,
-                [p.quadratic[0], p.quadratic[1]],
+                p.quadratic[0],
                 p.forward_position,
                 p.backward_position,
             )?;
@@ -252,9 +247,9 @@ impl Plan {
         let [paired, dq, dkt, _] = p.outputs;
         let [q, k, v, incoming] = p.inputs;
         let primal = self.primals.get(&node);
-        let ([q, k, v], [stats_key, v_key], o) = match primal {
-            Some(f) => (f.inputs, f.workspace, node),
-            None => ([q, k, v], [p.quadratic[0], p.quadratic[1]], paired),
+        let ([q, k, v], stats_key, o) = match primal {
+            Some(f) => (f.inputs, f.stats, node),
+            None => ([q, k, v], p.quadratic[0], paired),
         };
         let forward = node == o;
         let read = |id| {
@@ -265,7 +260,7 @@ impl Plan {
         };
         let query = read(q)?;
         let key = read(k)?;
-        let value = if forward { read(v)? } else { read(v_key)? };
+        let value = read(v)?;
         let layout = |input: &Value, transpose| {
             leaf::prove(shape, &runtime_screen::descriptor(input), transpose).with_context(|| {
                 format!(
@@ -274,42 +269,43 @@ impl Plan {
                 )
             })
         };
-        let q_layout = layout(&query, false)?;
+        let (key_layout, group_size) =
+            leaf::prove_kv(shape, &runtime_screen::descriptor(&key), true)
+                .context("unsupported streaming key layout")?;
+        let (value_layout, value_group) =
+            leaf::prove_kv(shape, &runtime_screen::descriptor(&value), false)
+                .context("unsupported streaming value layout")?;
         ensure!(
-            layout(&key, true)? == q_layout,
-            "inconsistent streaming Q/K layouts"
+            group_size == value_group,
+            "inconsistent streaming K/V groups"
         );
-        let v_layout = layout(&value, false)?;
+        let inputs = QkvLayout {
+            query: layout(&query, false)?,
+            key: key_layout,
+            value: value_layout,
+            group_size,
+        };
         let q = query.binding.pointer;
         let k = key.binding.pointer;
+        let v = value.binding.pointer;
         if forward {
-            let value = if v_layout == q_layout {
-                value
-            } else {
-                // Rotary Q/K are head-major, whereas packed V can be sequence-major.
-                ensure!(
-                    q_layout == ReadLayout::HeadMajor,
-                    "unsupported streaming value layout"
-                );
-                let (_, copy) = e.alloc(v_key, value.view.shape.clone(), DType::BF16)?;
-                e.kernels
-                    .push(materialize(&e.stream, &value, copy.binding)?);
-                copy
-            };
-            let v = value.binding.pointer;
             let (_, stats) = e.alloc(stats_key, vec![shape.bh(), shape.sequence, 3], DType::F32)?;
             let (_, output) = e.alloc(o, p.output_views[0].shape.clone(), DType::BF16)?;
             let args = vec![q, k, v, output.binding.pointer, stats.binding.pointer];
-            emit(e, shape, o, "forward", forward::ir(shape, q_layout)?, args)?;
+            emit(
+                e,
+                shape,
+                o,
+                "forward",
+                forward::ir_with_transport(shape, inputs, Transport::Scalar)?,
+                args,
+            )?;
             e.info.streaming_attention_workspace_bytes += stats.binding.len * 4;
             if primal.is_none() {
-                e.values.insert(v_key, value);
                 e.values.insert(stats_key, stats);
             }
             e.values.insert(o, output);
         } else {
-            ensure!(v_layout == q_layout, "streaming value layout changed");
-            let v = value.binding.pointer;
             let grad = read(incoming)?;
             let grad_layout = layout(&grad, false)?;
             let grad = grad.binding.pointer;
@@ -330,12 +326,7 @@ impl Plan {
                 shape,
                 dq,
                 "dQ + delta",
-                backward::d_query_ir_with_transport(
-                    shape,
-                    q_layout,
-                    grad_layout,
-                    Transport::Scalar,
-                )?,
+                backward::d_query_ir_with_transport(shape, inputs, grad_layout, Transport::Scalar)?,
                 vec![q, k, v, output, grad, stats, query_grad],
             )?;
             emit(
@@ -345,15 +336,15 @@ impl Plan {
                 "dKT + dV",
                 backward::d_key_value_ir_with_transport(
                     shape,
-                    q_layout,
+                    inputs,
                     grad_layout,
                     Transport::Scalar,
                 )?,
                 vec![q, k, v, grad, stats, key_grad, value_grad],
             )?;
             e.values.remove(&stats_key);
-            e.values.remove(&v_key);
             e.info.streaming_attention_pairs += 1;
+            e.info.streaming_grouped_attention_pairs += usize::from(group_size > 1);
         }
         Ok(())
     }

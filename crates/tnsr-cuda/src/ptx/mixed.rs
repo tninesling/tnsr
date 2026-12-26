@@ -446,6 +446,7 @@ impl MixedExecutor {
                 autotune_replacements: 0,
                 fp8: Default::default(),
                 streaming_attention_pairs: 0,
+                streaming_grouped_attention_pairs: 0,
                 streaming_attention_workspace_bytes: 0,
                 online_attention_pair_numerical_screen_pairs: 0,
                 online_attention_register_statistics_pairs: 0,

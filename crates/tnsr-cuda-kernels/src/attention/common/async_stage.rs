@@ -3,6 +3,7 @@ use super::*;
 use crate::tile::ir::MatrixLayout;
 
 pub(in crate::attention) struct Stage<'a> {
+    pub group_size: usize,
     pub prefix: &'a str,
     pub source: &'a str,
     pub row_base: Expr,
@@ -17,17 +18,15 @@ pub(in crate::attention) fn stage_with_transport(
     copy: Stage<'_>,
     transport: Transport,
 ) -> Result<()> {
+    let index = |row, feature| grouped_input_index(shape, layout, copy.group_size, row, feature);
     if transport == Transport::Scalar {
-        // Exactly the old builder calls, including loop names and variable IDs.
-        return stage(
-            b,
-            copy.prefix,
-            copy.source,
-            shape,
-            layout,
-            copy.row_base,
-            copy.dest,
-        );
+        return distribute(b, copy.prefix, |b, i| {
+            let row = copy.row_base.clone() + div(i.clone(), TILE);
+            let feature = rem(i.clone(), TILE);
+            let loaded = b.load(global(copy.source), index(row, feature));
+            b.store(sm(copy.dest), i, loaded);
+            Ok(())
+        });
     }
     let name = b.loop_name(&format!("{}_async16", copy.prefix));
     // 512 groups ×8 BF16 elements =4096 elements. All256 threads issue exactly
@@ -48,7 +47,7 @@ pub(in crate::attention) fn stage_with_transport(
         b.stmts.push(Stmt::AsyncCopy {
             dest: copy.dest,
             src_param: copy.source.into(),
-            element_index: input_index(shape, layout, source_row.clone(), feature.clone()),
+            element_index: index(source_row.clone(), feature.clone()),
             row: source_row,
             col: feature,
             tile_row,
@@ -57,7 +56,7 @@ pub(in crate::attention) fn stage_with_transport(
                 rows: shape.sequence,
                 cols: TILE,
                 row_stride: if layout == ReadLayout::SequenceMajor {
-                    shape.heads * TILE
+                    shape.heads / copy.group_size * TILE
                 } else {
                     TILE
                 },

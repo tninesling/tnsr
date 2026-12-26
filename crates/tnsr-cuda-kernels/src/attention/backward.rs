@@ -2,7 +2,7 @@
 //! dQ owns queries and publishes O16*dO16 delta; dKT/dV owns keys. No atomics.
 //! Add/sub/mul are explicit RN. Normalization uses the existing approximate F32
 //! division primitive, matching forward; no RN-division claim or new IR.
-use super::{ReadLayout, Shape, Transport, common::*};
+use super::{QkvLayout, ReadLayout, Shape, Transport, common::*};
 use crate::tile::*;
 use anyhow::Result;
 
@@ -118,7 +118,7 @@ fn delta(
 /// through its row view for reuse, while dK/dV only needs the transpose.
 struct ScoreStep {
     shape: Shape,
-    qkv_layout: ReadLayout,
+    qkv_layout: QkvLayout,
     incoming_layout: ReadLayout,
     transport: Transport,
     q: TileVar,
@@ -136,29 +136,39 @@ struct ScoreStep {
 
 impl ScoreStep {
     fn emit(&self, b: &mut ScalarBuilder, query: Expr, key: Expr) -> Result<()> {
-        for (source, layout, base, dest, column_major) in [
-            ("query", self.qkv_layout, &query, self.q, false),
+        for (source, layout, group_size, base, dest, column_major) in [
+            ("query", self.qkv_layout.query, 1, &query, self.q, false),
             (
                 "incoming",
                 self.incoming_layout,
+                1,
                 &query,
                 self.incoming,
                 false,
             ),
             (
                 "key",
-                self.qkv_layout,
+                self.qkv_layout.key,
+                self.qkv_layout.group_size,
                 &key,
                 self.k.unwrap_or(self.kt),
                 self.k.is_none(),
             ),
-            ("value", self.qkv_layout, &key, self.vt, true),
+            (
+                "value",
+                self.qkv_layout.value,
+                self.qkv_layout.group_size,
+                &key,
+                self.vt,
+                true,
+            ),
         ] {
             stage_with_transport(
                 b,
                 self.shape,
                 layout,
                 Stage {
+                    group_size,
                     prefix: &format!("stage_{source}"),
                     source,
                     row_base: base.clone(),
@@ -204,21 +214,21 @@ pub fn d_query_ir(
 
 pub fn d_query_ir_with_transport(
     shape: Shape,
-    qkv_layout: ReadLayout,
+    qkv_layout: impl Into<QkvLayout>,
     incoming_layout: ReadLayout,
     transport: Transport,
 ) -> Result<TileIR> {
-    d_query(shape, qkv_layout, incoming_layout, transport, None)
+    d_query(shape, qkv_layout.into(), incoming_layout, transport, None)
 }
 
 fn d_query(
     shape: Shape,
-    qkv_layout: ReadLayout,
+    qkv_layout: QkvLayout,
     incoming_layout: ReadLayout,
     transport: Transport,
     packing: Option<&packed::Packing<'_>>,
 ) -> Result<TileIR> {
-    shape.validate()?;
+    qkv_layout.validate(shape)?;
     let mut b = ScalarBuilder::default();
     let arena = arena(&mut b);
     let row = SharedLayout::row_major(TILE);
@@ -276,10 +286,10 @@ fn d_query(
     let value = b.var();
     let output = packed::Output::new(&mut b, shape, arena, packing);
     output.store_rows(&mut b, "store_dquery", score, value, 0)?;
-    let mut name = transport.kernel_name(format!(
-        "online_training_dquery_h{}_q64_{qkv_layout:?}_{incoming_layout:?}",
-        shape.heads
-    ));
+    let mut name = qkv_layout.specialize(transport.kernel_name(format!(
+        "online_training_dquery_h{}_q64_{:?}_{incoming_layout:?}",
+        shape.heads, qkv_layout.query
+    )));
     let mut params = vec![
         param("query", DType::BF16, true),
         param("key", DType::BF16, true),
@@ -316,21 +326,21 @@ pub fn d_key_value_ir(
 
 pub fn d_key_value_ir_with_transport(
     shape: Shape,
-    qkv_layout: ReadLayout,
+    qkv_layout: impl Into<QkvLayout>,
     incoming_layout: ReadLayout,
     transport: Transport,
 ) -> Result<TileIR> {
-    d_key_value(shape, qkv_layout, incoming_layout, transport, None)
+    d_key_value(shape, qkv_layout.into(), incoming_layout, transport, None)
 }
 
 fn d_key_value(
     shape: Shape,
-    qkv_layout: ReadLayout,
+    qkv_layout: QkvLayout,
     incoming_layout: ReadLayout,
     transport: Transport,
     packing: Option<&packed::Packing<'_>>,
 ) -> Result<TileIR> {
-    shape.validate()?;
+    qkv_layout.validate(shape)?;
     let mut b = ScalarBuilder::default();
     let arena = arena(&mut b);
     let row = SharedLayout::row_major(TILE);
@@ -415,10 +425,10 @@ fn d_key_value(
     convert(&mut b, exchange, dv);
     b.barrier();
     output.store_rows(&mut b, "store_dvalue", exchange, value, 2)?;
-    let mut name = transport.kernel_name(format!(
-        "online_training_dkeyvalue_h{}_k64_{qkv_layout:?}_{incoming_layout:?}",
-        shape.heads
-    ));
+    let mut name = qkv_layout.specialize(transport.kernel_name(format!(
+        "online_training_dkeyvalue_h{}_k64_{:?}_{incoming_layout:?}",
+        shape.heads, qkv_layout.query
+    )));
     let mut params = vec![
         param("query", DType::BF16, true),
         param("key", DType::BF16, true),

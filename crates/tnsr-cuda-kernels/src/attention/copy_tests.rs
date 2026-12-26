@@ -44,6 +44,7 @@ fn online_async16_full_copy_coverage_alignment_and_byte_bounds() -> Result<()> {
                     layout,
                     Stage {
                         prefix: "proof",
+                        group_size: 1,
                         source: "query",
                         row_base: Expr::BlockIdx(Dim::X) * 64usize,
                         dest: target,
@@ -141,6 +142,74 @@ fn online_async16_full_copy_coverage_alignment_and_byte_bounds() -> Result<()> {
                 }
                 assert!(coverage.iter().all(|&count| count == 1));
             }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn grouped_input_maps_preserve_batch_heads_strides_and_bounds() -> Result<()> {
+    let shape = Shape::tiled(2, 16, 128)?;
+    for group_size in [1, 2, 4, 16] {
+        let groups = shape.heads / group_size;
+        for layout in [ReadLayout::HeadMajor, ReadLayout::SequenceMajor] {
+            for row in [0, 63, 64, 127] {
+                for feature in [0, 7, 63] {
+                    let index =
+                        grouped_input_index(shape, layout, group_size, ix(row), ix(feature));
+                    for bh in 0..shape.bh() {
+                        let batch = bh / shape.heads;
+                        let head = bh % shape.heads / group_size;
+                        let expected = match layout {
+                            ReadLayout::HeadMajor => (batch * groups + head) * shape.sequence + row,
+                            ReadLayout::SequenceMajor => {
+                                (batch * shape.sequence + row) * groups + head
+                            }
+                        } * TILE
+                            + feature;
+                        assert_eq!(eval(&index, &HashMap::new(), 0, 0, 0, bh), expected);
+                        assert!(expected < shape.elements() / group_size);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn grouped_attention_specializes_the_complete_pair() -> Result<()> {
+    use super::{QkvLayout, backward, forward};
+    let shape = Shape::tiled(1, 16, 128)?;
+    let layout = QkvLayout {
+        query: ReadLayout::HeadMajor,
+        key: ReadLayout::HeadMajor,
+        value: ReadLayout::SequenceMajor,
+        group_size: 4,
+    };
+    for transport in [Transport::Scalar, Transport::Async16] {
+        for ir in [
+            forward::ir_with_transport(shape, layout, transport)?,
+            backward::d_query_ir_with_transport(shape, layout, layout.query, transport)?,
+            backward::d_key_value_ir_with_transport(shape, layout, layout.query, transport)?,
+        ] {
+            ir.validate_layouts()?;
+            assert!(ir.kernel_name.contains("_g4_kHeadMajor_vSequenceMajor"));
+        }
+        for group_size in [0, 3, 32] {
+            let invalid = QkvLayout {
+                group_size,
+                ..layout
+            };
+            assert!(forward::ir_with_transport(shape, invalid, transport).is_err());
+            assert!(
+                backward::d_query_ir_with_transport(shape, invalid, layout.query, transport)
+                    .is_err()
+            );
+            assert!(
+                backward::d_key_value_ir_with_transport(shape, invalid, layout.query, transport)
+                    .is_err()
+            );
         }
     }
     Ok(())

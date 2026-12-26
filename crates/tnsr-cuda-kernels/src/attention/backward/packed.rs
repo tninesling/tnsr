@@ -265,11 +265,23 @@ impl<'a> Output<'a> {
 
 pub fn dquery_ir(shape: Shape, layout: ReadLayout, region: &Packing<'_>) -> Result<TileIR> {
     validate_region(region, shape)?;
-    super::d_query(shape, layout, layout, Transport::Async16, Some(region))
+    super::d_query(
+        shape,
+        layout.into(),
+        layout,
+        Transport::Async16,
+        Some(region),
+    )
 }
 pub fn dkeyvalue_ir(shape: Shape, layout: ReadLayout, region: &Packing<'_>) -> Result<TileIR> {
     validate_region(region, shape)?;
-    super::d_key_value(shape, layout, layout, Transport::Async16, Some(region))
+    super::d_key_value(
+        shape,
+        layout.into(),
+        layout,
+        Transport::Async16,
+        Some(region),
+    )
 }
 
 #[cfg(test)]

@@ -134,6 +134,8 @@ pub struct MixedInfo {
     pub autotune_replacements: usize,
     pub fp8: Fp8Info,
     pub streaming_attention_pairs: usize,
+    /// Subset reading shared K/V heads directly from compact storage.
+    pub streaming_grouped_attention_pairs: usize,
     pub streaming_attention_workspace_bytes: usize,
     /// Actually installed complete three-kernel numerical-screen pairs.
     pub online_attention_pair_numerical_screen_pairs: usize,

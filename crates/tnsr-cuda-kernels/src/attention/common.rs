@@ -93,13 +93,31 @@ pub(super) fn distribute_named(
     crate::mma::distribute(b, name, TILE * TILE / THREADS, THREADS, f)
 }
 pub(super) fn input_index(shape: Shape, layout: ReadLayout, row: Expr, feature: Expr) -> Expr {
+    grouped_input_index(shape, layout, 1, row, feature)
+}
+
+pub(super) fn grouped_input_index(
+    shape: Shape,
+    layout: ReadLayout,
+    group_size: usize,
+    row: Expr,
+    feature: Expr,
+) -> Expr {
+    let heads = shape.heads / group_size;
     let sequence = shape.sequence;
     let bh = Expr::BlockIdx(Dim::Y);
+    // Groups divide H, so integer division maps the flattened batch/head
+    // index without allowing a group to cross a batch boundary.
+    let bh = if group_size == 1 {
+        bh
+    } else {
+        div(bh, group_size)
+    };
     match layout {
         ReadLayout::HeadMajor => (bh * sequence + row) * TILE + feature,
         ReadLayout::SequenceMajor => {
-            (div(bh.clone(), shape.heads) * sequence + row) * (shape.heads * TILE)
-                + rem(bh, shape.heads) * TILE
+            (div(bh.clone(), heads) * sequence + row) * (heads * TILE)
+                + rem(bh, heads) * TILE
                 + feature
         }
     }
@@ -136,23 +154,6 @@ pub(super) fn leader_statistic(
 pub(super) fn reduce_leader(b: &mut ScalarBuilder, value: TileVar) -> TileVar {
     let value = b.warp_reduce(value, ReduceOp::Sum);
     b.warp_broadcast_leader(value)
-}
-pub(super) fn stage(
-    b: &mut ScalarBuilder,
-    prefix: &str,
-    name: &str,
-    shape: Shape,
-    layout: ReadLayout,
-    row_base: Expr,
-    dest: TileVar,
-) -> Result<()> {
-    distribute(b, prefix, |b, index| {
-        let row = row_base.clone() + div(index.clone(), TILE);
-        let feature = rem(index.clone(), TILE);
-        let loaded = b.load(global(name), input_index(shape, layout, row, feature));
-        b.store(sm(dest), index, loaded);
-        Ok(())
-    })
 }
 /// Number of blocks overlapping a causal band. `count` is the full causal
 /// extent from the diagonal to the corresponding end of the sequence. A

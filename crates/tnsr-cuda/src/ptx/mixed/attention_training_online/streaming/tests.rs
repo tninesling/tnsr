@@ -95,30 +95,79 @@ fn replayed_streaming_forward_and_gradients_match_independent_oracle() -> Result
     Ok(())
 }
 
+#[test]
+fn streaming_grouped_forward_and_reduced_gradients_match_oracle() -> Result<()> {
+    if !cuda_available() {
+        return Ok(());
+    }
+    check_oracle(192, false, 2, 4)?;
+    check_oracle(67, true, 2, 4)
+}
+
 fn check_against_oracle(w: usize, replay: bool) -> Result<()> {
+    check_oracle(w, replay, 3, 1)
+}
+
+fn check_oracle(w: usize, replay: bool, kv: usize, group: usize) -> Result<()> {
     // The gradient with respect to the upstream multiplier is O. Reading
     // that gradient checks every output despite resident lifetime reuse.
-    let (h, s) = (3, 192);
+    let (h, s) = (kv * group, 192);
     let shape = oracle::Shape::new(h, s, 64)?;
     let n = shape.elements()?;
-    let data = [17, 23, 37, 41].map(|factor| {
-        (0..n)
+    let data = [(17, n), (23, n / group), (37, n / group), (41, n)].map(|(factor, count)| {
+        (0..count)
             .map(|i| (((i * factor + i / 13) % 127) as f32 - 63.) / 64.)
             .collect::<Vec<_>>()
     });
     let [q, k, v, dy] = data
         .each_ref()
         .map(|x| x.iter().copied().map(f64::from).collect::<Vec<_>>());
-    let reference = oracle::evaluate_window(
+    // Exercise the decoder's sequence-major packed V on replay as well as
+    // head-major V in the ordinary pair.
+    let transpose = |x: &[f64], rows: usize, cols: usize| {
+        let mut result = vec![0.; x.len()];
+        for (i, row) in x.chunks_exact(64).enumerate() {
+            let offset = (i % cols * rows + i / cols) * 64;
+            result[offset..offset + 64].copy_from_slice(row);
+        }
+        result
+    };
+    let v = if replay && group > 1 {
+        transpose(&v, s, kv)
+    } else {
+        v
+    };
+    let repeat_heads = |values: &[f64]| {
+        values
+            .chunks_exact(s * 64)
+            .flat_map(|head| head.repeat(group))
+            .collect::<Vec<_>>()
+    };
+    let mut reference = oracle::evaluate_window(
         shape,
         oracle::Inputs {
             query: &q,
-            key: &k,
-            value: &v,
+            key: &repeat_heads(&k),
+            value: &repeat_heads(&v),
             incoming: &dy,
         },
         w,
     )?;
+    // The oracle sees full BHSD operands. Shared parameters receive the
+    // sum of the gradients over the corresponding contiguous query heads.
+    for values in [&mut reference.d_key, &mut reference.d_value] {
+        let mut summed = vec![0.; n / group];
+        for (head, grad) in values.chunks_exact(s * 64).enumerate() {
+            let base = head / group * s * 64;
+            for (dst, src) in summed[base..].iter_mut().zip(grad) {
+                *dst += *src;
+            }
+        }
+        *values = summed;
+    }
+    if replay && group > 1 {
+        reference.d_value = transpose(&reference.d_value, kv, s);
+    }
     check(h, s, w, data, replay, |grads| {
         for (actual, expected) in grads.iter().zip([
             &reference.d_query,
@@ -129,7 +178,9 @@ fn check_against_oracle(w: usize, replay: bool) -> Result<()> {
             let actual = actual.iter().copied().map(f64::from).collect::<Vec<_>>();
             let metrics = oracle::error_metrics(expected, &actual)?;
             assert!(
-                metrics.finite && metrics.relative_l2 < 0.02 && metrics.max_absolute < 0.025,
+                metrics.finite
+                    && metrics.relative_l2 < 0.02
+                    && metrics.max_absolute < 0.025 * (n / actual.len()) as f64,
                 "{metrics:?}"
             );
         }
@@ -225,12 +276,33 @@ fn check(
     verify: impl Fn([&[f32]; 4]) -> Result<()>,
 ) -> Result<()> {
     let n = h * s * 64;
-    let params = data
-        .each_ref()
-        .map(|x| Parameter::new(x.clone(), vec![1, h, s, 64]));
+    let kv = data[1].len() / (s * 64);
+    let packed_v = replay && kv != h;
+    let params = std::array::from_fn::<_, 4, _>(|i| {
+        let shape = if packed_v && i == 2 {
+            vec![1, s, kv * 64]
+        } else {
+            vec![1, data[i].len() / (s * 64), s, 64]
+        };
+        Parameter::new(data[i].clone(), shape)
+    });
     let [q, k, v, dy] = params
         .each_ref()
         .map(|p| TensorExpr::from(p.clone()).cast(ValueDType::BF16));
+    let v = if packed_v {
+        v.reshape(vec![1, s, kv, 64]).permute(vec![0, 2, 1, 3])
+    } else {
+        v
+    };
+    let [k, v] = [k, v].map(|x| {
+        if kv == h {
+            x
+        } else {
+            x.reshape(vec![1, kv, 1, s, 64])
+                .broadcast(vec![1, kv, h / kv, s, 64])
+                .reshape(vec![1, h, s, 64])
+        }
+    });
     let mask = if window == s {
         RotaryDecoder::causal_mask(s)?
     } else {
@@ -285,6 +357,10 @@ fn check(
         },
     )?;
     assert_eq!(exec.info().streaming_attention_pairs, 1);
+    assert_eq!(
+        exec.info().streaming_grouped_attention_pairs,
+        usize::from(kv != h)
+    );
     assert_eq!(
         exec.info().streaming_attention_workspace_bytes,
         h * s * 12 * (1 + usize::from(replay))

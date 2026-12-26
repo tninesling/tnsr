@@ -31,10 +31,29 @@ fn same_map(a: &VirtualTensor, b: &VirtualTensor) -> Option<bool> {
 /// from a rank-two out-projection input-gradient producer. Actual B8/B16/B32
 /// descriptors have been observed; runtime admission still re-proves each map.
 pub(super) fn prove(shape: Shape, input: &Descriptor, transposed_key: bool) -> Option<ReadLayout> {
+    let (layout, group_size) = prove_kv(shape, input, transposed_key)?;
+    (group_size == 1).then_some(layout)
+}
+
+/// Prove the physical layout and contiguous group size separately. Storage
+/// length is only a candidate: the full logical access map must also agree.
+pub(super) fn prove_kv(
+    shape: Shape,
+    input: &Descriptor,
+    transposed_key: bool,
+) -> Option<(ReadLayout, usize)> {
     shape.validate().ok()?;
+    let group_size = shape.elements().checked_div(input.storage_len)?;
+    if group_size == 0 || !shape.heads.is_multiple_of(group_size) {
+        return None;
+    }
+    let compact = Shape {
+        heads: shape.heads / group_size,
+        ..shape
+    };
     if input.storage_dtype != DType::BF16
         || input.view.dtype != DType::BF16
-        || input.storage_len != shape.elements()
+        || input.storage_len != compact.elements()
         || input.pointer == 0
         || !input.pointer.is_multiple_of(2)
         || input.view.predicate.is_some()
@@ -43,7 +62,7 @@ pub(super) fn prove(shape: Shape, input: &Descriptor, transposed_key: bool) -> O
             .source_shape
             .iter()
             .try_fold(1usize, |n, &d| n.checked_mul(d))?
-            != shape.elements()
+            != compact.elements()
     {
         return None;
     }
@@ -61,6 +80,21 @@ pub(super) fn prove(shape: Shape, input: &Descriptor, transposed_key: bool) -> O
     if actual.shape != [shape.batch, shape.heads, shape.sequence, D] {
         return None;
     }
+    let matches = |expected: VirtualTensor| -> Option<bool> {
+        let grouped = if group_size == 1 {
+            expected
+        } else {
+            expected
+                .reshape(vec![shape.batch, compact.heads, 1, shape.sequence, D])
+                .ok()?
+                .broadcast_axis(2, group_size)
+                .ok()?
+                .reshape(vec![shape.batch, shape.heads, shape.sequence, D])
+                .ok()?
+        };
+        same_map(&actual, &grouped)
+    };
+    let shape = compact;
     let base = VirtualTensor::identity(input.view.source, input.source_shape.clone(), DType::BF16);
     let seq3 = vec![shape.batch, shape.sequence, shape.heads * D];
     let seq2 = vec![shape.batch * shape.sequence, shape.heads * D];
@@ -68,8 +102,10 @@ pub(super) fn prove(shape: Shape, input: &Descriptor, transposed_key: bool) -> O
     let dense4 = vec![shape.batch, shape.heads, shape.sequence, D];
     // A literal dense source needs no reshape proof. In particular the
     // normalized quotient/modulo map can retain a redundant singleton batch.
-    if input.source_shape == dense4 && actual == base {
-        return Some(ReadLayout::HeadMajor);
+    if input.source_shape == dense4
+        && (actual == base || (group_size > 1 && matches(base.clone())?))
+    {
+        return Some((ReadLayout::HeadMajor, group_size));
     }
     let dense3 = vec![shape.bh(), shape.sequence, D];
     let dense2 = vec![shape.bh() * shape.sequence, D];
@@ -86,12 +122,12 @@ pub(super) fn prove(shape: Shape, input: &Descriptor, transposed_key: bool) -> O
     } else {
         return None;
     };
-    if same_map(&actual, &expected)? {
-        return Some(layout);
+    if matches(expected)? {
+        return Some((layout, group_size));
     }
     // The actual rank-two out-projection VJP retains both full-volume reshape
     // steps. Compare against that exact canonical construction as well: no
-    // address sampling, arbitrary-map admission, offset or broadcast is added.
+    // address sampling, arbitrary-map admission or offset is added.
     if layout == ReadLayout::SequenceMajor {
         let two_step = base
             .reshape(vec![shape.batch, shape.sequence, shape.heads * D])
@@ -100,7 +136,7 @@ pub(super) fn prove(shape: Shape, input: &Descriptor, transposed_key: bool) -> O
             .ok()?
             .permute(&[0, 2, 1, 3])
             .ok()?;
-        return same_map(&actual, &two_step)?.then_some(layout);
+        return matches(two_step)?.then_some((layout, group_size));
     }
     None
 }
@@ -221,6 +257,51 @@ mod tests {
             view,
         }
     }
+    #[test]
+    fn grouped_kv_requires_exact_adjacent_head_broadcast() -> Result<()> {
+        for b in [1, 2] {
+            let shape = Shape::tiled(b, 16, S)?;
+            for kv in [1, 4, 8] {
+                let compact = Shape::tiled(b, kv, S)?;
+                let group = shape.heads / kv;
+                for sequence in [true, false] {
+                    let mut input = descriptor(compact, sequence, false, false);
+                    let expected = if sequence {
+                        ReadLayout::SequenceMajor
+                    } else {
+                        input.source_shape = vec![b, kv, S, D];
+                        input.view = VirtualTensor::identity(
+                            input.view.source,
+                            input.source_shape.clone(),
+                            DType::BF16,
+                        );
+                        ReadLayout::HeadMajor
+                    };
+                    let source = input.view.clone();
+                    input.view = source
+                        .reshape(vec![b, kv, 1, S, D])?
+                        .broadcast_axis(2, group)?
+                        .reshape(vec![b, shape.heads, S, D])?;
+                    assert_eq!(prove_kv(shape, &input, false), Some((expected, group)));
+                    assert_eq!(prove(shape, &input, false), None);
+                    input.view = input.view.permute(&[0, 1, 3, 2])?;
+                    assert_eq!(prove_kv(shape, &input, true), Some((expected, group)));
+                    if kv > 1 {
+                        // Same storage and logical shapes, wrong (cyclic) head map.
+                        input.view = source
+                            .reshape(vec![b, 1, kv, S, D])?
+                            .broadcast_axis(1, group)?
+                            .reshape(vec![b, shape.heads, S, D])?;
+                        assert_eq!(prove_kv(shape, &input, false), None);
+                    }
+                    input.storage_len -= 1;
+                    assert_eq!(prove_kv(shape, &input, false), None);
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn online_training_rank_two_incoming_accepts_only_exact_two_step_canonical_map() -> Result<()> {
         for batch in [8, 16, 32] {

@@ -839,6 +839,11 @@ impl MixedExecutor {
             .iter()
             .try_fold(1_usize, |n, &d| n.checked_mul(d))
             .context("SwiGLU launch extent overflow")?;
+        // The pointwise lowering loads every input at this lane's flat
+        // index before either store. A dead contiguous input may therefore
+        // back either output, in both forward and backward.
+        self.pointwise_inputs
+            .insert(self.kernels.len(), inputs.len());
         self.kernels.push(Kernel {
             owner: None,
             label: format!(

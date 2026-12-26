@@ -297,6 +297,33 @@ fn lower_mixed_pair_has_internal_bf16_rounds_and_no_cross_lane_barriers() {
     assert!(f.params.iter().all(|p| p.dtype == DType::BF16));
     assert!(b.params.iter().all(|p| p.dtype == DType::BF16));
     for ir in [f, b] {
+        // The allocator can hand a dying input to either output. Freeze the
+        // contract that makes this legal for the emitted pointwise program.
+        use crate::tile::ScalarMemory;
+        let mut lane = None;
+        let mut stores = 0;
+        for stmt in &ir.body.stmts {
+            match stmt {
+                Stmt::LoadScalar {
+                    source: ScalarMemory::Global(_),
+                    index,
+                    ..
+                } => {
+                    assert_eq!(stores, 0);
+                    assert_eq!(*lane.get_or_insert(index), index);
+                }
+                Stmt::StoreScalar {
+                    target: ScalarMemory::Global(_),
+                    index,
+                    ..
+                } => {
+                    assert_eq!(lane, Some(index));
+                    stores += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(stores, ir.params.iter().filter(|p| !p.is_input).count());
         assert!(!ir.body.stmts.iter().any(|s| matches!(s, Stmt::Barrier)));
         let mut tiles = TileGraph::from_graph(&TensorGraph::<f32>::new());
         tiles.region_kernels = vec![crate::tile::graph::TileRegionKernel { region_id: 0, ir }];

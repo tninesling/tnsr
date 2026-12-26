@@ -157,6 +157,8 @@ pub struct MixedExecutor {
     buffers: Vec<Buffer>,
     programs: Vec<Box<dyn Any>>,
     kernels: Vec<Kernel>,
+    // Proven same-lane kernels, keyed by their ordinal before final rewrites.
+    pointwise_inputs: HashMap<usize, usize>,
     values: HashMap<NodeIndex, Value>,
     sources: HashMap<NodeIndex, SourceStorage>,
     direct: Option<direct::DirectBindings>,
@@ -411,6 +413,7 @@ impl MixedExecutor {
             buffers: Vec::new(),
             programs: Vec::new(),
             kernels: Vec::new(),
+            pointwise_inputs: HashMap::new(),
             values: HashMap::new(),
             sources: HashMap::new(),
             direct: None,
@@ -1179,6 +1182,9 @@ impl MixedExecutor {
         } else {
             result.info.unpooled_bytes = result.info.f32_bytes + result.info.bf16_bytes;
         }
+        // Rewrites can change ordinals. Existing aliases remain visible in
+        // the arguments and later compactions will treat them conservatively.
+        result.pointwise_inputs.clear();
         if let Some(preparation) = result.layer_norm_preparation.take() {
             preparation.apply(&mut result)?;
             if reuse_intermediates {

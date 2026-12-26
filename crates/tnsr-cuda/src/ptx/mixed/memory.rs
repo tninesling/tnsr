@@ -4,6 +4,28 @@ use std::collections::HashSet;
 
 use tnsr_training::memory::{Allocation, plan_slots_profiled};
 
+// Use two instants per launch. Ordinary kernels retain a single inclusive
+// lifetime for all arguments. A proven same-lane pointwise kernel can finish
+// its reads before its writes without any cross-thread dependencies.
+fn kernel_uses(
+    step: usize,
+    pointers: &[u64],
+    zero_before: Option<u64>,
+    pointwise_inputs: Option<usize>,
+) -> impl Iterator<Item = (usize, u64)> + '_ {
+    let early_reads = if zero_before.is_none() {
+        pointwise_inputs.unwrap_or_default()
+    } else {
+        0
+    };
+    pointers
+        .iter()
+        .copied()
+        .chain(zero_before)
+        .enumerate()
+        .map(move |(i, p)| (2 * step + usize::from(i >= early_reads), p))
+}
+
 impl MixedExecutor {
     pub(super) fn reuse_intermediates<G>(
         &mut self,
@@ -50,7 +72,11 @@ impl MixedExecutor {
                 self.buffers.extend(p.drain_storage());
             }
         }
-        let end = self.kernels.len();
+        let end = self
+            .kernels
+            .len()
+            .checked_mul(2)
+            .context("mixed kernel timeline overflow")?;
         let allocations: Vec<_> = self
             .buffers
             .iter()
@@ -67,12 +93,12 @@ impl MixedExecutor {
             })
             .collect();
         let uses = self.kernels.iter().enumerate().flat_map(|(step, kernel)| {
-            kernel
-                .pointers
-                .iter()
-                .copied()
-                .chain(kernel.zero_before.map(|b| b.pointer))
-                .map(move |pointer| (step, pointer))
+            kernel_uses(
+                step,
+                &kernel.pointers,
+                kernel.zero_before.map(|b| b.pointer),
+                self.pointwise_inputs.get(&step).copied(),
+            )
         });
         // Prospective LN reads are reserved at their ORIGINAL target kernel
         // positions before any prefix can recycle an early-dead saved buffer.
@@ -93,9 +119,13 @@ impl MixedExecutor {
             .unwrap_or_default();
         let (slots, remap) = plan_slots_profiled(
             &allocations,
-            uses.chain(prospective)
-                .chain(attention_uses)
-                .chain(online_uses),
+            uses.chain(
+                prospective
+                    .into_iter()
+                    .chain(attention_uses)
+                    .chain(online_uses)
+                    .map(|(step, p)| (step.saturating_mul(2).saturating_add(1), p)),
+            ),
             end,
             &mut self.info.reuse,
         )?;
@@ -194,5 +224,43 @@ impl MixedExecutor {
         // discarded owner; the remapped program has not launched or captured.
         self.stream.synchronize()?;
         Ok(self.info.f32_bytes + self.info.bf16_bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tnsr_training::memory::plan_slots;
+
+    #[test]
+    fn pointwise_handoff_requires_dead_inputs_and_distinct_output_storage() -> Result<()> {
+        let args = [1, 2, 3, 4, 5];
+        let buffers = args.map(|id| Allocation {
+            id,
+            dtype: DType::BF16,
+            elements: 16_384 * 3_072,
+            pinned: false,
+            future_live: id >= 4,
+        });
+        let uses = |split, zero| kernel_uses(0, &args, zero, split);
+        let (slots, map) = plan_slots(&buffers, uses(Some(3), None), 2)?;
+        assert_eq!(slots.len(), 3);
+        assert_ne!(map[&4], map[&5]);
+        // Only one of the three inputs truly dies at this launch.
+        let mut retained = buffers;
+        retained[0].pinned = true;
+        retained[1].future_live = true;
+        let (slots, map) = plan_slots(&retained, uses(Some(3), None), 2)?;
+        assert_eq!(slots.len(), 4);
+        assert_eq!(map[&4], 3);
+        assert_ne!(map[&4], map[&5]);
+        // Subsequent reads, including prospective rewrite reads, still win.
+        let later = [(1, 1), (2, 2), (2, 3)];
+        let (slots, _) = plan_slots(&buffers, uses(Some(3), None).chain(later), 4)?;
+        assert_eq!(slots.len(), 5);
+        for ordinary in [uses(None, None), uses(Some(3), Some(4))] {
+            assert_eq!(plan_slots(&buffers, ordinary, 2)?.0.len(), 5);
+        }
+        Ok(())
     }
 }

@@ -20,7 +20,7 @@ JSONL data file. Host paths and individual hashes stay in local reports.
 | Original family | Count | Verification performed |
 | --- | ---: | --- |
 | Rust LM | 123 | One real step converted into a disposable directory and compared exactly. CPU tests cover dense conversion and a packed next update with AdamW and mixed Muon. |
-| Forty-Five | 8 | Both tracked tiny models converted. Six other copies were inventoried. The parity tests load the new [weights](../examples/forty_five/fixtures/safetensors) and use the original JSON oracles. |
+| Forty-Five | 8 | Both tracked tiny models converted. Six other copies were inventoried. The parity tests load the new [weights](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/examples/forty_five/fixtures/safetensors) and use the original JSON oracles. |
 | Coding agent | 2 | Both model-only archives compared exactly in disposable directories. |
 | GPT infill | 1 | Real model, state and both moment sets compared exactly. A reduced CUDA fixture also matched the next update. |
 
@@ -44,11 +44,11 @@ checkpoints. Run them serially from the workspace root.
 
 ```sh
 export TNSR_REQUIRE_CUDA=1
-cargo build --release --locked --features cuda --example rust_agent
-python3 -m integrations.rust_agent.qualify target/release/examples/rust_agent
-cargo test --release --locked --features cuda --example rust_agent -- --ignored --test-threads=1
-cargo test --release --locked --features cuda --example coding_agent infill_cuda_next_step_restart_parity -- --ignored
-cargo test --release --locked --features cuda --example forty_five_worker resident_restart_restores_both_adam_groups_and_schedule
+cargo build --manifest-path ../rust-agent/Cargo.toml --release --locked --features cuda --example rust_agent
+(cd ../rust-agent && python3 -m integrations.rust_agent.qualify target/release/examples/rust_agent)
+cargo test --manifest-path ../rust-agent/Cargo.toml --release --locked --features cuda --example rust_agent -- --ignored --test-threads=1
+cargo test --manifest-path ../rust-agent/Cargo.toml --release --locked --features cuda --example coding_agent infill_cuda_next_step_restart_parity -- --ignored
+cargo test --manifest-path ../forty-five-integration/Cargo.toml --release --locked --features cuda --example forty_five_worker resident_restart_restores_both_adam_groups_and_schedule
 ```
 
 - The Rust LM trainer's step-two model, config and state matched after a
@@ -77,10 +77,10 @@ Run from the workspace root with Rust 1.90, default features and no CUDA.
 
 ```sh
 cargo test --locked -p tnsr-io
-cargo test --locked --example forty_five_worker safetensors_cold_restart -- --nocapture
+cargo test --manifest-path ../forty-five-integration/Cargo.toml --locked --example forty_five_worker safetensors_cold_restart -- --nocapture
 ```
 
-The [restart test](../examples/forty_five/ppo/checkpoint/migration.rs) writes
+The [restart test](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/examples/forty_five/ppo/checkpoint/migration.rs) writes
 both formats after Adam step two and schedule update one. A new process
 verifies the legacy four-file checksum, restores the trainer, exports a
 Safetensors bundle and takes step three. A second new process resumes that
@@ -217,15 +217,15 @@ native checkpoint layout is the Safetensors bundle.
 
 | Existing producer | Import and verification rules |
 | --- | --- |
-| [Rust LM](../examples/rust_agent/checkpoint.rs) and [state](../examples/rust_agent/main.rs) | Join `model/`, `optimizer/` and `state.json`. Preserve step, active time, seed, row and token counters, data/split/tokenizer hashes, schedule, execution options and model version. Adam has first and second moments. Muon matrices have velocity only. Preserve mixed groups. |
-| [Persistent GRPO](../examples/rust_agent/grpo/persistent.rs) | Verify the legacy `grpo.json` set first. Carry optimizer step, backend and policy settings. Preserve model-only rounds as `weights`. Update [worker identity checks](../examples/rust_agent/grpo.rs) and the coordinator together. A freshly converted directory has new file hashes. |
-| [Forty-Five PPO](../examples/forty_five/ppo/checkpoint.rs) | Validate the existing four-file checksum with the old reader. The model is at the root. Extract trainer state from the optimizer manifest's config. Preserve policy/value groups, both Adam moment pairs, backend, settings, schedule update and optimizer steps. Plain inference archives remain weights-only. |
-| [GPT infill](../examples/coding_agent/infill/checkpoint.rs) | Split the combined `model.*`, `first.*`, `second.*` archive, retain the `rust-infill-v1` state and validate the original GPT dimensions. Distinguish [model-only GPT](../examples/coding_agent/main.rs). |
+| [Rust LM](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/examples/rust_agent/checkpoint.rs) and [state](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/examples/rust_agent/main.rs) | Join `model/`, `optimizer/` and `state.json`. Preserve step, active time, seed, row and token counters, data/split/tokenizer hashes, schedule, execution options and model version. Adam has first and second moments. Muon matrices have velocity only. Preserve mixed groups. |
+| [Persistent GRPO](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/examples/rust_agent/grpo/persistent.rs) | Verify the legacy `grpo.json` set first. Carry optimizer step, backend and policy settings. Preserve model-only rounds as `weights`. Update [worker identity checks](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/examples/rust_agent/grpo.rs) and the coordinator together. A freshly converted directory has new file hashes. |
+| [Forty-Five PPO](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/examples/forty_five/ppo/checkpoint.rs) | Validate the existing four-file checksum with the old reader. The model is at the root. Extract trainer state from the optimizer manifest's config. Preserve policy/value groups, both Adam moment pairs, backend, settings, schedule update and optimizer steps. Plain inference archives remain weights-only. |
+| [GPT infill](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/examples/coding_agent/infill/checkpoint.rs) | Split the combined `model.*`, `first.*`, `second.*` archive, retain the `rust-infill-v1` state and validate the original GPT dimensions. Distinguish [model-only GPT](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/examples/coding_agent/main.rs). |
 | [Transformer benchmark](../examples/transformer_training_bench/model.rs) and other named archives | Preserve group labels and the benchmark's explicit original parameter order. Classify standalone model exports separately from resumable runs. Leave unrelated raw benchmark outputs and dataset manifests alone. |
 
 ### Exact packed optimizer migration
 
-[Packed moments](../examples/rust_agent/checkpoint/packed.rs) in the legacy format split
+[Packed moments](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/examples/rust_agent/checkpoint/packed.rs) in the legacy format split
 each word into two finite FP32 values representing low and high 16-bit limbs.
 Decode with the existing checks and reconstruct each word before export.
 For each moment prefix `first` or `second` and parameter name, use
@@ -245,8 +245,9 @@ This encoding is independent of GGUF inference quantization.
 
 ## Conversion procedure
 
-The temporary [converter](../examples/tnsr-checkpoint/main.rs) is an
-example in the root `tnsr` package. It reuses the application schema checks.
+The temporary [converter](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/examples/tnsr-checkpoint/main.rs) is an
+example in the sibling `tnsr-research` repository. Run the following commands
+from that checkout with all [companion projects](companion-projects.md) present. It reuses the application schema checks.
 Pass explicit directories. Inventory records symlinks as blocked and never
 traverses them. For known data links include the resolved directory as
 another root and reconcile the two records. Inventory creates a new output
@@ -295,8 +296,8 @@ The working converter was rebuilt from clean commit
 `c54b16af7cf2b1dc3ce53e8aa0d4a983f631a562`, package `tnsr`, example
 binary `tnsr-checkpoint`. Its family adapters cover the migration map
 above, including generic named weights with no recognized optimizer.
-This revision is a recovery point while legacy readers are still in use.
-Reconfirm the final revision before any retirement.
+The last main revision with the complete converter and application sources
+in this repository is `b3249e36d8a38f537a93fc091c937c2c8c7f406a`.
 
 From a checkout of that commit, run the following with a fresh
 `target/recovery` directory.
@@ -327,20 +328,20 @@ writer. Extend each to cover loading a converted fixture. Add a separate
 process test so that in-memory optimizer state cannot mask a restore bug.
 
 ```sh
-cargo test --locked --example forty_five_worker cold_restart_restores_both_adam_groups_and_schedule
-cargo test --locked --example rust_agent persistent_cpu_matches_two_uninterrupted_steps
-cargo test --locked --example rust_agent session_rejects_another_valid_grpo_checkpoint
-cargo test --locked --example rust_agent checkpoint::packed::tests
+cargo test --manifest-path ../forty-five-integration/Cargo.toml --locked --example forty_five_worker cold_restart_restores_both_adam_groups_and_schedule
+cargo test --manifest-path ../rust-agent/Cargo.toml --locked --example rust_agent persistent_cpu_matches_two_uninterrupted_steps
+cargo test --manifest-path ../rust-agent/Cargo.toml --locked --example rust_agent session_rejects_another_valid_grpo_checkpoint
+cargo test --manifest-path ../rust-agent/Cargo.toml --locked --example rust_agent checkpoint::packed::tests
 ```
 
 The four commands above passed at `1afd4b3` and with the migrated writers.
 Run the additional conversion, corruption and next-update tests with
 
 ```sh
-cargo test --locked --example rust_agent checkpoint::migration
-cargo test --locked --example coding_agent infill_split
-cargo build --locked --example tnsr-checkpoint
-python3 examples/tnsr-checkpoint/test_cli.py
+cargo test --manifest-path ../rust-agent/Cargo.toml --locked --example rust_agent checkpoint::migration
+cargo test --manifest-path ../rust-agent/Cargo.toml --locked --example coding_agent infill_split
+cargo build --locked --manifest-path ../tnsr-research/Cargo.toml --example tnsr-checkpoint
+python3 ../tnsr-research/examples/tnsr-checkpoint/test_cli.py
 ```
 
 | Gate | Required evidence |
@@ -348,9 +349,9 @@ python3 examples/tnsr-checkpoint/test_cli.py
 | Standard format | Independent reader opens the model and optimizer. Rust loads a fixture produced outside tnsr. Validate FP32, U32, empty/invalid inputs and a nontrivial group mapping. |
 | Exact conversion | No changed model or optimizer bits. Preserve all application state. Exercise both tied and independent parameters and both tiny PPO fixtures. |
 | Next update | Compare uninterrupted, legacy restart and converted restart on identical inputs. Include loss, gradient norm, parameters, moments, scheduler, counters and subsequent checkpoint. Compare deterministic CPU results exactly. |
-| CUDA qualification | Run the existing resident PPO and persistent GRPO tests and [Rust trainer qualification](../integrations/rust_agent/qualify.py) with the new paths. Preserve existing tolerances, including the Rust fixture's Adam moment limit of 1e-9. Record backend, feature flags and actual results. A skipped test is pending. |
+| CUDA qualification | Run the existing resident PPO and persistent GRPO tests and [Rust trainer qualification](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/integrations/rust_agent/qualify.py) with the new paths. Preserve existing tolerances, including the Rust fixture's Adam moment limit of 1e-9. Record backend, feature flags and actual results. A skipped test is pending. |
 | Failure and recovery | Reject changed data, seed, backend, schedule, mismatched parents, swapped payloads, invalid packing and incomplete writes. Simulate writer failure and cancellation. A failed save leaves the prior generation usable. |
-| Consumers | Exercise the [Forty-Five bridge](../integrations/forty_five/export.py), policy export, [GRPO loop](../integrations/rust_agent/rl/loop.py), evaluation, benchmark and qualification tooling. Check downstream projects before retiring the reader. |
+| Consumers | Exercise the [Forty-Five bridge](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/integrations/forty_five/export.py), policy export, [GRPO loop](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/integrations/rust_agent/rl/loop.py), evaluation, benchmark and qualification tooling. Check downstream projects before retiring the reader. |
 
 Search for consumers that bypass the Rust loader. Start with
 `git grep -nE 'weights[.]f32|manifest[.]json|NamedParameters::load|checkpoint[.]sha256|grpo[.]json'`.

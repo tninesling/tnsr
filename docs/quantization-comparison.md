@@ -12,16 +12,16 @@ Use a Linux host with GNU time at `/usr/bin/time`, a release build of
 `tnsr-hf` and the Python environment from [local model qualification](local-model-qualification.md).
 The recorded run used Python 3.14, NumPy 2.5.5, tokenizers 0.22.2, Jinja2
 3.1.6, safetensors 0.8.0 and llama.cpp's gguf 0.19.0. Start in the workspace
-root with the local SmolLM2 fixture pinned by [fetch.py](../integrations/inference/fetch.py)
+root with the local SmolLM2 fixture pinned by [fetch.py](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/integrations/inference/fetch.py)
 at revision `12fd25f77366fa6b3b4b768ec3050bf629380bac`.
 
 ```sh
 cargo build --locked --release -p tnsr-hf
-OPENBLAS_NUM_THREADS=1 python integrations/inference/bench_q8.py \
+OPENBLAS_NUM_THREADS=1 python ../tnsr-research/integrations/inference/bench_q8.py \
     target/release/tnsr-hf target/smol --scratch target
 ```
 
-The [benchmark](../integrations/inference/bench_q8.py) verifies the four
+The [benchmark](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/integrations/inference/bench_q8.py) verifies the four
 input files offline, writes its own exports and tokenizer sidecars in a
 temporary directory and prints [JSON](benchmarks/smollm-q8.json) with all samples, hashes, token IDs,
 reference checks and per-prompt results. Allow about 1.3 GB of scratch
@@ -102,11 +102,11 @@ smaller write and validation costs.
 
 ## Output checks
 
-[check_exports.py](../integrations/inference/check_exports.py) verified
+[check_exports.py](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/integrations/inference/check_exports.py) verified
 all 272 dense tensors bit for bit against the promoted source and all 211
 packed matrices against the independent gguf quantizer. Weight RMSE over
 the quantized elements was 0.001045 and maximum absolute error was 0.035645.
-[check_smollm.py](../integrations/inference/check_smollm.py) replayed the
+[check_smollm.py](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/integrations/inference/check_smollm.py) replayed the
 timed chat in NumPy using the original BF16 values for FP32 and independently
 dequantized GGUF bytes for Q8_0. Both runs reproduced the prompt and greedy
 token IDs through EOS. Maximum absolute logit error against the respective

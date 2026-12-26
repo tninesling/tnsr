@@ -82,10 +82,10 @@ Rust prompts using the same CPU decoder.
 
 ```sh
 for format in f32 q8_0 q4_0; do
-    python3 integrations/inference/check_native_ptq.py "$SOURCE" \
+    python3 ../tnsr-research/integrations/inference/check_native_ptq.py "$SOURCE" \
         "$out/$format.gguf" --format "$format"
 done
-python3 integrations/inference/compare_native_ptq.py "$hf" \
+python3 ../tnsr-research/integrations/inference/compare_native_ptq.py "$hf" \
     "$out/f32.gguf" "$out/q8_0.gguf" "$out/q4_0.gguf"
 ```
 

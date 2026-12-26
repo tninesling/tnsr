@@ -4,7 +4,7 @@ Research only, 2026-10-30. No GPU execution, builds, production edits, or new pe
 
 ## What the actual model computes
 
-`examples/forty_five/mod.rs:310` implements six noncausal transformer blocks: width 256, eight heads, 64 token slots, head width 32, SwiGLU hidden width 683. Each block computes QKV projection, QK-transpose, scale, additive key mask, stable softmax, probability-times-V, output projection, then tokenwise normalization and three FFN projections. There is no attention dropout. The shared critic reuses this encoder.
+`../forty-five-integration/examples/forty_five/mod.rs:310` implements six noncausal transformer blocks: width 256, eight heads, 64 token slots, head width 32, SwiGLU hidden width 683. Each block computes QKV projection, QK-transpose, scale, additive key mask, stable softmax, probability-times-V, output projection, then tokenwise normalization and three FFN projections. There is no attention dropout. The shared critic reuses this encoder.
 
 QKV is split with `narrow`, reshape and permute; the retained plan materializes the three narrow outputs and later the context view consumed by the flattened output projection. A fused region should read the interleaved QKV projection through those maps and write the context in projection-friendly token-major order. Merely fusing the softmax misses this layout work.
 
@@ -12,7 +12,7 @@ The attention key mask is **finite `f32::MIN`**, not negative infinity (`Observa
 
 ## Existing attention support does not cover this training graph
 
-* PPO uses `with_gradients(loss_node)` (`examples/forty_five/ppo.rs:273`), which selects primitive differentiation. The existing optional `GradientOptions::compact_softmax` is disabled. Its own documentation states that it changes floating-point algebra and still materializes probabilities.
+* PPO uses `with_gradients(loss_node)` (`../forty-five-integration/examples/forty_five/ppo.rs:273`), which selects primitive differentiation. The existing optional `GradientOptions::compact_softmax` is disabled. Its own documentation states that it changes floating-point algebra and still materializes probabilities.
 * Matmul differentiation creates both transposed contractions (`src/graph/mod.rs:728`). Softmax's primitive backward keeps forward normalization intermediates alive.
 * `PtxExecutor` invokes `fuse_online` only under `PtxReductionMode::Online` (`src/ptx/executor.rs:701`). PPO selects Strict or DeterministicTree, with the retained benchmark using DeterministicTree; it never selects Online.
 * `src/ptx/plan/online.rs` refuses a region whose interior has external consumers. The training test `tests/ptx_online.rs:155` explicitly asserts **zero** online regions because backward needs forward intermediates. Changing the reduction-mode switch alone cannot fix this.

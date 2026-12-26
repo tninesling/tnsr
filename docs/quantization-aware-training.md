@@ -65,7 +65,7 @@ diff -qr "$d/full" "$d/resumed"
 "$hf" quantize "$d/control" "$TOKENIZER" "$d/control.gguf" \
     --format q4_0 --embedding-format q8_0
 "$hf" score "$d/control.gguf" --data "$d/eval.json" --check-against "$d/control"
-python3 integrations/inference/check_native_ptq.py "$d/resumed" "$d/mixed.gguf" \
+python3 ../tnsr-research/integrations/inference/check_native_ptq.py "$d/resumed" "$d/mixed.gguf" \
     --format q4_0 --embedding-format q8_0
 ```
 
@@ -123,17 +123,17 @@ This sample is too small to establish a quality advantage for either method.
 
 Use the same `SOURCE` as above and set `CORPUS` to the native scaling corpus
 directory containing the matching tokenizer and packed JSONL splits. The
-[sampler](../integrations/inference/compare_native_qat.py) draws one 33-ID
+[sampler](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/integrations/inference/compare_native_qat.py) draws one 33-ID
 window per source document. All 32 predictions must have an active loss
 mask and fall within one document. Sampling validation first excludes
 those document hashes from the fine-tuning sample. Set `--train-rows` and
 `--validation-rows` on `sample` to change the sample size.
 
 ```sh
-tool=integrations/inference/compare_native_qat.py
+tool=../tnsr-research/integrations/inference/compare_native_qat.py
 d=$(mktemp -d "$PWD/target/quality.XXXXXX")
 python3 "$tool" sample "$CORPUS" "$d/data" > "$d/inputs.json"
-steps=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["train"]["rows"])' "$d/inputs.json")
+steps=$(jq -r '.train.rows' "$d/inputs.json")
 for arm in dense qat; do
     if [ "$arm" = dense ]; then
         matrices=f32

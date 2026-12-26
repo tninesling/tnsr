@@ -152,8 +152,9 @@ fusion rather than enabling a slower policy.
 ## Reproduction
 
 ```sh
-cargo build --release --features cuda --example bf16_gemm_probe --example forty_five_worker
-/path/to/forty-five/.venv/bin/python integrations/forty_five/profile_bf16_gemms.py \
+cargo build --release --features cuda --example bf16_gemm_probe
+cargo build --manifest-path ../forty-five-integration/Cargo.toml --release --features cuda --example forty_five_worker
+/path/to/forty-five/.venv/bin/python ../tnsr-research/integrations/forty_five/profile_bf16_gemms.py \
   --output FRESH_DIRECTORY
 ```
 
@@ -180,11 +181,11 @@ revision, apply [bf16-compute-probe.patch](benchmarks/training-parity/bf16-compu
 build and preserve its worker, and retain an unpatched baseline worker. This
 patch is intentionally research-only and must not be applied to a production
 checkout. Generate the archive/fixed batch with the existing
-[integration workflow](../integrations/forty_five/README.md), then run:
+[integration workflow](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/integrations/forty_five/README.md), then run:
 
 ```sh
 TNSR_PROFILE_PPO=1 /path/to/forty-five/.venv/bin/python \
-  integrations/forty_five/benchmark_native_pair.py ARCHIVE \
+  ../tnsr-research/integrations/forty_five/benchmark_native_pair.py ARCHIVE \
   --batch BATCH.json --baseline-worker BASELINE --worker PATCHED_CANDIDATE \
   --output FRESH_PAIRS --microbatch 64 --warmups 5 --repeats 200 \
   --tf32x3 --tree-reductions --cuda-graphs --bf16-compute-probe

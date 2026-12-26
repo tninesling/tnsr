@@ -39,7 +39,7 @@ Checkpoint readers, tokenizer selection and sampling stay outside the session.
    prompt lengths to check that the interface imposes no KV allocation.
 3. **Explore encoder and policy inference separately.** A Rust code encoder
    could consume a masked batch and return pooled vectors. The
-   [Forty-Five actor and critic](../examples/forty_five/mod.rs) need typed
+   [Forty-Five actor and critic](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/examples/forty_five/mod.rs) need typed
    observations, action scores and values. Prototype a batched forward API
    for these workloads, with shape validation, model revision checks and
    reusable execution plans. Keep game-specific input packing in the example.

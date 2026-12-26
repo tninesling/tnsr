@@ -57,10 +57,10 @@ comparisons, includes profiler stage results, and records both executable hashes
 Preserve the baseline release binary before building the changed source:
 
 ```sh
-cp target/release/examples/forty_five_worker /tmp/tnsr-before-worker
-cargo build --release --features cuda --example forty_five_worker
+cp ../forty-five-integration/target/release/examples/forty_five_worker /tmp/tnsr-before-worker
+cargo build --manifest-path ../forty-five-integration/Cargo.toml --release --features cuda --example forty_five_worker
 TNSR_PROFILE_PPO=1 TORCHINDUCTOR_COMPILE_THREADS=4 \
-  /path/to/forty-five/.venv/bin/python integrations/forty_five/benchmark_training.py \
+  /path/to/forty-five/.venv/bin/python ../tnsr-research/integrations/forty_five/benchmark_training.py \
   /path/to/native/archive --forty-five-root /path/to/forty-five \
   --baseline-worker /tmp/tnsr-before-worker --transitions 64 --microbatch 8 \
   --compile --output target/forty_five_readback/comparison

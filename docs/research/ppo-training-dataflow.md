@@ -9,7 +9,7 @@ but its measured coverage is too small to lead this effort.
 ## Evidence and attribution
 
 The retained address-reconstruction compiler remains the baseline. Source:
-`examples/forty_five/mod.rs`, `examples/forty_five/ppo.rs`,
+`../forty-five-integration/examples/forty_five/mod.rs`, `../forty-five-integration/examples/forty_five/ppo.rs`,
 `src/nn.rs`, `src/nn/activations.rs`, `src/ptx/plan/fusion.rs`,
 `src/ptx/resident/`, and `src/ptx/executor/replay.rs`.
 

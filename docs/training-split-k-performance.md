@@ -126,7 +126,7 @@ PyTorch gap.
 Use `validate_ppo.py --cuda-graphs --tree-reductions --tf32x3` for the usual
 small fixture, and add `--fixture-repeats 8 --microbatch 64` for the large gate.
 For direct paired measurements, use the committed `benchmark_native_pair.py`
-command in the [integration README](../integrations/forty_five/README.md).
+command in the [integration README](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/integrations/forty_five/README.md).
 `matmul_profile` also accepts `TNSR_PROFILE_TF32X3`,
 `TNSR_PROFILE_TRANSPOSE_LHS` and `TNSR_PROFILE_TRANSPOSE_RHS`, and prints the
 selected schedule for focused investigations.

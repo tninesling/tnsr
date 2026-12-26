@@ -3,7 +3,7 @@ use tnsr_io::Snapshot;
 use tnsr_lm::Attention;
 use tnsr_nn::LayerLoop;
 
-const TOK: &[u8] = include_bytes!("../../../../integrations/rust_agent/fixtures/tokenizer.json");
+const TOK: &[u8] = include_bytes!("../../tests/fixtures/tokenizer.json");
 
 fn fixture(root: &Path) -> Result<Quantize> {
     let config = ModelConfig {

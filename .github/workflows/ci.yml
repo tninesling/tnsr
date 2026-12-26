@@ -62,6 +62,14 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Keep Python tools in companion repositories
+        run: |
+          files=$(git ls-files -- '*.py' '*.pyi' '*.pyw' '*.pyc' '*.ipynb')
+          if [ -n "$files" ]; then
+            printf 'Move these files to a companion repository:\n%s\n' "$files"
+            exit 1
+          fi
+
       - name: Check formatting
         run: cargo fmt --all --check
 

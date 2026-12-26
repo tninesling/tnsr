@@ -114,7 +114,7 @@ Run compiler tests and export PTX without initializing a device:
 cargo nextest run
 TNSR_PAPER_PTX_DIR=target/paper-kernels/ptx \
   cargo nextest run --features cuda --lib
-python3 integrations/kernel_research/assemble_ptx.py target/paper-kernels/ptx \
+python3 ../tnsr-research/integrations/kernel_research/assemble_ptx.py target/paper-kernels/ptx \
   --ptxas /usr/local/cuda/bin/ptxas --arch sm_89 \
   --output target/paper-kernels/assembly.json
 ```

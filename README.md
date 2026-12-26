@@ -126,28 +126,13 @@ for supported inputs and GPU memory requirements. The
 [Safetensors migration guide](docs/safetensors-migration.md) covers
 legacy checkpoint compatibility and restart verification.
 
-### Training a coding agent
+### Applications and research tools
 
-See the [126M Rust agent design](docs/rust-coding-agent.md) for the rotary
-decoder, RTX 4080 measurements, training recipe and evaluation plan.
-
-For longer GPU runs, [Rust span pretraining](examples/coding_agent/infill/README.md)
-trains a 25.5M-parameter GPT to reconstruct missing code. It uses GPU-resident
-Adam, validation on separate files and resumable checkpoints.
-
-The [coding agent example](examples/coding_agent/README.md) trains a small
-GPT to replace a marked span of Rust, inspect the revised code and stop.
-It includes JSONL datasets, checkpoint loading, cached decoding and an
-exact-match evaluation. Run from the repository root with a fresh output path.
-
-```bash
-cargo run --release --features cuda --example coding_agent -- train --output target/my-agent
-cargo run --release --features cuda --example coding_agent -- eval target/my-agent --data examples/coding_agent/test.jsonl
-```
-
-Omit `--features cuda` for CPU. The example uses `Gpt::named_parameters`
-for portable checkpoints and `Gpt::forward_with_logits_from` to skip the
-output projection on prompt positions that never contribute to the loss.
+The workspace builds independently. The coding agent, Forty-Five worker,
+application checkpoint converter and research drivers now live in separate
+local repositories. See the [repository map](docs/companion-projects.md)
+for the checkout layout, archived source and reproduction instructions.
+The native decoder benchmarks and reusable training APIs remain here.
 
 ## Tile representation
 

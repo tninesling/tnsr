@@ -185,13 +185,13 @@ fn cancellation_and_invalid_requests() -> Result<()> {
 }
 
 #[test]
-#[ignore = "set OPENAI_PYTHON to an interpreter with the OpenAI SDK"]
+#[ignore = "set OPENAI_PYTHON and TNSR_OPENAI_CLIENT for the external SDK test"]
 fn openai_client() -> Result<()> {
     let server = tiny_http::Server::http("127.0.0.1:0").map_err(anyhow::Error::from_boxed)?;
     let addr = server.server_addr();
     std::thread::spawn(move || serve(server, "test", &Fake(true), &mut Session::default(), 2));
     let status = std::process::Command::new(std::env::var("OPENAI_PYTHON")?)
-        .arg("tests/client.py")
+        .arg(std::env::var_os("TNSR_OPENAI_CLIENT").context("missing SDK client path")?)
         .arg(format!("http://{addr}/v1"))
         .status()?;
     ensure!(status.success(), "client failed");

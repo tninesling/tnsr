@@ -163,7 +163,7 @@ pub fn export_gguf_with_format(source: &Path, to: &Path, format: Quantization) -
 #[test]
 fn native_hf_gguf_round_trip_and_tokenizer_integrity() -> Result<()> {
     let root = tempfile::tempdir()?;
-    let tok = include_bytes!("../../../integrations/rust_agent/fixtures/tokenizer.json");
+    let tok = include_bytes!("../tests/fixtures/tokenizer.json");
     let tokenizer = root.path().join("tokenizer.json");
     fs::write(&tokenizer, tok)?;
     let config = RotaryDecoderConfig {

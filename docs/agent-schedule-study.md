@@ -58,8 +58,9 @@ over all supervised targets in the update. Each step repeats the same
 ordered data. It excludes corpus parsing and validation.
 
 ```sh
-cargo build --release --locked --features cuda,fusion --example rotary_decoder_probe --example rust_agent
-tool=integrations/transformer_bench/compare_rotary.py
+cargo build --release --locked --features cuda,fusion --example rotary_decoder_probe
+cargo build --manifest-path ../rust-agent/Cargo.toml --release --locked --features cuda,fusion --example rust_agent
+tool=../tnsr-research/integrations/transformer_bench/compare_rotary.py
 python3 "$tool" --agent --plan-only --model 126m --sequence 1024 --accumulations 8 --fp8-weight-cache
 python3 "$tool" --agent --plan-only --model 500m --sequence 1024 --accumulations 8 \
   --checkpoint-blocks 1 --fused-only --fp8-weight-cache
@@ -78,7 +79,7 @@ After confirming the GPU is idle, use the shared GPU lock for each experiment.
 Use a fresh cache directory to distinguish initial search from reuse.
 
 ```sh
-flock -n "$GPU_LOCK" python3 -m integrations.rust_agent.qualify target/release/examples/rust_agent --native-fp8
+(cd ../rust-agent && flock -n "$GPU_LOCK" python3 -m integrations.rust_agent.qualify target/release/examples/rust_agent --native-fp8)
 export TNSR_AUTOTUNE_CACHE_DIR="$(mktemp -d target/agent-tuning.XXXXXX)"
 flock -n "$GPU_LOCK" python3 "$tool" --gpu --agent --model 126m --sequence 1024 \
   --accumulations 8 --fp8-weight-cache --autotune-matmuls --steps 12 --warmup 2

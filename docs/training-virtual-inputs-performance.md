@@ -102,7 +102,7 @@ To compare an earlier worker with the candidate using the same arithmetic:
 
 ```sh
 TNSR_PROFILE_PPO=1 /path/to/forty-five/.venv/bin/python \
-  integrations/forty_five/benchmark_training.py ARCHIVE \
+  ../tnsr-research/integrations/forty_five/benchmark_training.py ARCHIVE \
   --forty-five-root /path/to/forty-five \
   --baseline-worker /path/to/baseline-worker --worker /path/to/candidate-worker \
   --output target/forty_five_virtual_inputs_repeat --microbatch 64 --repeats 10 \

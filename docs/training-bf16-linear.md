@@ -172,7 +172,7 @@ unchanged. BF16 requires the existing SM80-or-newer backend support.
 
 ```sh
 cargo build --release --features cuda --example bf16_linear_probe
-/path/to/forty-five/.venv/bin/python integrations/forty_five/profile_bf16_linear.py \
+/path/to/forty-five/.venv/bin/python ../tnsr-research/integrations/forty_five/profile_bf16_linear.py \
   --output FRESH_DIRECTORY
 ```
 

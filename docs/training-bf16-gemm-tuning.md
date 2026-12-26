@@ -233,9 +233,9 @@ fresh output directory:
 
 ```bash
 OPENBLAS_NUM_THREADS=1 TNSR_PROFILE_PPO=1 /path/to/forty-five/.venv/bin/python \
-  integrations/forty_five/benchmark_native_pair.py /path/to/archive \
+  ../tnsr-research/integrations/forty_five/benchmark_native_pair.py /path/to/archive \
   --batch /path/to/fixed-batch.json --baseline-worker /path/to/baseline-worker \
-  --worker target/release/examples/forty_five_worker --output target/bf16-paired-repeat \
+  --worker ../forty-five-integration/target/release/examples/forty_five_worker --output target/bf16-paired-repeat \
   --microbatch 64 --warmups 3 --repeats 64 --mixed-bf16 --baseline-mixed-bf16 \
   --tree-reductions --tf32x3 --cuda-graphs
 ```

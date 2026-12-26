@@ -13,7 +13,6 @@ docs/benchmarks/transformer-training-performance.json
 docs/benchmarks/transformer-training-parity.json
 docs/benchmarks/transformer-training-parity.json.gz
 docs/benchmarks/transformer-training-sources/**
-!docs/benchmarks/transformer-training-sources/*.py
 !docs/benchmarks/transformer-training-sources/*.rs
 !docs/benchmarks/transformer-training-sources/README.md
 docs/benchmarks/transformer-training-evidence/**

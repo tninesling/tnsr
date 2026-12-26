@@ -166,7 +166,7 @@ Reproduce with:
 ```bash
 cargo build --release --features cuda --example mixed_graph_probe
 python3 \
-  integrations/forty_five/profile_mixed_graph.py \
+  ../tnsr-research/integrations/forty_five/profile_mixed_graph.py \
   --worker target/release/examples/mixed_graph_probe \
   --output target/forty_five_mixed_graph/reproduce
 ```

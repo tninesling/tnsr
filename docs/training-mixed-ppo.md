@@ -166,25 +166,25 @@ The final lifecycle fix leaves generated update kernels and arithmetic unchanged
 ## Reproduce
 
 Use a fresh output directory for every command. First export the desired original
-checkpoint with `integrations/forty_five/export.py`, then run:
+checkpoint with `../tnsr-research/integrations/forty_five/export.py`, then run:
 
 ```bash
-cargo build --release --features cuda --example forty_five_worker
+cargo build --manifest-path ../forty-five-integration/Cargo.toml --release --features cuda --example forty_five_worker
 OPENBLAS_NUM_THREADS=1 /path/to/forty-five/.venv/bin/python \
-  integrations/forty_five/validate_mixed_ppo.py /path/to/archive \
+  ../tnsr-research/integrations/forty_five/validate_mixed_ppo.py /path/to/archive \
   --forty-five-root /path/to/forty-five \
-  --worker target/release/examples/forty_five_worker \
+  --worker ../forty-five-integration/target/release/examples/forty_five_worker \
   --output target/mixed-calibration --steps 3
 
 TNSR_PROFILE_PPO=1 /path/to/forty-five/.venv/bin/python \
-  integrations/forty_five/benchmark_training.py /path/to/archive \
+  ../tnsr-research/integrations/forty_five/benchmark_training.py /path/to/archive \
   --forty-five-root /path/to/forty-five --output target/mixed-benchmark \
   --transitions 64 --microbatch 64 --warmups 3 --repeats 24 \
   --mixed-bf16 --tree-reductions --tf32x3 --cuda-graphs --compile
 ```
 
 For model-loop execution, add `--mixed-bf16 --tree-reductions --tf32x3` to
-`integrations/forty_five/train.py`; replay remains optional. For trace attribution,
+`../tnsr-research/integrations/forty_five/train.py`; replay remains optional. For trace attribution,
 set `TNSR_PROFILE_PPO_DUMP` to a fresh directory, capture with Nsight
 `--cuda-graph-trace=node`, export SQLite, and run `summarize_mixed_trace.py` with
 the saved `mixed-micro-64.json` labels. The script rejects count/order mismatches.

@@ -119,7 +119,7 @@ skipped. Existing ragged split-K tests cover both operand orientations, changed
 feeds and replay. CPU/CUDA checks, all-target/all-feature Clippy, rustfmt and
 four documentation tests pass (one documentation example ignored).
 
-Reproduce a comparison with `integrations/forty_five/benchmark_training.py`,
+Reproduce a comparison with `../tnsr-research/integrations/forty_five/benchmark_training.py`,
 archive `target/forty_five_validation/final-driver/initial`, the original
 forty-five checkout and the release CUDA worker. Use `--transitions 64
 --microbatch 64 --warmups 3 --repeats 64 --mixed-bf16 --tree-reductions

@@ -280,10 +280,10 @@ to larger batches/sequence lengths, and validate backward recomputation/masking.
 Use the original forty-five virtual environment with the built Rust extension:
 
 ```sh
-cargo build --release --example forty_five_worker --features cuda
+cargo build --manifest-path ../forty-five-integration/Cargo.toml --release --example forty_five_worker --features cuda
 
 TORCHINDUCTOR_COMPILE_THREADS=4 /path/to/forty-five/.venv/bin/python \
-  integrations/forty_five/benchmark_training.py /path/to/native/archive \
+  ../tnsr-research/integrations/forty_five/benchmark_training.py /path/to/native/archive \
   --forty-five-root /path/to/forty-five \
   --output target/forty_five_research/run-micro8 \
   --transitions 64 --microbatch 8 --compile --profile-torch
@@ -303,14 +303,14 @@ stderr; this is a diagnostic run, not a throughput timing configuration:
 
 ```sh
 TNSR_PROFILE_PPO=1 TNSR_PROFILE_READBACK=1 \
-  target/release/examples/forty_five_worker /path/to/native/archive cuda \
+  ../forty-five-integration/target/release/examples/forty_five_worker /path/to/native/archive cuda \
   < target/forty_five_research/run-micro8/requests.jsonl \
   > target/forty_five_research/stages.jsonl \
   2> target/forty_five_research/readbacks.jsonl
 
 nsys profile --trace=cuda,nvtx,osrt --sample=none --cpuctxsw=none \
   --output=target/forty_five_research/native-profile \
-  target/release/examples/forty_five_worker /path/to/native/archive cuda \
+  ../forty-five-integration/target/release/examples/forty_five_worker /path/to/native/archive cuda \
   < target/forty_five_research/run-micro8/requests.jsonl
 
 nsys stats --report cuda_api_sum,cuda_gpu_kern_sum,cuda_gpu_mem_time_sum,cuda_gpu_mem_size_sum \

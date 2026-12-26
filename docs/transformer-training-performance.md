@@ -32,7 +32,7 @@ The [local raw evidence](benchmarks/README.md) contains
 all 52 process attempts: 50 successful workers with 400 timed updates, and two
 native batch-32 CUDA out-of-memory failures. Source hashes, per-update samples,
 per-process memory samples, numerical comparisons and
-[earlier driver versions](benchmarks/transformer-training-sources/run-scale-screen.py)
+[earlier driver versions](https://github.com/tninesling/tnsr/blob/b3249e36d8a38f537a93fc091c937c2c8c7f406a/docs/benchmarks/transformer-training-sources/run-scale-screen.py)
 are preserved. Multi-gigabyte archives and binary qualification snapshots remain
 under `target/transformer-training`; their hashes are recorded in the evidence.
 
@@ -244,15 +244,15 @@ Output directories must be fresh.
 
 ```sh
 cargo build --release --features cuda --example transformer_training_bench
-python3 integrations/transformer_bench/run.py \
+python3 ../tnsr-research/integrations/transformer_bench/run.py \
   --output target/transformer-training/reproduce-scale \
   --cases w512_s128,w512_s512,w1024_s128,w1024_s512,w2048_s128 \
   --modes native,pytorch_matched,pytorch_sdpa --trials 2 --warmups 3 --repeats 8
-python3 integrations/transformer_bench/run.py \
+python3 ../tnsr-research/integrations/transformer_bench/run.py \
   --output target/transformer-training/reproduce-compiled \
   --cases w1024_s512,w2048_s128 --modes pytorch_compiled_sdpa \
   --trials 2 --warmups 3 --repeats 8
-python3 integrations/transformer_bench/run.py \
+python3 ../tnsr-research/integrations/transformer_bench/run.py \
   --output target/transformer-training/reproduce-batch \
   --cases w512_s512_b8,w512_s512_b16,w512_s512_b32 \
   --modes native,pytorch_matched,pytorch_sdpa --trials 2 --warmups 3 --repeats 8
@@ -260,5 +260,5 @@ python3 integrations/transformer_bench/run.py \
 
 The current driver extends the original case registry; archived versions and
 hashes in the evidence preserve which driver produced each campaign. Run
-`integrations/transformer_bench/validate.py` on an archive and two workers'
+`../tnsr-research/integrations/transformer_bench/validate.py` on an archive and two workers'
 artifact directories to recompute fixed first-step gates from binary snapshots.

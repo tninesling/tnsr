@@ -228,10 +228,10 @@ impl Decoder {
     }
 
     /// Weighted loss with exact rank-one target feeds in flattened token
-    /// order. Apply [tnsr_nn::checkpoint_linear_logits] after differentiation
-    /// to release the original logits before backward. This occupies the
-    /// graph's single checkpoint pass. Do not combine it with block or FFN
-    /// replay. The loss uses the same decoder weights and attention masks as
+    /// order. Apply [ActivationPolicy::apply_with_logits] after differentiation
+    /// to release each chunk's logits before backward. This composes with
+    /// block or FFN replay in the same checkpoint pass. The loss uses the
+    /// same decoder weights and attention masks as
     /// [Self::weighted_loss]. Check device parity and memory before deployment.
     pub fn chunked_weighted_loss(
         &self,

@@ -282,7 +282,11 @@ fn chunked_projection_preserves_tied_decoder_gradients() -> Result<()> {
             if chunked {
                 let (replayed, _) = model.checkpoint_blocks(graph.clone(), 1)?;
                 assert!(tnsr_nn::checkpoint_linear_logits(replayed).is_err());
-                graph = tnsr_nn::checkpoint_linear_logits(graph)?.0;
+                let policy = ActivationPolicy {
+                    checkpoint_blocks: std::num::NonZeroUsize::new(1),
+                    ..Default::default()
+                };
+                graph = policy.apply_with_logits(&model, graph, true)?.0;
                 assert!(model.checkpoint_ffn(graph.clone()).is_err());
             }
             let mut exec = SimpleExecutor::new();
@@ -310,6 +314,72 @@ fn chunked_projection_preserves_tied_decoder_gradients() -> Result<()> {
                 assert!((a - b).abs() < epsilon, "{precision:?} {name}: {a} vs {b}");
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn combined_replay_releases_each_chunks_logits_before_the_next_projection() -> Result<()> {
+    let model = Decoder::new(tiny(), 42)?;
+    let chunks = [4, 4, 4, 3].map(|n| IndexTensor::constant(vec![1; n], vec![n]).unwrap());
+    let loss = model.chunked_weighted_loss(
+        IndexTensor::constant(vec![2; 15], vec![1, 15])?,
+        &chunks,
+        Tensor::constant(vec![1. / 15.; 15], vec![1, 15]),
+        ValueDType::BF16,
+    )?;
+    let mut graph = TensorGraph::new();
+    let out = graph.add_expr(&loss, false);
+    let graph = graph.with_gradients(out);
+    let mut reference = SimpleExecutor::new();
+    reference.execute(&graph, HashMap::new())?;
+    let block = ActivationPolicy {
+        checkpoint_blocks: std::num::NonZeroUsize::new(1),
+        ..Default::default()
+    };
+    for policy in [
+        ActivationPolicy::default(),
+        ActivationPolicy {
+            checkpoint_ffn: true,
+            ..Default::default()
+        },
+        block,
+        ActivationPolicy {
+            replay_attention: true,
+            ..block
+        },
+    ] {
+        let (g, stats) = policy.apply_with_logits(&model, graph.clone(), true)?;
+        let expected_logits = chunks.len() * 2; // matmul and cast
+        let (_, baseline) = policy.apply(&model, graph.clone(), true)?;
+        assert_eq!(
+            stats.recomputed_nodes,
+            baseline.recomputed_nodes + expected_logits
+        );
+        let order = g.toposort();
+        let live = tnsr_core::graph::liveness::analyze(&g, &order);
+        let mut previous_end = None;
+        let mut count = 0;
+        for (pos, &node) in order.iter().enumerate() {
+            if matches!(
+                g[node],
+                TensorGraphNode::IndexedCrossEntropy { .. }
+                    | TensorGraphNode::IndexedCrossEntropyBackward { .. }
+            ) {
+                let logits = g.inputs(node)[0];
+                let projection = g.inputs(logits)[0];
+                let start = order.iter().position(|&n| n == projection).unwrap();
+                assert!(previous_end.is_none_or(|end| end < start));
+                assert_eq!(live.last_use(logits), Some(pos));
+                previous_end = Some(pos);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 2 * chunks.len());
+        let mut exec = SimpleExecutor::new();
+        exec.execute(&g, HashMap::new())?;
+        assert_eq!(reference.get_value(out), exec.get_value(out));
+        assert_eq!(reference.get_gradients(&graph), exec.get_gradients(&g));
     }
     Ok(())
 }

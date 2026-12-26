@@ -2,7 +2,7 @@
 use super::Decoder;
 use anyhow::{Result, ensure};
 use std::num::NonZeroUsize;
-use tnsr_core::graph::{CheckpointStats, TensorGraph, WithGrad};
+use tnsr_core::graph::{CheckpointStats, NodeIndex, TensorGraph, WithGrad};
 
 #[derive(Clone, Copy, Debug, Default, clap::Args)]
 pub struct ActivationPolicy {
@@ -42,13 +42,39 @@ impl ActivationPolicy {
         graph: TensorGraph<f32, WithGrad>,
         streaming: bool,
     ) -> Result<(TensorGraph<f32, WithGrad>, CheckpointStats)> {
+        self.apply_selected(model, graph, streaming, Vec::new())
+    }
+
+    /// Release each chunk's logits after cross entropy, recomputing them just
+    /// before its backward pass. This shares one checkpoint schedule with any
+    /// block or FFN replay. Use with [Decoder::chunked_weighted_loss].
+    pub fn apply_with_logits(
+        self,
+        model: &Decoder,
+        graph: TensorGraph<f32, WithGrad>,
+        streaming: bool,
+    ) -> Result<(TensorGraph<f32, WithGrad>, CheckpointStats)> {
+        let logits = tnsr_nn::linear_logit_activations(&graph)?;
+        self.apply_selected(model, graph, streaming, logits)
+    }
+
+    fn apply_selected(
+        self,
+        model: &Decoder,
+        graph: TensorGraph<f32, WithGrad>,
+        streaming: bool,
+        selected: Vec<NodeIndex>,
+    ) -> Result<(TensorGraph<f32, WithGrad>, CheckpointStats)> {
         self.validate(model.config().effective_layers()?)?;
         match self.checkpoint_blocks {
-            Some(n) if streaming && !self.replay_attention => {
-                model.checkpoint_streaming_blocks(graph, n.get())
-            }
-            Some(n) => model.checkpoint_blocks(graph, n.get()),
-            None if self.checkpoint_ffn => model.checkpoint_ffn(graph),
+            Some(n) => model.replay_blocks(
+                graph,
+                n.get(),
+                streaming && !self.replay_attention,
+                selected,
+            ),
+            None if self.checkpoint_ffn => model.replay_ffn(graph, selected),
+            None if !selected.is_empty() => graph.checkpoint_activations(&selected),
             None => Ok((graph, CheckpointStats::default())),
         }
     }

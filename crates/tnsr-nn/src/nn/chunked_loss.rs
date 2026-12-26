@@ -1,6 +1,6 @@
 //! Chunk the position dimension of a tied or untied vocabulary projection.
 use crate::{
-    graph::{CheckpointStats, TensorGraph, TensorGraphNode as Node, WithGrad},
+    graph::{CheckpointStats, NodeIndex, TensorGraph, TensorGraphNode as Node, WithGrad},
     tensor::{IndexTensor, TensorExpr, ValueDType},
 };
 use anyhow::{Context, Result, ensure};
@@ -107,12 +107,25 @@ pub fn chunked_linear_cross_entropy(
 }
 
 /// Rematerialize matmul logits feeding indexed cross entropy directly or
-/// through a promotion cast. Apply once, in place of other checkpoint policies.
+/// through a promotion cast. For combined policies, see [linear_logit_activations].
 /// The executor must honor the checkpoint order for the memory benefit.
 /// Passing a graph with an existing checkpoint schedule returns an error.
 pub fn checkpoint_linear_logits(
     graph: TensorGraph<f32, WithGrad>,
 ) -> Result<(TensorGraph<f32, WithGrad>, CheckpointStats)> {
+    let selected = linear_logit_activations(&graph)?;
+    let (graph, stats) = graph.checkpoint_activations(&selected)?;
+    ensure!(
+        stats.recomputed_nodes > 0,
+        "no logits selected for recomputation"
+    );
+    Ok((graph, stats))
+}
+
+/// Select the projection and optional promotion cast of each direct linear
+/// cross entropy. Combine these nodes with other activation selections before
+/// calling [TensorGraph::checkpoint_activations] once on the original graph.
+pub fn linear_logit_activations(graph: &TensorGraph<f32, WithGrad>) -> Result<Vec<NodeIndex>> {
     let mut selected = Vec::new();
     for node in graph.graph.node_indices() {
         if !matches!(graph[node], Node::IndexedCrossEntropy { .. })
@@ -137,12 +150,7 @@ pub fn checkpoint_linear_logits(
         }
     }
     ensure!(!selected.is_empty(), "no direct linear logits found");
-    let (graph, stats) = graph.checkpoint_activations(&selected)?;
-    ensure!(
-        stats.recomputed_nodes > 0,
-        "no logits selected for recomputation"
-    );
-    Ok((graph, stats))
+    Ok(selected)
 }
 
 #[cfg(test)]

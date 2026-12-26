@@ -16,6 +16,14 @@ impl Decoder {
         &self,
         graph: TensorGraph<f32, WithGrad>,
     ) -> Result<(TensorGraph<f32, WithGrad>, CheckpointStats)> {
+        self.replay_ffn(graph, Vec::new())
+    }
+
+    pub(crate) fn replay_ffn(
+        &self,
+        graph: TensorGraph<f32, WithGrad>,
+        mut selected: Vec<NodeIndex>,
+    ) -> Result<(TensorGraph<f32, WithGrad>, CheckpointStats)> {
         let projections: HashSet<_> = self
             .parameters()
             .iter()
@@ -58,7 +66,7 @@ impl Decoder {
             roots == self.config().effective_layers()? * 2,
             "expected gate and up projections at every depth, found {roots} projections"
         );
-        let selected = activations.into_iter().collect::<Vec<_>>();
+        selected.extend(activations);
         let (graph, stats) = graph.checkpoint_activations(&selected)?;
         ensure!(
             stats.recomputed_nodes > 0,

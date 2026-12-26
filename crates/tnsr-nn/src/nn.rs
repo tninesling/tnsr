@@ -4,7 +4,9 @@ mod kv_cache;
 mod rotary;
 mod rotary_decoder;
 pub use activations::{clamp, gelu, maximum, minimum, sigmoid, silu};
-pub use chunked_loss::{checkpoint_linear_logits, chunked_linear_cross_entropy};
+pub use chunked_loss::{
+    checkpoint_linear_logits, chunked_linear_cross_entropy, linear_logit_activations,
+};
 pub use kv_cache::{GptAttentionPrecision, GptDecoder, GptDecoderOptions, GptPrefillMode};
 pub use rotary::{RotaryEmbedding, rms_norm};
 pub use rotary_decoder::{LayerLoop, RotaryDecoder, RotaryDecoderConfig};

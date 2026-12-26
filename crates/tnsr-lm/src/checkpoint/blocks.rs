@@ -21,7 +21,7 @@ impl Decoder {
         graph: Graph,
         interval: usize,
     ) -> Result<(Graph, CheckpointStats)> {
-        self.replay_blocks(graph, interval, false)
+        self.replay_blocks(graph, interval, false, Vec::new())
     }
 
     /// As [Self::checkpoint_blocks], but keep the region between the packed
@@ -33,14 +33,15 @@ impl Decoder {
         graph: Graph,
         interval: usize,
     ) -> Result<(Graph, CheckpointStats)> {
-        self.replay_blocks(graph, interval, true)
+        self.replay_blocks(graph, interval, true, Vec::new())
     }
 
-    fn replay_blocks(
+    pub(crate) fn replay_blocks(
         &self,
         graph: Graph,
         interval: usize,
         streaming: bool,
+        mut selected: Vec<NodeIndex>,
     ) -> Result<(Graph, CheckpointStats)> {
         let order = self.config().layer_order()?;
         ensure!(
@@ -52,7 +53,6 @@ impl Decoder {
         let mut activations = HashSet::new();
         let mut projections = HashMap::new();
         let mut in_attention = false;
-        let mut selected = Vec::new();
         let params: HashMap<_, _> = self
             .parameters()
             .iter()

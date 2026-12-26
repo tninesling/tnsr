@@ -319,8 +319,9 @@ fn main() -> Result<()> {
         "incomplete SwiGLU fusion"
     );
     println!(
-        "streaming_pairs={} statistics_bytes={}",
+        "streaming_pairs={} grouped_pairs={} statistics_bytes={}",
         executor.info().streaming_attention_pairs,
+        executor.info().streaming_grouped_attention_pairs,
         executor.info().streaming_attention_workspace_bytes
     );
     println!(

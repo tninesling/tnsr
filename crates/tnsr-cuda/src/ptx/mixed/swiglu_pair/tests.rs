@@ -717,5 +717,29 @@ fn swiglu_pair_gpu_raw_bf16_boundaries_nonfinites_and_tails() {
                 );
             }
         }
+        // Exercise actual aliased launches even when the resident planner
+        // happens to prefer another free slot on this small shape. Compare
+        // each against the identical kernel with separate output storage.
+        let e = &executors[1];
+        for (phase, inputs, nodes) in [
+            ("backward", 3, &[r.gate_gradient, r.up_gradient][..]),
+            ("forward", 2, &[r.hidden][..]),
+        ] {
+            let mut kernel = e
+                .kernels
+                .iter()
+                .find(|k| k.label.starts_with(&format!("SwiGLU pair {phase} ")))
+                .unwrap()
+                .clone();
+            kernel.run(&e.stream).unwrap();
+            for j in 0..nodes.len() {
+                kernel.pointers[inputs + j] = kernel.pointers[(revision + j) % inputs];
+            }
+            kernel.run(&e.stream).unwrap();
+            for (j, &node) in nodes.iter().enumerate() {
+                let root = r.storage_roots[(revision + j) % inputs];
+                same_slice(&e.read(node).unwrap(), &e.read(root).unwrap());
+            }
+        }
     }
 }

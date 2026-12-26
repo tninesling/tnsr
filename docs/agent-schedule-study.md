@@ -8,6 +8,45 @@ weights and adds packing workspace. Keeping weights packed across eight
 microbatches could avoid 4,242 scheduled launches per 500M update. That
 count assumes one cold pass followed by seven hits on identical masters.
 
+## Measured 250M training at 8,192 positions
+
+The RTX 4080 completed six synthetic updates at 248,026,112 parameters
+with one sequence per update, BF16 computation, fused packed AdamW and
+one checkpoint per block. Of the 18 layers, 14 used a 512-position window
+and four used full attention. All 18 streaming pairs and SwiGLU pairs
+were recognized. The input has a masked first quarter. The rate below
+counts positions, including masked ones. The memory columns use the
+CUDA pool high-water marks over the full process.
+
+| Policy | Used MiB | Reserved MiB | Median positions/s, updates 3–6 |
+|---|---:|---:|---:|
+| Retain attention, dense projection | 11,715 | 11,808 | 12,039 |
+| Replay attention, 1,024-position projection chunks | 9,381 | 9,408 | 10,695 |
+
+The baseline streaming estimate was 20.25 GiB. It conservatively charges
+views and omits some fusion and allocation reuse. Use measured device
+peaks to decide whether a configuration fits. Leave room for the CUDA
+context, validation, other applications and allocator variation.
+
+```sh
+cargo build --locked --release --features cuda --example rotary_decoder_probe
+probe=target/release/examples/rotary_decoder_probe
+set -- 8192 --model 250m --agent-loss --streaming-swiglu --window 512 \
+  --global-every 4 --checkpoint-blocks 1 --fused-packed-adamw --steps 6
+"$probe" "$@"
+"$probe" "$@" --replay-attention --logit-chunk-size 1024
+```
+
+Use `--plan-only` on either invocation for a host check. The two memory
+controls are independent. Attention replay rebuilds Q/K/V and the
+streaming output during backward. Both forwards suppress quadratic
+score tensors. Loss chunking splits positions after the last decoder
+layer and replays the vocabulary projection in backward. It keeps the
+original attention context, masking and update-wide loss denominator.
+The probe requires `--agent-loss` for chunking. At most 16 chunks can
+be unrolled per microbatch. A smaller bucket can still use a single
+dense projection. Different BF16 accumulation orders can change gradients.
+
 ## What fits on paper
 
 These are **CPU estimates in GiB** for one resident optimizer and one

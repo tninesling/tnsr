@@ -18,6 +18,18 @@ pub struct ActivationPolicy {
 }
 
 impl ActivationPolicy {
+    /// Label the decoder replay policy for the training log. Without decoder
+    /// replay the only selected activations are split vocabulary projections.
+    pub fn checkpoint_label(self) -> &'static str {
+        if self.checkpoint_ffn {
+            "checkpoint_ffn"
+        } else if self.checkpoint_blocks.is_some() {
+            "checkpoint_blocks"
+        } else {
+            "checkpoint_logits"
+        }
+    }
+
     pub fn validate(self, depth: usize) -> Result<()> {
         ensure!(
             !self.replay_attention || self.checkpoint_blocks.is_some(),

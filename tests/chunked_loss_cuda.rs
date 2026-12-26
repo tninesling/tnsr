@@ -104,9 +104,11 @@ fn chunked_projection_matches_dense_cuda_loss_and_raw_gradients() -> Result<()> 
         Ok((value, owner.gradients()?))
     };
     let (loss, reference) = run(None)?;
-    for checkpoint_blocks in [None, std::num::NonZeroUsize::new(1)] {
+    let every = std::num::NonZeroUsize::new(1);
+    for (checkpoint_blocks, replay_attention) in [(None, false), (every, false), (every, true)] {
         let (actual, grads) = run(Some(ActivationPolicy {
             checkpoint_blocks,
+            replay_attention,
             ..Default::default()
         }))?;
         assert!((loss - actual).abs() < 1e-5, "loss {loss} vs {actual}");

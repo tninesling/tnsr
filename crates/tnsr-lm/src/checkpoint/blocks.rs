@@ -15,7 +15,8 @@ impl Decoder {
     /// the residual after every `interval` logical blocks, and the final
     /// residual. An interval of one rematerializes each block independently.
     /// Larger segments retain fewer boundaries but need more replay workspace.
-    /// For a backend requiring fused attention use [Self::checkpoint_streaming_blocks].
+    /// A streaming backend must recognize the original and replayed forwards.
+    /// Use [Self::checkpoint_streaming_blocks] to avoid recomputing attention.
     pub fn checkpoint_blocks(
         &self,
         graph: Graph,
@@ -25,9 +26,8 @@ impl Decoder {
     }
 
     /// As [Self::checkpoint_blocks], but keep the region between the packed
-    /// QKV and output projections intact. CUDA's streaming attention recognizer
-    /// requires the original Q, K, V and probability identities on both paths.
-    /// The streaming kernels already rematerialize the attention scores.
+    /// QKV and output projections intact. This retains Q, K, V and the output
+    /// for backward. Streaming kernels still rematerialize the attention scores.
     pub fn checkpoint_streaming_blocks(
         &self,
         graph: Graph,

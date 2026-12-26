@@ -10,7 +10,7 @@ use tnsr::{
         mixed::MixedOptions,
         resident::{AdamGroup, ResidentAdam},
     },
-    tensor::{IndexTensor, TensorExpr, ValueDType},
+    tensor::{IndexTensor, ValueDType},
     tile::MatMulPrecision,
     training::memory::{MemoryBudget, TrainingFootprint},
 };
@@ -51,6 +51,9 @@ struct Args {
     /// Use the agent's weighted objective with a masked prompt and one denominator per update.
     #[arg(long)]
     agent_loss: bool,
+    /// Maximum flattened positions per vocabulary projection (at most 16 chunks).
+    #[arg(long, requires = "agent_loss")]
+    logit_chunk_size: Option<std::num::NonZeroUsize>,
     /// Accumulate this many microbatches per optimizer step.
     #[arg(long, default_value = "1")]
     accumulations: std::num::NonZeroUsize,
@@ -108,13 +111,9 @@ fn main() -> Result<()> {
     let update_positions = positions
         .checked_mul(args.accumulations.get())
         .context("update size overflow")?;
+    let layout = tnsr_lm::LossLayout::new(batch, s, args.logit_chunk_size)?;
     let loss = if args.agent_loss {
-        model.weighted_loss(
-            input("tokens"),
-            input("targets"),
-            TensorExpr::input("weights", vec![batch, s]),
-            ValueDType::BF16,
-        )?
+        layout.weighted_loss(&model, ValueDType::BF16)?
     } else {
         model.loss(input("tokens"), input("targets"), ValueDType::BF16)?
     };
@@ -157,13 +156,9 @@ fn main() -> Result<()> {
         }
     );
     println!("fused_packed_adamw={}", args.fused_packed_adamw);
-    let (graph, info) = args.activation.apply(&model, graph, streaming)?;
+    let (graph, info) = layout.checkpoint(args.activation, &model, graph, streaming)?;
     if info.recomputed_nodes > 0 {
-        let policy = if args.activation.checkpoint_ffn {
-            "checkpoint_ffn"
-        } else {
-            "checkpoint_blocks"
-        };
+        let policy = args.activation.checkpoint_label();
         eprintln!(
             "{policy} recomputed_nodes={} redirected_edges={}",
             info.recomputed_nodes, info.redirected_edges
@@ -361,10 +356,7 @@ fn main() -> Result<()> {
             }
             let offset = if args.agent_loss { acc * positions } else { 0 };
             let lane = &ids[offset..=offset + positions];
-            let indices = HashMap::from([
-                ("tokens".into(), lane[..positions].to_vec()),
-                ("targets".into(), lane[1..].to_vec()),
-            ]);
+            let indices = layout.indices(lane[..positions].to_vec(), lane[1..].to_vec())?;
             adam.accumulate_mixed(&mut executor, &graph, inputs, indices)?;
             // The agent reads each weighted contribution. Preserve the original
             // unweighted probe's single read of its repeated microbatch.

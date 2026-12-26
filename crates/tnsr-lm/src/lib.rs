@@ -5,6 +5,8 @@ pub use binding::{ModelSpec, WeightBinding};
 mod activation;
 pub use activation::ActivationPolicy;
 mod checkpoint;
+mod objective;
+pub use objective::LossLayout;
 mod preset;
 pub use preset::Preset;
 

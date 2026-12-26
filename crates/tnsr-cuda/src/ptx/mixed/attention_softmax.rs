@@ -421,12 +421,19 @@ fn recognize_one<G>(
         }
         if n != output
             && n != narrowed
+            && !(streaming && mask_members.contains(&n))
             && g.graph
                 .neighbors_directed(n, Direction::Outgoing)
                 .any(|consumer| !members.contains(&consumer))
         {
             return None;
         }
+    }
+    // A verified mask broadcast can be shared by the original and its
+    // checkpoint copy. Streaming checks for surviving readers across all
+    // regions before suppressing the shared mask and its views.
+    if streaming {
+        members.retain(|n| !mask_members.contains(n));
     }
     let program = RowProgram::extract(
         g,

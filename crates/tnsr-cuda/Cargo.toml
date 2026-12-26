@@ -30,6 +30,7 @@ tempfile = { version = "3", optional = true }
 xxhash-rust = { version = "0.8", optional = true, features = ["xxh3"] }
 
 [dev-dependencies]
+tnsr-lm = { path = "../tnsr-lm", default-features = false }
 tnsr-io = { path = "../tnsr-io" }
 tnsr-ptx = { path = "../tnsr-ptx", features = ["test-support"] }
 tnsr-nn = { path = "../tnsr-nn", default-features = false }

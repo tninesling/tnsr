@@ -18,9 +18,19 @@ use anyhow::{Context, Result, ensure};
 use cudarc::driver::LaunchConfig;
 use std::collections::{HashMap, HashSet};
 
+/// Checkpointing can redirect the entire VJP to a copy of attention. The
+/// original emits the same online forward, but its statistics and any V
+/// layout copy die at the end of that kernel.
+struct Primal {
+    inputs: [NodeIndex; 3],
+    workspace: [NodeIndex; 2],
+    position: usize,
+}
+
 #[derive(Default)]
 pub(in crate::ptx::mixed) struct Plan {
     pairs: Vec<CompletePair>,
+    primals: HashMap<NodeIndex, Primal>,
     emit: HashMap<NodeIndex, usize>,
     pub(in crate::ptx::mixed) skip: HashSet<NodeIndex>,
 }
@@ -62,9 +72,66 @@ impl Plan {
                     .or_insert(p.backward_position);
             }
         }
+        let order = g.toposort();
+        let mut primals = HashMap::new();
+        let mut originals = pairs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| g.checkpoint_source(p.outputs[0]).map(|n| (n, i)))
+            .collect::<HashMap<_, _>>();
+        if !originals.is_empty() {
+            use crate::ptx::mixed::attention_training_forward::recognize;
+            let positions = order
+                .iter()
+                .copied()
+                .enumerate()
+                .map(|(i, n)| (n, i))
+                .collect::<HashMap<_, _>>();
+            for f in recognize::recognize_for(g, true) {
+                let Some(i) = originals.remove(&f.output) else {
+                    continue;
+                };
+                let p = &pairs[i];
+                let position = positions[&f.output];
+                // Re-prove the forward independently. The ordinary recognizer
+                // permits external readers of both probabilities. Streaming
+                // never materializes either, even for an early metadata view.
+                ensure!(
+                    f.shape == p.shape
+                        && f.window == p.window
+                        && f.mask == p.mask
+                        && position < p.forward_position
+                        && f.members.is_disjoint(&skip)
+                        && [f.probability, f.narrowed]
+                            .iter()
+                            .all(|&n| g.graph.neighbors(n).all(|c| f.members.contains(&c))),
+                    "streaming attention requires a closed original forward matching its replay"
+                );
+                let original = Primal {
+                    inputs: [f.query, f.key, f.value],
+                    workspace: [f.qk, f.probability],
+                    position,
+                };
+                // Q and K become last-used at the PV emission, after their
+                // ordinary QK consumer. Hold them across prefix compaction.
+                for n in original.inputs {
+                    last.entry(n)
+                        .and_modify(|end| *end = (*end).max(position))
+                        .or_insert(position);
+                }
+                inputs.extend(original.inputs);
+                skip.extend(f.members);
+                emit.insert(f.output, i);
+                primals.insert(f.output, original);
+            }
+            ensure!(
+                originals.is_empty(),
+                "unrecognized original streaming attention forward"
+            );
+        }
         // The verified mask and scale may be shared by all layers. Suppress
         // only their dead source expressions, never a surviving graph sink.
-        for node in g.toposort().into_iter().rev() {
+        for node in order.into_iter().rev() {
             if inputs.contains(&node)
                 || !(masks.contains(&node)
                     || matches!(
@@ -86,7 +153,12 @@ impl Plan {
                 skip.insert(node);
             }
         }
-        Ok(Self { pairs, emit, skip })
+        Ok(Self {
+            pairs,
+            primals,
+            emit,
+            skip,
+        })
     }
 
     /// Mirror early publication and retained inputs in lower(). Reserve a V
@@ -100,27 +172,45 @@ impl Plan {
         use tnsr_training::memory::{LiveTensor, scheduled_peak_bytes};
         let mut workspace = HashMap::new();
         let mut published = HashMap::new();
+        let mut reserve =
+            |shape: &[usize], [stats, copy]: [NodeIndex; 2], first, last| -> Result<()> {
+                let rows = shape[..3]
+                    .iter()
+                    .try_fold(1usize, |n, &d| n.checked_mul(d))
+                    .context("streaming row count overflow")?;
+                for (id, stride) in [
+                    (stats, 3 * size_of::<f32>()),
+                    (copy, HEAD_WIDTH * DType::BF16.size_bytes()),
+                ] {
+                    workspace.insert(
+                        id,
+                        LiveTensor {
+                            first,
+                            last,
+                            bytes: rows
+                                .checked_mul(stride)
+                                .context("streaming workspace overflow")?,
+                        },
+                    );
+                }
+                Ok(())
+            };
+        for (&node, primal) in &self.primals {
+            reserve(
+                &self.pairs[self.emit[&node]].shape,
+                primal.workspace,
+                primal.position,
+                primal.position,
+            )?;
+            published.insert(node, primal.position);
+        }
         for p in &self.pairs {
-            let rows = p.shape[..3]
-                .iter()
-                .try_fold(1usize, |n, &d| n.checked_mul(d))
-                .context("streaming row count overflow")?;
-            let [stats, copy, ..] = p.quadratic;
-            for (id, stride) in [
-                (stats, 3 * size_of::<f32>()),
-                (copy, HEAD_WIDTH * DType::BF16.size_bytes()),
-            ] {
-                workspace.insert(
-                    id,
-                    LiveTensor {
-                        first: p.forward_position,
-                        last: p.backward_position,
-                        bytes: rows
-                            .checked_mul(stride)
-                            .context("streaming workspace overflow")?,
-                    },
-                );
-            }
+            reserve(
+                &p.shape,
+                [p.quadratic[0], p.quadratic[1]],
+                p.forward_position,
+                p.backward_position,
+            )?;
             published.insert(p.outputs[0], p.forward_position);
             for &grad in &p.outputs[1..] {
                 published.insert(grad, p.backward_position);
@@ -159,9 +249,13 @@ impl Plan {
             window: p.window,
             ..Shape::tiled(p.shape[0], p.shape[1], p.shape[2])?
         };
-        let [o, dq, dkt, _] = p.outputs;
+        let [paired, dq, dkt, _] = p.outputs;
         let [q, k, v, incoming] = p.inputs;
-        let [stats_key, v_key, ..] = p.quadratic;
+        let primal = self.primals.get(&node);
+        let ([q, k, v], [stats_key, v_key], o) = match primal {
+            Some(f) => (f.inputs, f.workspace, node),
+            None => ([q, k, v], [p.quadratic[0], p.quadratic[1]], paired),
+        };
         let forward = node == o;
         let read = |id| {
             e.values
@@ -203,13 +297,15 @@ impl Plan {
                 copy
             };
             let v = value.binding.pointer;
-            e.values.insert(v_key, value);
             let (_, stats) = e.alloc(stats_key, vec![shape.bh(), shape.sequence, 3], DType::F32)?;
             let (_, output) = e.alloc(o, p.output_views[0].shape.clone(), DType::BF16)?;
             let args = vec![q, k, v, output.binding.pointer, stats.binding.pointer];
             emit(e, shape, o, "forward", forward::ir(shape, q_layout)?, args)?;
             e.info.streaming_attention_workspace_bytes += stats.binding.len * 4;
-            e.values.insert(stats_key, stats);
+            if primal.is_none() {
+                e.values.insert(v_key, value);
+                e.values.insert(stats_key, stats);
+            }
             e.values.insert(o, output);
         } else {
             ensure!(v_layout == q_layout, "streaming value layout changed");

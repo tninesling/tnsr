@@ -2230,6 +2230,7 @@ dependencies = [
  "tnsr-core",
  "tnsr-cuda-kernels",
  "tnsr-io",
+ "tnsr-lm",
  "tnsr-nn",
  "tnsr-ptx",
  "tnsr-tile",

@@ -70,7 +70,7 @@ fn streaming_forward_and_gradients_match_independent_oracle() -> Result<()> {
     if !cuda_available() {
         return Ok(());
     }
-    check_against_oracle(192)
+    check_against_oracle(192, false)
 }
 
 #[test]
@@ -79,12 +79,23 @@ fn streaming_window_forward_and_gradients_match_independent_oracle() -> Result<(
         return Ok(());
     }
     for w in [1, 64, 67] {
-        check_against_oracle(w)?;
+        check_against_oracle(w, false)?;
     }
     Ok(())
 }
 
-fn check_against_oracle(w: usize) -> Result<()> {
+#[test]
+fn replayed_streaming_forward_and_gradients_match_independent_oracle() -> Result<()> {
+    if !cuda_available() {
+        return Ok(());
+    }
+    for w in [67, 192] {
+        check_against_oracle(w, true)?;
+    }
+    Ok(())
+}
+
+fn check_against_oracle(w: usize, replay: bool) -> Result<()> {
     // The gradient with respect to the upstream multiplier is O. Reading
     // that gradient checks every output despite resident lifetime reuse.
     let (h, s) = (3, 192);
@@ -108,7 +119,7 @@ fn check_against_oracle(w: usize) -> Result<()> {
         },
         w,
     )?;
-    check(h, s, w, data, |grads| {
+    check(h, s, w, data, replay, |grads| {
         for (actual, expected) in grads.iter().zip([
             &reference.d_query,
             &reference.d_key,
@@ -146,7 +157,7 @@ fn exact_causal_prefix_means_and_gradient_sums_at_8192() -> Result<()> {
         }
     }
     let data = [vec![0.5; n], vec![0.; n], v, dy];
-    check(2, s, s, data, |[dq, dk, dv, output]| {
+    check(2, s, s, data, false, |[dq, dk, dv, output]| {
         let close = |a: f32, b: f64| {
             assert!(
                 (f64::from(a) - b).abs() < 0.0003 + 0.012 * b.abs(),
@@ -185,6 +196,7 @@ fn check(
     s: usize,
     window: usize,
     data: [Vec<f32>; 4],
+    replay: bool,
     verify: impl Fn([&[f32]; 4]) -> Result<()>,
 ) -> Result<()> {
     let n = h * s * 64;
@@ -215,6 +227,23 @@ fn check(
             compact_softmax: true,
         },
     );
+    let graph = if replay {
+        // Preserve the scalar scale and mask, just like decoder checkpoints.
+        let mut selected = HashSet::new();
+        for n in graph.toposort() {
+            if !graph.gradient_metadata().gradient_nodes.contains(&n)
+                && (matches!(graph[n], TensorGraphNode::Parameter { .. })
+                    || graph.inputs(n).iter().any(|i| selected.contains(i)))
+            {
+                selected.insert(n);
+            }
+        }
+        let (g, _) = graph.checkpoint_activations(&selected.into_iter().collect::<Vec<_>>())?;
+        assert_eq!(Plan::new(&g, 1, &mut HashMap::new())?.primals.len(), 1);
+        g
+    } else {
+        graph
+    };
     let mut owner = ResidentAdam::new_with_graph_replay(
         params.iter().cloned().map(|p| (p, 0)).collect(),
         vec![AdamGroup::new(0.)],
@@ -231,7 +260,10 @@ fn check(
         },
     )?;
     assert_eq!(exec.info().streaming_attention_pairs, 1);
-    assert_eq!(exec.info().streaming_attention_workspace_bytes, h * s * 12);
+    assert_eq!(
+        exec.info().streaming_attention_workspace_bytes,
+        h * s * 12 * (1 + usize::from(replay))
+    );
     assert!(exec.info().immutable_source_bytes < s * s * 4);
     for _ in 0..2 {
         owner.begin_step()?;
@@ -245,3 +277,72 @@ fn check(
 
 #[path = "window.rs"]
 mod window;
+
+#[test]
+fn checkpointed_attention_elides_primal_and_replayed_squares() -> Result<()> {
+    let config = tnsr_lm::ModelConfig {
+        base: RotaryDecoderConfig {
+            width: 128,
+            heads: 2,
+            hidden: 384,
+            layers: 4,
+            vocab: 128,
+            ..RotaryDecoderConfig::RUST_126M
+        },
+        attention: tnsr_lm::Attention {
+            window: Some(512),
+            global_every: Some(2),
+            kv_heads: None,
+        },
+    };
+    let model = tnsr_lm::Decoder::new(config, 17)?;
+    let s = 8192;
+    let ids = |name| IndexTensor::input(name, vec![1, s]);
+    let loss = model.weighted_loss(
+        ids("tokens"),
+        ids("targets"),
+        TensorExpr::input("weights", vec![1, s]),
+        ValueDType::BF16,
+    )?;
+    let mut graph = TensorGraph::new();
+    let out = graph.add_expr(&loss, false);
+    let graph = graph.with_gradients_with_options(
+        out,
+        GradientOptions {
+            compact_softmax: true,
+        },
+    );
+    let g = model.checkpoint_blocks(graph.clone(), 1)?.0;
+    let mut last = HashMap::new();
+    let plan = Plan::new(&g, 4, &mut last)?;
+    assert_eq!(plan.primals.len(), 4);
+    let peak = plan.graph_peak(&g, &last)?;
+    let retained = model.checkpoint_streaming_blocks(graph, 1)?.0;
+    let mut retained_last = HashMap::new();
+    let retained_peak =
+        Plan::new(&retained, 4, &mut retained_last)?.graph_peak(&retained, &retained_last)?;
+    assert!(peak < retained_peak, "{peak} >= {retained_peak}");
+    for (&n, f) in &plan.primals {
+        assert!(plan.emits(n));
+        assert!(f.inputs.iter().all(|n| last[n] == f.position));
+    }
+    for n in g.graph.node_indices() {
+        if g[n].shape().ends_with(&[s, s]) {
+            assert!(
+                plan.skip.contains(&n),
+                "escaping square node {n:?} {}",
+                g[n].name()
+            );
+        }
+    }
+    // An extra reader invalidates suppression of the original P32 even
+    // when its recomputed copy still has a perfectly closed derivative.
+    let mut g = g;
+    let probability = g.checkpoint_source(plan.pairs[0].quadratic[1]).unwrap();
+    let reader = g.graph.add_node(TensorGraphNode::Reshape {
+        shape: g[probability].shape().clone(),
+    });
+    g.graph.add_edge(probability, reader, 0);
+    assert!(Plan::new(&g, 4, &mut HashMap::new()).is_err());
+    Ok(())
+}

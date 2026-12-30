@@ -25,10 +25,6 @@ impl CudaDecoder {
     ) -> Result<Self> {
         c.parameter_count_with_kv_heads(kv_heads)?;
         ensure!(
-            c.heads * c.head_width() == c.width,
-            "CUDA decoding requires full-width attention"
-        );
-        ensure!(
             (1..=c.max_sequence).contains(&capacity)
                 && windows.len() == c.effective_layers()?
                 && !windows.contains(&Some(0)),
@@ -44,7 +40,7 @@ impl CudaDecoder {
             .into_iter()
             .flat_map(|(sin, cos)| [sin, cos])
             .collect();
-        let device = RotaryDevice::new(
+        let device = RotaryDevice::with_query_width(
             Config {
                 width: c.width,
                 hidden: c.hidden,
@@ -59,6 +55,7 @@ impl CudaDecoder {
             },
             params,
             &angles,
+            c.heads * c.head_width(),
         )?;
         Ok(Self {
             device,
@@ -145,8 +142,14 @@ mod tests {
 
     #[test]
     fn shared_prefix_and_diverging_lanes_match_cpu() -> Result<()> {
+        check_projection(None)?;
+        check_projection(Some(4))
+    }
+
+    fn check_projection(head_dim: Option<usize>) -> Result<()> {
         let c = RotaryDecoderConfig {
             width: 24,
+            head_dim,
             heads: 4,
             vocab: 37,
             hidden: 45,

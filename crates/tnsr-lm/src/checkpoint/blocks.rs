@@ -15,32 +15,33 @@ impl Decoder {
     /// the residual after every `interval` logical blocks, and the final
     /// residual. An interval of one rematerializes each block independently.
     /// Larger segments retain fewer boundaries but need more replay workspace.
-    /// For a backend requiring fused attention use [Self::checkpoint_streaming_blocks].
+    /// A streaming backend must recognize the original and replayed forwards.
+    /// Use [Self::checkpoint_streaming_blocks] to avoid recomputing attention.
     pub fn checkpoint_blocks(
         &self,
         graph: Graph,
         interval: usize,
     ) -> Result<(Graph, CheckpointStats)> {
-        self.replay_blocks(graph, interval, false)
+        self.replay_blocks(graph, interval, false, Vec::new())
     }
 
     /// As [Self::checkpoint_blocks], but keep the region between the packed
-    /// QKV and output projections intact. CUDA's streaming attention recognizer
-    /// requires the original Q, K, V and probability identities on both paths.
-    /// The streaming kernels already rematerialize the attention scores.
+    /// QKV and output projections intact. This retains Q, K, V and the output
+    /// for backward. Streaming kernels still rematerialize the attention scores.
     pub fn checkpoint_streaming_blocks(
         &self,
         graph: Graph,
         interval: usize,
     ) -> Result<(Graph, CheckpointStats)> {
-        self.replay_blocks(graph, interval, true)
+        self.replay_blocks(graph, interval, true, Vec::new())
     }
 
-    fn replay_blocks(
+    pub(crate) fn replay_blocks(
         &self,
         graph: Graph,
         interval: usize,
         streaming: bool,
+        mut selected: Vec<NodeIndex>,
     ) -> Result<(Graph, CheckpointStats)> {
         let order = self.config().layer_order()?;
         ensure!(
@@ -52,7 +53,11 @@ impl Decoder {
         let mut activations = HashSet::new();
         let mut projections = HashMap::new();
         let mut in_attention = false;
-        let mut selected = Vec::new();
+        let input_projection = if self.config().attention.mla_rank.is_some() {
+            "mla_down"
+        } else {
+            "qkv"
+        };
         let params: HashMap<_, _> = self
             .parameters()
             .iter()
@@ -84,9 +89,10 @@ impl Decoder {
                         && let Some(name) =
                             parameter_id(&graph, *weight).and_then(|id| params.get(&id))
                     {
-                        if name.ends_with(".qkv.weight") {
+                        if name.ends_with(".qkv.weight") || name.ends_with(".mla_down.weight") {
                             ensure!(
-                                !in_attention && **name == format!("layer.{layer}.qkv.weight"),
+                                !in_attention
+                                    && **name == format!("layer.{layer}.{input_projection}.weight"),
                                 "unexpected packed projection at depth {depth}"
                             );
                             in_attention = true;

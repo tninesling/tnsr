@@ -1,4 +1,4 @@
-//! Disposable synthetic updates. No corpus, files, or checkpoint writes.
+//! Disposable synthetic updates. No corpus or checkpoint writes.
 #[path = "transformer_training_bench/memory.rs"]
 mod memory;
 use anyhow::{Context, Result, ensure};
@@ -29,6 +29,8 @@ struct Args {
     #[command(flatten)]
     attention: tnsr_lm::Attention,
     #[command(flatten)]
+    decoder: tnsr_lm::DecoderOverrides,
+    #[command(flatten)]
     activation: tnsr_lm::ActivationPolicy,
     /// Use Muon for hidden matrices and AdamW for embedding and norms.
     #[arg(long)]
@@ -45,14 +47,23 @@ struct Args {
     /// Pin FP8 parameter packs and reuse them over identical master versions.
     #[arg(long, requires = "native_fp8")]
     fp8_weight_cache: bool,
+    /// Search eligible BF16 matrix schedules during executor setup.
+    #[arg(long, conflicts_with = "plan_only")]
+    autotune_matmuls: bool,
+    /// Use the agent's weighted objective with a masked prompt and one denominator per update.
+    #[arg(long)]
+    agent_loss: bool,
+    /// Maximum flattened positions per vocabulary projection (at most 16 chunks).
+    #[arg(long, requires = "agent_loss")]
+    logit_chunk_size: Option<std::num::NonZeroUsize>,
     /// Accumulate this many microbatches per optimizer step.
     #[arg(long, default_value = "1")]
     accumulations: std::num::NonZeroUsize,
     /// Check graph patterns on CPU. Never acquire a CUDA context.
     #[arg(long)]
     plan_only: bool,
-    /// Plan a training graph of this batch width (defaults to one).
-    #[arg(long, requires = "plan_only")]
+    /// Number of independent sequences in each graph execution (defaults to one).
+    #[arg(long)]
     microbatch_rows: Option<std::num::NonZeroUsize>,
     /// Compare estimated tensor payload against this device capacity in MiB.
     #[arg(long, requires = "plan_only")]
@@ -79,11 +90,11 @@ fn main() -> Result<()> {
     ensure!(
         matches!(s, 128 | 256 | 512 | 1024 | 1536)
             || streaming && matches!(s, 2048 | 3072 | 4096)
-            || fused && s == 8192,
-        "choose 128, 256, 512, 1024 or 1536 tokens. 2048/3072/4096 require streaming and 8192 requires --streaming-swiglu"
+            || fused && matches!(s, 8192 | 12288 | 16384),
+        "choose 128, 256, 512, 1024 or 1536 tokens. 2048/3072/4096 require streaming and 8192/12288/16384 require --streaming-swiglu"
     );
     let config = tnsr_lm::ModelConfig {
-        base: args.model.config(),
+        base: args.decoder.apply(args.model.config(), s)?,
         attention: args.attention,
     };
     ensure!(
@@ -98,7 +109,20 @@ fn main() -> Result<()> {
     let start = Instant::now();
     let model = RotaryDecoder::new(config, 42)?;
     let input = |name| IndexTensor::input(name, vec![batch, s]);
-    let loss = model.loss(input("tokens"), input("targets"), ValueDType::BF16)?;
+    let positions = batch * s;
+    let update_positions = positions
+        .checked_mul(args.accumulations.get())
+        .context("update size overflow")?;
+    let layout = tnsr_lm::LossLayout::new(batch, s, args.logit_chunk_size)?;
+    let loss = if args.agent_loss {
+        layout.weighted_loss(&model, ValueDType::BF16)?
+    } else {
+        model.loss(input("tokens"), input("targets"), ValueDType::BF16)?
+    };
+    println!(
+        "agent_loss={} rows={batch} positions_per_update={update_positions}",
+        args.agent_loss
+    );
     let mut graph = TensorGraph::new();
     let output = graph.add_expr(&loss, false);
     let graph = graph.with_gradients_with_options(
@@ -134,13 +158,9 @@ fn main() -> Result<()> {
         }
     );
     println!("fused_packed_adamw={}", args.fused_packed_adamw);
-    let (graph, info) = args.activation.apply(&model, graph, streaming)?;
+    let (graph, info) = layout.checkpoint(args.activation, &model, graph, streaming)?;
     if info.recomputed_nodes > 0 {
-        let policy = if args.activation.checkpoint_ffn {
-            "checkpoint_ffn"
-        } else {
-            "checkpoint_blocks"
-        };
+        let policy = args.activation.checkpoint_label();
         eprintln!(
             "{policy} recomputed_nodes={} redirected_edges={}",
             info.recomputed_nodes, info.redirected_edges
@@ -148,6 +168,7 @@ fn main() -> Result<()> {
     }
     let options = MixedOptions {
         native_fp8: args.native_fp8,
+        autotune_matmuls: args.autotune_matmuls,
         fp8_weight_cache: args.fp8_weight_cache,
         swiglu_pair_fusion: fused,
         streaming_attention_layers: if streaming { depth } else { 0 },
@@ -232,6 +253,16 @@ fn main() -> Result<()> {
             estimate.total_bytes()?,
             serde_json::to_string(&estimate)?
         );
+        if let Some(graph_bytes) = planned.streaming_graph_bytes {
+            let streaming = TrainingFootprint {
+                graph_bytes,
+                ..estimate
+            };
+            println!(
+                "streaming_estimated_bytes={} streaming_graph_bytes={graph_bytes}",
+                streaming.total_bytes()?
+            );
+        }
         if let Some(budget) = budget {
             println!(
                 "estimated_within_budget={}",
@@ -267,6 +298,17 @@ fn main() -> Result<()> {
     let mut executor =
         adam.mixed_executor_with_options(&graph, MatMulPrecision::Tf32x3, options)?;
     executor.synchronize()?;
+    if args.autotune_matmuls {
+        let info = executor.info();
+        println!(
+            "autotune={}",
+            serde_json::json!({
+                "reports": info.autotune_reports,
+                "local_hits": info.autotune_cache_hits,
+                "replacements": info.autotune_replacements,
+            })
+        );
+    }
     if args.native_fp8 {
         println!("native_fp8={:?}", executor.info().fp8);
     }
@@ -277,8 +319,9 @@ fn main() -> Result<()> {
         "incomplete SwiGLU fusion"
     );
     println!(
-        "streaming_pairs={} statistics_bytes={}",
+        "streaming_pairs={} grouped_pairs={} statistics_bytes={}",
         executor.info().streaming_attention_pairs,
+        executor.info().streaming_grouped_attention_pairs,
         executor.info().streaming_attention_workspace_bytes
     );
     println!(
@@ -292,21 +335,41 @@ fn main() -> Result<()> {
         serde_json::to_string(&executor.info().reuse)?
     );
     println!("setup_s={:.3}", start.elapsed().as_secs_f64());
-    let ids = (0..=s)
-        .map(|i| u32::try_from((i * 17 + 3) % config.vocab))
+    let weights = args
+        .agent_loss
+        .then(|| agent_weights(s, positions, update_positions));
+    // Keep the agent's complete token stream fixed when moving rows
+    // between gradient accumulation and independent attention lanes.
+    let count = if args.agent_loss {
+        update_positions
+    } else {
+        positions
+    };
+    let ids = (0..=count)
+        .map(|i| u32::try_from(((i % config.vocab) * 17 + 3) % config.vocab))
         .collect::<Result<Vec<_>, _>>()?;
     for step in 1..=args.steps {
         let time = Instant::now();
         adam.begin_step()?;
-        for _ in 0..args.accumulations.get() {
-            let indices = HashMap::from([
-                ("tokens".into(), ids[..s].to_vec()),
-                ("targets".into(), ids[1..].to_vec()),
-            ]);
-            adam.accumulate_mixed(&mut executor, &graph, HashMap::new(), indices)?;
+        let mut loss = 0.;
+        for acc in 0..args.accumulations.get() {
+            let mut inputs = HashMap::new();
+            if let Some(weights) = &weights {
+                inputs.insert("weights".into(), weights.clone());
+            }
+            let offset = if args.agent_loss { acc * positions } else { 0 };
+            let lane = &ids[offset..=offset + positions];
+            let indices = layout.indices(lane[..positions].to_vec(), lane[1..].to_vec())?;
+            adam.accumulate_mixed(&mut executor, &graph, inputs, indices)?;
+            // The agent reads each weighted contribution. Preserve the original
+            // unweighted probe's single read of its repeated microbatch.
+            if args.agent_loss || acc + 1 == args.accumulations.get() {
+                let value = executor.read(output)?;
+                ensure!(value.len() == 1, "expected scalar loss");
+                loss += value[0];
+            }
         }
-        let loss = executor.read(output)?;
-        ensure!(loss.len() == 1 && loss[0].is_finite(), "invalid loss");
+        ensure!(loss.is_finite(), "invalid loss");
         let update = adam.step(1.)?;
         executor.synchronize()?;
         let elapsed = time.elapsed().as_secs_f64();
@@ -319,9 +382,9 @@ fn main() -> Result<()> {
         let pool = memory.snapshot()?.current_pool;
         println!(
             "step={step} loss={:.5} grad_norm={:.4} seconds={elapsed:.8} tokens_per_s={:.0} pool_used_high_mib={} pool_reserved_high_mib={} kernel_launches={}",
-            loss[0],
+            loss,
             update.gradient_norm,
-            s as f64 * args.accumulations.get() as f64 / elapsed,
+            update_positions as f64 / elapsed,
             pool.used_high >> 20,
             pool.reserved_high >> 20,
             update.kernel_launches
@@ -335,6 +398,33 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+// Every lane masks the first quarter of its tokens. All supported sequence
+// lengths are divisible by four, so each update has exactly 3/4 targets.
+fn agent_weights(sequence: usize, positions: usize, update_positions: usize) -> Vec<f32> {
+    let scale = 1. / (update_positions / 4 * 3) as f32;
+    (0..positions)
+        .map(|i| {
+            if i % sequence < sequence / 4 {
+                0.
+            } else {
+                scale
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn agent_loss_normalizes_over_all_lanes_and_accumulations() {
+    for batch in [1, 2, 4, 8] {
+        let w = agent_weights(128, batch * 128, 8 * 128);
+        for lane in w.chunks_exact(128) {
+            assert_eq!(&lane[..32], &[0.; 32]);
+            assert!(lane[32..].iter().all(|&x| x == 1. / 768.));
+        }
+        assert!((w.into_iter().map(f64::from).sum::<f64>() * (8 / batch) as f64 - 1.).abs() < 1e-6);
+    }
 }
 
 /// Exercise the actual weighted pretraining graph and its FFN selector on
@@ -363,6 +453,7 @@ fn hybrid_checkpoint_plan_for_weighted_pretraining() -> Result<()> {
             window: Some(67),
             global_every: Some(2),
             kv_heads: Some(1),
+            ..Default::default()
         },
     };
     let model = RotaryDecoder::new(config, 42)?;

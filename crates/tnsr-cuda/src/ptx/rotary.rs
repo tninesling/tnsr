@@ -54,6 +54,7 @@ struct Kernels {
 }
 
 pub struct RotaryDevice {
+    query_width: usize,
     stream: Arc<CudaStream>,
     blas: CudaBlas,
     config: Config,
@@ -121,16 +122,28 @@ fn linear(
 
 impl RotaryDevice {
     pub fn new(c: Config, params: &NamedParameters, angles: &[f32]) -> Result<Self> {
-        let shape = RotaryStep {
-            width: c.width,
+        let width = c.width;
+        Self::with_query_width(c, params, angles, width)
+    }
+
+    /// Decode a projection of `query_width` features into the residual
+    /// stream of `c.width` features. Each KV head has the same size as a query head.
+    pub fn with_query_width(
+        c: Config,
+        params: &NamedParameters,
+        angles: &[f32],
+        query_width: usize,
+    ) -> Result<Self> {
+        let attention_shape = RotaryStep {
+            width: query_width,
             heads: c.heads,
             kv_heads: c.kv_heads,
             batch: c.batch,
             capacity: c.capacity,
         };
-        shape.validate()?;
+        let residual = attention_shape.residual(c.width)?;
         let (b, w, h) = (c.batch, c.width, c.hidden);
-        let d = w / c.heads;
+        let d = query_width / c.heads;
         let kv = d * c.kv_heads;
         ensure!(
             b <= 128
@@ -171,11 +184,11 @@ impl RotaryDevice {
             });
         }
         let kernels = Kernels {
-            embed: compile(&stream, shape.embedding()?)?,
-            norm: compile(&stream, shape.norm(c.epsilon)?)?,
-            rotate: compile(&stream, shape.rotate()?)?,
+            embed: compile(&stream, residual.embedding()?)?,
+            norm: compile(&stream, residual.norm(c.epsilon)?)?,
+            rotate: compile(&stream, attention_shape.rotate()?)?,
             scan: (0..windows.len())
-                .map(|i| compile(&stream, shape.attention(i)?))
+                .map(|i| compile(&stream, attention_shape.attention(i)?))
                 .collect::<Result<_>>()?,
             gate: compile(&stream, swiglu(h)?)?,
         };
@@ -193,8 +206,8 @@ impl RotaryDevice {
             pair.extend(values("up", &[h, w])?);
             layers.push(Layer {
                 norm: upload("attn_norm", &[w])?,
-                qkv: upload("qkv", &[w + 2 * kv, w])?,
-                out: upload("out", &[w, w])?,
+                qkv: upload("qkv", &[query_width + 2 * kv, w])?,
+                out: upload("out", &[w, query_width])?,
                 ffn: upload("ffn_norm", &[w])?,
                 pair: stream.memcpy_stod(&pair)?,
                 down: upload("down", &[w, h])?,
@@ -204,6 +217,7 @@ impl RotaryDevice {
             stream.memcpy_stod(&params.get("token.weight", &[c.vocab, w])?.values()?)?;
         let final_norm = stream.memcpy_stod(&params.get("final_norm.weight", &[w])?.values()?)?;
         Ok(Self {
+            query_width,
             embedding,
             final_norm,
             layers,
@@ -215,9 +229,9 @@ impl RotaryDevice {
             prefixes: Vec::new(),
             x: stream.alloc_zeros(b * w)?,
             norm: stream.alloc_zeros(b * w)?,
-            qkv: stream.alloc_zeros(b * (w + 2 * kv))?,
-            query: stream.alloc_zeros(b * w)?,
-            attention: stream.alloc_zeros(b * w)?,
+            qkv: stream.alloc_zeros(b * (query_width + 2 * kv))?,
+            query: stream.alloc_zeros(b * query_width)?,
+            attention: stream.alloc_zeros(b * query_width)?,
             pair: stream.alloc_zeros(b * 2 * h)?,
             gate: stream.alloc_zeros(b * h)?,
             logits: stream.alloc_zeros(b * c.vocab)?,
@@ -278,7 +292,7 @@ impl RotaryDevice {
         self.stream.memcpy_htod(&meta, &mut self.meta)?;
         let s = &self.stream;
         let k = &self.kernels;
-        let (w, h, d) = (c.width, c.hidden, c.width / c.heads);
+        let (w, h, d) = (c.width, c.hidden, self.query_width / c.heads);
         let heads = rows * c.heads;
         macro_rules! launch {
             ($func:expr, $blocks:expr, $threads:expr, $($arg:expr),+) => {{
@@ -305,7 +319,7 @@ impl RotaryDevice {
                 &l.qkv,
                 &self.norm,
                 &mut self.qkv,
-                w + 2 * d * c.kv_heads,
+                self.query_width + 2 * d * c.kv_heads,
                 false,
             )?;
             launch!(

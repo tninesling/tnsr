@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use cudarc::{
-    driver::{CudaContext, DevicePtr, LaunchConfig, PushKernelArg, sys},
+    driver::{CudaContext, DevicePtr, LaunchConfig, PushKernelArg},
     nvrtc::Ptx,
 };
 use half::bf16;
@@ -240,39 +240,7 @@ fn profile(case: &str, rows: usize, width: usize, trials: Vec<Trial>) -> Result<
             }
         }
     }
-    let mut captures = vec![];
-    for i in 0..trials.len() {
-        stream.begin_capture(sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)?;
-        let recorded = (0..REPEATS).try_for_each(|_| launch(i));
-        let ended = stream.end_capture(
-            sys::CUgraphInstantiate_flags::CUDA_GRAPH_INSTANTIATE_FLAG_AUTO_FREE_ON_LAUNCH,
-        );
-        recorded?;
-        captures.push(ended?.context("empty row graph")?);
-    }
-    for _ in 0..5 {
-        for graph in &captures {
-            graph.launch()?;
-        }
-    }
-    stream.synchronize()?;
-    let mut samples = vec![vec![]; trials.len()];
-    for round in 0..ROUNDS {
-        let mut order: Vec<_> = (0..trials.len()).collect();
-        order.rotate_left((round / 2) % trials.len());
-        if round % 2 == 1 {
-            order.reverse();
-        }
-        for i in order {
-            let start = stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
-            captures[i].launch()?;
-            let end = stream.record_event(Some(sys::CUevent_flags::CU_EVENT_DEFAULT))?;
-            let us = f64::from(start.elapsed_ms(&end)?) * 1000. / REPEATS as f64;
-            ensure!(us.is_finite() && us > 0., "invalid timing");
-            samples[i].push(us);
-        }
-    }
-    stream.synchronize()?;
+    let samples = super::timing::graph_samples(&stream, trials.len(), ROUNDS, REPEATS, 5, launch)?;
     for (i, t) in trials.iter().enumerate() {
         let paired = median(
             samples[0]

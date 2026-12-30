@@ -17,6 +17,7 @@ mod attention_softmax_backward;
 mod attention_softmax_warp;
 mod attention_training_forward;
 mod attention_training_online;
+mod autotune;
 mod borrowed_gradient;
 mod direct;
 mod fp8;
@@ -57,10 +58,11 @@ pub fn inspect_training_patterns(
     graph: &TensorGraph<f32, WithGrad>,
     options: MixedOptions,
 ) -> Result<TrainingPatterns> {
+    let mut last = HashMap::new();
     let plan = attention_training_online::streaming::Plan::new(
         graph,
         options.streaming_attention_layers,
-        &mut HashMap::new(),
+        &mut last,
     )?;
     let swiglu_pairs = if options.swiglu_pair_fusion {
         let dtypes = value_dtypes(graph);
@@ -73,6 +75,9 @@ pub fn inspect_training_patterns(
     };
     Ok(TrainingPatterns {
         windows: plan.windows(),
+        streaming_graph_bytes: (options.streaming_attention_layers > 0)
+            .then(|| plan.graph_peak(graph, &last))
+            .transpose()?,
         swiglu_pairs,
     })
 }
@@ -152,6 +157,8 @@ pub struct MixedExecutor {
     buffers: Vec<Buffer>,
     programs: Vec<Box<dyn Any>>,
     kernels: Vec<Kernel>,
+    // Proven same-lane kernels, keyed by their ordinal before final rewrites.
+    pointwise_inputs: HashMap<usize, usize>,
     values: HashMap<NodeIndex, Value>,
     sources: HashMap<NodeIndex, SourceStorage>,
     direct: Option<direct::DirectBindings>,
@@ -168,6 +175,7 @@ pub struct MixedExecutor {
     transfers: MixedTransfers,
     has_run: bool,
     info: MixedInfo,
+    tuner: autotune::Tuner,
     column_reduction_policy: crate::tile::ColumnReductionPolicy,
     split_k_bf16_tile_policy: crate::tile::SplitKBf16TilePolicy,
     #[cfg(test)]
@@ -405,6 +413,7 @@ impl MixedExecutor {
             buffers: Vec::new(),
             programs: Vec::new(),
             kernels: Vec::new(),
+            pointwise_inputs: HashMap::new(),
             values: HashMap::new(),
             sources: HashMap::new(),
             direct: None,
@@ -433,9 +442,14 @@ impl MixedExecutor {
             nn128x64_sources: Vec::new(),
             nt128_ldmatrix_pending: Vec::new(),
             nt128_ldmatrix_sources: Vec::new(),
+            tuner: autotune::Tuner::new(options),
             info: MixedInfo {
+                autotune_reports: vec![],
+                autotune_cache_hits: 0,
+                autotune_replacements: 0,
                 fp8: Default::default(),
                 streaming_attention_pairs: 0,
+                streaming_grouped_attention_pairs: 0,
                 streaming_attention_workspace_bytes: 0,
                 online_attention_pair_numerical_screen_pairs: 0,
                 online_attention_register_statistics_pairs: 0,
@@ -1168,6 +1182,9 @@ impl MixedExecutor {
         } else {
             result.info.unpooled_bytes = result.info.f32_bytes + result.info.bf16_bytes;
         }
+        // Rewrites can change ordinals. Existing aliases remain visible in
+        // the arguments and later compactions will treat them conservatively.
+        result.pointwise_inputs.clear();
         if let Some(preparation) = result.layer_norm_preparation.take() {
             preparation.apply(&mut result)?;
             if reuse_intermediates {
@@ -1283,6 +1300,7 @@ impl MixedExecutor {
         } else {
             result.info.replay = false;
         }
+        result.tuner.clear();
         result.update_direct_info();
         result.uploaded = false;
         result.freshness.dirty();
@@ -1401,7 +1419,6 @@ impl MixedExecutor {
             }
             root
         };
-        let _ = root;
         let nt128_request = self.fused_nt128_bias
             && D::HostType::TILE_DTYPE == DType::BF16
             && matches!(op, TensorGraphNode::Linear { .. })
@@ -1409,7 +1426,24 @@ impl MixedExecutor {
         let nn128x64_request = self.nn128x64_ldmatrix
             && D::HostType::TILE_DTYPE == DType::BF16
             && nn128x64_ldmatrix::requested(op, &operands[0].view.shape);
-        let mut program = if nt128_request || nn128x64_request {
+        let tune = self.tuner.matmul
+            && !nt128_request
+            && !nn128x64_request
+            && D::HostType::TILE_DTYPE == DType::BF16
+            && op.shape().len() == 2
+            && matches!(
+                op,
+                TensorGraphNode::Linear { .. } | TensorGraphNode::MatMul { .. }
+            );
+        let standalone = if tune
+            && matches!(op, TensorGraphNode::MatMul { .. })
+            && operands.iter().all(|v| v.chain.is_empty())
+        {
+            crate::tile::MatMulRegion::from_graph(&graph, root, vec![], vec![root]).ok()
+        } else {
+            None
+        };
+        let mut program = if nt128_request || nn128x64_request || tune {
             Program::<D>::new_bound_with_plan_metadata(
                 &self.stream,
                 graph,
@@ -1428,6 +1462,11 @@ impl MixedExecutor {
                 kernel_options,
             )?
         };
+        if tune {
+            self.tuner
+                .program(&self.stream, &mut self.info, &mut program, standalone)?;
+            program.metadata = None;
+        }
         let ldmatrix_region = if nt128_request && self.fused_nt128_bias_ldmatrix {
             nt128_bias::ldmatrix::region(&program)
         } else {

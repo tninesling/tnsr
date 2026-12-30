@@ -9,11 +9,18 @@ pub struct TrainingPatterns {
     /// report their complete sequence length.
     pub windows: Vec<usize>,
     pub swiglu_pairs: usize,
+    /// Graph peak after streaming attention lowering, before other fusions.
+    /// Includes row statistics and a possible V copy for every pair.
+    pub streaming_graph_bytes: Option<usize>,
 }
 
 /// Opt-in mixed execution experiments. Existing constructors retain defaults.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MixedOptions {
+    /// Benchmark legal BF16 matrix schedules at construction on private scratch buffers.
+    pub autotune_matmuls: bool,
+    /// Search order-preserving warp schedules for enabled fused attention softmax passes.
+    pub autotune_softmax: bool,
     /// Opt in to per-tensor dynamic E4M3 projections with E5M2 adjoints.
     /// Unsupported shapes stay on the original path. Requires an SM89+ device.
     pub native_fp8: bool,
@@ -121,8 +128,14 @@ pub struct Fp8Info {
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct MixedInfo {
+    /// Unique measurements and cache hits during construction, before graph capture.
+    pub autotune_reports: Vec<String>,
+    pub autotune_cache_hits: usize,
+    pub autotune_replacements: usize,
     pub fp8: Fp8Info,
     pub streaming_attention_pairs: usize,
+    /// Subset reading shared K/V heads directly from compact storage.
+    pub streaming_grouped_attention_pairs: usize,
     pub streaming_attention_workspace_bytes: usize,
     /// Actually installed complete three-kernel numerical-screen pairs.
     pub online_attention_pair_numerical_screen_pairs: usize,

@@ -5,8 +5,10 @@ pub use binding::{ModelSpec, WeightBinding};
 mod activation;
 pub use activation::ActivationPolicy;
 mod checkpoint;
+mod objective;
+pub use objective::LossLayout;
 mod preset;
-pub use preset::Preset;
+pub use preset::{DecoderOverrides, Preset};
 
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -15,7 +17,7 @@ use tnsr_core::{
     quantization::WeightPolicy,
     tensor::{IndexTensor, TensorExpr, ValueDType},
 };
-use tnsr_nn::{RotaryDecoder as Base, RotaryDecoderConfig};
+use tnsr_nn::{KvProjection, RotaryDecoder as Base, RotaryDecoderConfig};
 type Tensor = TensorExpr<f32>;
 
 /// Local windows include the current position. Global layers are counted
@@ -35,6 +37,10 @@ pub struct Attention {
     #[arg(long)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_heads: Option<usize>,
+    /// Project content keys and values through one shared latent of this width.
+    #[arg(long, conflicts_with = "kv_heads")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mla_rank: Option<usize>,
 }
 
 impl Attention {
@@ -81,6 +87,12 @@ impl ModelConfig {
         self.attention.kv_heads.unwrap_or(self.heads)
     }
 
+    fn projection(self) -> KvProjection {
+        self.attention
+            .mla_rank
+            .map_or(KvProjection::Grouped(self.kv_heads()), KvProjection::Latent)
+    }
+
     pub fn parameter_count(self) -> Result<usize> {
         ensure!(self.attention.window != Some(0), "window must be positive");
         if let Some(interval) = self.attention.global_every {
@@ -89,7 +101,11 @@ impl ModelConfig {
                 "global interval requires a local window and a positive period"
             );
         }
-        self.base.parameter_count_with_kv_heads(self.kv_heads())
+        ensure!(
+            self.attention.mla_rank.is_none() || self.attention.kv_heads.is_none(),
+            "MLA and grouped KV projections are mutually exclusive"
+        );
+        self.base.projection_parameter_count(self.projection())
     }
 
     pub fn windows(self) -> Result<Vec<Option<usize>>> {
@@ -108,6 +124,8 @@ impl ModelConfig {
     }
 
     /// Logical K/V payload only, excluding workspace, logits and allocator slack.
+    /// For MLA this estimates a compressed decode cache. The training
+    /// graph expands the latent into full K/V before attention.
     pub fn kv_elements(self, sequence: usize) -> Result<usize> {
         ensure!(
             (1..=self.max_sequence).contains(&sequence),
@@ -117,8 +135,13 @@ impl ModelConfig {
             sum.checked_add(sequence.min(w.unwrap_or(sequence)))
                 .ok_or_else(|| anyhow::anyhow!("KV capacity overflow"))
         })?;
+        if let Some(rank) = self.attention.mla_rank {
+            return positions
+                .checked_mul(rank + self.head_width() / 2)
+                .ok_or_else(|| anyhow::anyhow!("KV capacity overflow"));
+        }
         positions
-            .checked_mul(self.width / self.heads)
+            .checked_mul(self.head_width())
             .and_then(|n| n.checked_mul(self.kv_heads()))
             .and_then(|n| n.checked_mul(2))
             .ok_or_else(|| anyhow::anyhow!("KV capacity overflow"))
@@ -174,7 +197,7 @@ impl Decoder {
         let config = config.into();
         config.parameter_count()?;
         Ok(Self {
-            model: Base::new_grouped(config.base, config.kv_heads(), seed)?,
+            model: Base::new_with_projection(config.base, config.projection(), seed)?,
             config,
         })
     }
@@ -182,7 +205,7 @@ impl Decoder {
     pub fn from_parameters(config: ModelConfig, params: NamedParameters) -> Result<Self> {
         config.parameter_count()?;
         Ok(Self {
-            model: Base::from_grouped_parameters(config.base, config.kv_heads(), params)?,
+            model: Base::from_projected_parameters(config.base, config.projection(), params)?,
             config,
         })
     }
@@ -190,6 +213,12 @@ impl Decoder {
     pub fn config(&self) -> ModelConfig {
         self.config
     }
+    /// Underlying decoder for inference adapters. Pass config().windows()
+    /// alongside it to preserve the training attention policy.
+    pub fn rotary(&self) -> &Base {
+        &self.model
+    }
+
     pub fn parameters(&self) -> &NamedParameters {
         self.model.parameters()
     }
@@ -228,10 +257,10 @@ impl Decoder {
     }
 
     /// Weighted loss with exact rank-one target feeds in flattened token
-    /// order. Apply [tnsr_nn::checkpoint_linear_logits] after differentiation
-    /// to release the original logits before backward. This occupies the
-    /// graph's single checkpoint pass. Do not combine it with block or FFN
-    /// replay. The loss uses the same decoder weights and attention masks as
+    /// order. Apply [ActivationPolicy::apply_with_logits] after differentiation
+    /// to release each chunk's logits before backward. This composes with
+    /// block or FFN replay in the same checkpoint pass. The loss uses the
+    /// same decoder weights and attention masks as
     /// [Self::weighted_loss]. Check device parity and memory before deployment.
     pub fn chunked_weighted_loss(
         &self,

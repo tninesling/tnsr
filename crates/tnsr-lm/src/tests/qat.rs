@@ -24,6 +24,7 @@ fn fixture() -> Result<Decoder> {
                 window: Some(2),
                 global_every: Some(2),
                 kv_heads: Some(2),
+                ..Default::default()
             },
         },
         31,

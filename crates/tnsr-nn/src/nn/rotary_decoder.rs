@@ -12,6 +12,18 @@ use tnsr_core::quantization::{WeightFormat, WeightPolicy};
 
 type Tensor = TensorExpr<f32>;
 
+mod latent;
+
+/// Parameterization of the key and value paths. The query path retains
+/// one vector per head in both cases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvProjection {
+    /// Full MHA when the number of KV heads equals the number of queries.
+    Grouped(usize),
+    /// Shared normalized KV latent plus a decoupled rotary key.
+    Latent(usize),
+}
+
 /// Reuse the parameters of a contiguous block of decoder layers. Each pass
 /// receives the preceding hidden state, including its full gradient history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,6 +47,10 @@ pub struct RotaryDecoderConfig {
     pub layer_loop: Option<LayerLoop>,
     pub width: usize,
     pub heads: usize,
+    /// Override the default width / heads. The output projection maps
+    /// heads * head_dim features back to the residual width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_dim: Option<usize>,
     pub hidden: usize,
     pub max_sequence: usize,
     pub theta: f32,
@@ -49,6 +65,7 @@ impl RotaryDecoderConfig {
         layer_loop: None,
         width: 768,
         heads: 12,
+        head_dim: None,
         hidden: 2048,
         max_sequence: 8192,
         theta: 10_000.,
@@ -94,16 +111,29 @@ impl RotaryDecoderConfig {
         Ok(order)
     }
 
+    /// Features per head. Invalid configurations are rejected by parameter_shapes.
+    pub fn head_width(self) -> usize {
+        self.head_dim
+            .unwrap_or_else(|| self.width.checked_div(self.heads).unwrap_or(0))
+    }
+
     /// Native physical tensor names and shapes. Repeated logical layers share
     /// one parameter set and the output head shares the token embedding.
     pub fn parameter_shapes(self, kv_heads: usize) -> Result<Vec<(String, Shape)>> {
+        self.projection_shapes(KvProjection::Grouped(kv_heads))
+    }
+
+    /// Parameter names and shapes for the selected KV representation.
+    pub fn projection_shapes(self, projection: KvProjection) -> Result<Vec<(String, Shape)>> {
         self.effective_layers()?;
         let w = self.width;
+        let d = self.head_width();
         ensure!(
             self.heads > 0
                 && w > 0
-                && w.is_multiple_of(self.heads)
-                && (w / self.heads).is_multiple_of(2),
+                && (self.head_dim.is_some() || w.is_multiple_of(self.heads))
+                && d > 0
+                && d.is_multiple_of(2),
             "need an even number of features per head"
         );
         ensure!(
@@ -120,28 +150,62 @@ impl RotaryDecoderConfig {
                 && self.epsilon.is_finite(),
             "invalid RoPE or RMSNorm settings"
         );
-        ensure!(
-            kv_heads > 0 && self.heads.is_multiple_of(kv_heads),
-            "KV heads must be a positive divisor of query heads"
-        );
+        match projection {
+            KvProjection::Grouped(kv_heads) => ensure!(
+                kv_heads > 0 && self.heads.is_multiple_of(kv_heads),
+                "KV heads must be a positive divisor of query heads"
+            ),
+            KvProjection::Latent(rank) => ensure!(
+                (1..=w).contains(&rank) && d.is_multiple_of(4),
+                "MLA requires rank in 1..=width and head width divisible by four"
+            ),
+        }
         w.checked_mul(3).context("QKV width overflow")?;
-        let packed = w + 2 * (w / self.heads) * kv_heads;
+        let attention = self
+            .heads
+            .checked_mul(d)
+            .context("attention width overflow")?;
+        ensure!(
+            attention <= w,
+            "attention projection exceeds residual width"
+        );
+
         let mut specs = vec![
             ("token.weight".into(), vec![self.vocab, w]),
             ("final_norm.weight".into(), vec![w]),
         ];
-        specs.try_reserve(self.layers.checked_mul(7).context("layer count overflow")?)?;
+        let per_layer = if matches!(projection, KvProjection::Latent(_)) {
+            9
+        } else {
+            7
+        };
+        specs.try_reserve(
+            self.layers
+                .checked_mul(per_layer)
+                .context("layer count overflow")?,
+        )?;
         for i in 0..self.layers {
+            let mut add =
+                |name: &str, shape| specs.push((format!("layer.{i}.{name}.weight"), shape));
+            add("attn_norm", vec![w]);
+            match projection {
+                KvProjection::Grouped(kv_heads) => {
+                    add("qkv", vec![attention + 2 * d * kv_heads, w])
+                }
+                KvProjection::Latent(rank) => {
+                    add("mla_down", vec![attention + d / 2 + rank, w]);
+                    add("mla_norm", vec![rank]);
+                    add("mla_up", vec![attention + attention / 2, rank]);
+                }
+            }
             for (name, shape) in [
-                ("attn_norm", vec![w]),
-                ("qkv", vec![packed, w]),
-                ("out", vec![w, w]),
+                ("out", vec![w, attention]),
                 ("ffn_norm", vec![w]),
                 ("gate", vec![self.hidden, w]),
                 ("up", vec![self.hidden, w]),
                 ("down", vec![w, self.hidden]),
             ] {
-                specs.push((format!("layer.{i}.{name}.weight"), shape));
+                add(name, shape);
             }
         }
         Ok(specs)
@@ -153,7 +217,11 @@ impl RotaryDecoderConfig {
 
     /// Parameter count with a compact packed key/value projection.
     pub fn parameter_count_with_kv_heads(self, kv_heads: usize) -> Result<usize> {
-        self.parameter_shapes(kv_heads)?
+        self.projection_parameter_count(KvProjection::Grouped(kv_heads))
+    }
+
+    pub fn projection_parameter_count(self, projection: KvProjection) -> Result<usize> {
+        self.projection_shapes(projection)?
             .iter()
             .try_fold(0usize, |sum, (_, shape)| {
                 let size = shape.iter().try_fold(1usize, |n, &d| n.checked_mul(d))?;
@@ -166,7 +234,7 @@ impl RotaryDecoderConfig {
 pub struct RotaryDecoder {
     config: RotaryDecoderConfig,
     parameters: NamedParameters,
-    kv_heads: usize,
+    projection: KvProjection,
 }
 
 impl RotaryDecoder {
@@ -177,13 +245,21 @@ impl RotaryDecoder {
 
     /// Use a single key/value projection for each contiguous group of query heads.
     pub fn new_grouped(config: RotaryDecoderConfig, kv_heads: usize, seed: u64) -> Result<Self> {
+        Self::new_with_projection(config, KvProjection::Grouped(kv_heads), seed)
+    }
+
+    pub fn new_with_projection(
+        config: RotaryDecoderConfig,
+        projection: KvProjection,
+        seed: u64,
+    ) -> Result<Self> {
         config
-            .parameter_count_with_kv_heads(kv_heads)?
+            .projection_parameter_count(projection)?
             .checked_mul(size_of::<f32>())
             .context("parameter byte count overflow")?;
         let mut rng = StdRng::seed_from_u64(seed);
         let mut parameters = NamedParameters::default();
-        for (name, shape) in config.parameter_shapes(kv_heads)? {
+        for (name, shape) in config.projection_shapes(projection)? {
             let values = if shape.len() == 1 {
                 vec![1.; shape[0]]
             } else {
@@ -197,7 +273,7 @@ impl RotaryDecoder {
         Ok(Self {
             config,
             parameters,
-            kv_heads,
+            projection,
         })
     }
 
@@ -216,7 +292,15 @@ impl RotaryDecoder {
         kv_heads: usize,
         parameters: NamedParameters,
     ) -> Result<Self> {
-        let specs = config.parameter_shapes(kv_heads)?;
+        Self::from_projected_parameters(config, KvProjection::Grouped(kv_heads), parameters)
+    }
+
+    pub fn from_projected_parameters(
+        config: RotaryDecoderConfig,
+        projection: KvProjection,
+        parameters: NamedParameters,
+    ) -> Result<Self> {
+        let specs = config.projection_shapes(projection)?;
         ensure!(
             specs.len() == parameters.iter().count(),
             "unexpected number of decoder tensors"
@@ -227,7 +311,7 @@ impl RotaryDecoder {
         Ok(Self {
             config,
             parameters,
-            kv_heads,
+            projection,
         })
     }
 
@@ -236,7 +320,14 @@ impl RotaryDecoder {
     }
 
     pub fn kv_heads(&self) -> usize {
-        self.kv_heads
+        match self.projection {
+            KvProjection::Grouped(h) => h,
+            KvProjection::Latent(_) => self.config.heads,
+        }
+    }
+
+    pub fn projection(&self) -> KvProjection {
+        self.projection
     }
 
     pub fn parameters(&self) -> &NamedParameters {
@@ -348,7 +439,8 @@ impl RotaryDecoder {
             b > 0 && s > 0 && s <= c.max_sequence,
             "invalid decoder input shape [{b}, {s}]"
         );
-        let (w, h, d) = (c.width, c.heads, c.width / c.heads);
+        let (w, h, d) = (c.width, c.heads, c.head_width());
+        let attention = h * d;
         let rows = b.checked_mul(s).context("row count overflow")?;
         let widest = h
             .checked_mul(s)
@@ -378,7 +470,11 @@ impl RotaryDecoder {
         };
         let embedding = matrix("token.weight", &[c.vocab, w])?;
         let mut x = embedding.clone().embedding_indices(tokens);
-        let rope = RotaryEmbedding::new(s, d, 0, c.theta)?;
+        let rotary_width = match self.projection {
+            KvProjection::Grouped(_) => d,
+            KvProjection::Latent(_) => d / 2,
+        };
+        let rope = RotaryEmbedding::new(s, rotary_width, 0, c.theta)?;
         let order = c.layer_order()?;
         ensure!(
             masks.is_empty()
@@ -420,31 +516,49 @@ impl RotaryDecoder {
                 Ok(project(x, matrix(&name(part), &[output, input])?))
             };
             let a = norm(x.clone(), &name("attn_norm"))?;
-            let kv = self.kv_heads;
-            let packed = linear(a, "qkv", w, w + 2 * kv * d)?;
-            let split = |offset, heads| {
-                let x = packed
-                    .clone()
-                    .narrow(2, offset, heads * d)
-                    .reshape(vec![b, s, heads, d])
-                    .permute(vec![0, 2, 1, 3]);
-                if heads == h {
-                    x
-                } else {
-                    x.reshape(vec![b, heads, 1, s, d])
-                        .broadcast(vec![b, heads, h / heads, s, d])
-                        .reshape(vec![b, h, s, d])
+            let (q, k, v) = match self.projection {
+                KvProjection::Latent(rank) => latent::project(
+                    a,
+                    c,
+                    rank,
+                    &rope,
+                    precision,
+                    self.parameters.get(&name("mla_norm"), &[rank])?.into(),
+                    &mut linear,
+                )?,
+                KvProjection::Grouped(kv) => {
+                    let packed = linear(a, "qkv", w, attention + 2 * kv * d)?;
+                    let split = |offset, heads| {
+                        packed
+                            .clone()
+                            .narrow(2, offset, heads * d)
+                            .reshape(vec![b, s, heads, d])
+                            .permute(vec![0, 2, 1, 3])
+                    };
+                    // Rotate each shared key once. Keep grouping as a final view so
+                    // streaming attention can read compact K/V and autodiff sums dK/dV.
+                    let expand = |x: Tensor| {
+                        if kv == h {
+                            x
+                        } else {
+                            x.reshape(vec![b, kv, 1, s, d])
+                                .broadcast(vec![b, kv, h / kv, s, d])
+                                .reshape(vec![b, h, s, d])
+                        }
+                    };
+                    let q = narrow(rope.apply(promote(split(0, h)))?);
+                    let k = expand(narrow(rope.apply(promote(split(attention, kv)))?));
+                    let v = expand(split(attention + kv * d, kv));
+                    (q, k, v)
                 }
             };
-            let q = narrow(rope.apply(promote(split(0, h)))?);
-            let k = narrow(rope.apply(promote(split(w, kv)))?);
             let scores =
                 promote(q.matmul(k.transpose())) * (d as f32).sqrt().recip() + mask.clone();
             let context = narrow(softmax(scores, 3))
-                .matmul(split(w + kv * d, kv))
+                .matmul(v)
                 .permute(vec![0, 2, 1, 3])
-                .reshape(vec![b, s, w]);
-            x = x + promote(linear(context, "out", w, w)?);
+                .reshape(vec![b, s, attention]);
+            x = x + promote(linear(context, "out", attention, w)?);
             let f = norm(x.clone(), &name("ffn_norm"))?;
             let gate = narrow(silu(promote(linear(f.clone(), "gate", w, c.hidden)?)));
             let up = linear(f, "up", w, c.hidden)?;

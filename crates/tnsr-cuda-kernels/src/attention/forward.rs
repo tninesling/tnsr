@@ -7,7 +7,7 @@
 //! empty-row or nonfinite shortcut is taken. This must only execute as part of
 //! the separately qualified complete forward/backward pair.
 pub use super::common::SHARED_BYTES;
-use super::{ReadLayout, Shape, Transport, common::*};
+use super::{QkvLayout, ReadLayout, Shape, Transport, common::*};
 use crate::{
     tensor::{BinaryOp, ReduceOp},
     tile::*,
@@ -29,8 +29,14 @@ pub fn ir(shape: Shape, layout: ReadLayout) -> Result<TileIR> {
     ir_with_transport(shape, layout, Transport::Scalar)
 }
 
-pub fn ir_with_transport(shape: Shape, layout: ReadLayout, transport: Transport) -> Result<TileIR> {
-    shape.validate()?;
+pub fn ir_with_transport(
+    shape: Shape,
+    layout: impl Into<QkvLayout>,
+    transport: Transport,
+) -> Result<TileIR> {
+    let views = layout.into();
+    views.validate(shape)?;
+    let layout = views.query;
     let mut b = ScalarBuilder::default();
     let arena = arena(&mut b);
     let row = SharedLayout::row_major(TILE);
@@ -72,6 +78,7 @@ pub fn ir_with_transport(shape: Shape, layout: ReadLayout, transport: Transport)
             layout,
             Stage {
                 prefix: "initialize_query",
+                group_size: 1,
                 source: "query",
                 row_base: query_base.clone(),
                 dest: q,
@@ -111,8 +118,9 @@ pub fn ir_with_transport(shape: Shape, layout: ReadLayout, transport: Transport)
         stage_with_transport(
             b,
             shape,
-            layout,
+            views.key,
             Stage {
+                group_size: views.group_size,
                 prefix: "stage_key",
                 source: "key",
                 row_base: key_base.clone(),
@@ -201,8 +209,9 @@ pub fn ir_with_transport(shape: Shape, layout: ReadLayout, transport: Transport)
         stage_with_transport(
             b,
             shape,
-            layout,
+            views.value,
             Stage {
+                group_size: views.group_size,
                 prefix: "stage_value",
                 source: "value",
                 row_base: key_base.clone(),
@@ -239,13 +248,13 @@ pub fn ir_with_transport(shape: Shape, layout: ReadLayout, transport: Transport)
         Ok(())
     })?;
     Ok(TileIR {
-        kernel_name: transport.kernel_name(format!(
+        kernel_name: views.specialize(transport.kernel_name(format!(
             "training_attention_online_forward_q64_k64_{}",
             match layout {
                 ReadLayout::HeadMajor => "bhsd",
                 ReadLayout::SequenceMajor => "bshd",
             }
-        )),
+        ))),
         params: vec![
             param("query", DType::BF16, true),
             param("key", DType::BF16, true),

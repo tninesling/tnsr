@@ -211,7 +211,7 @@ impl MixedExecutor {
                 "policy={} target={target:?} precision={precision:?} region={probe:?} output=F32 reducer=left4-bf16rn-v1",
                 String::from_utf8_lossy(canonical_policy.codegen_tag()),
             );
-            if let Ok(proposed) =
+            if let Ok((proposed, _)) =
                 compile_partial(&self.stream, target, &probe, Some(ir), Some(&identity))
             {
                 let resources_fit = (|| -> Result<bool> {
@@ -269,8 +269,8 @@ impl MixedExecutor {
                 }
             }
         }
-        let function = match function {
-            Some(function) => function,
+        let (function, incumbent) = match function {
+            Some(function) => (function, 0),
             None => compile_partial(&self.stream, target, &region, None, None)?,
         };
         if selected && !rectangle_selected {
@@ -316,6 +316,19 @@ impl MixedExecutor {
             ],
             zero_before: None,
         });
+        if self.tuner.matmul
+            && self.split_k_bf16_tile_policy == crate::tile::SplitKBf16TilePolicy::Off
+        {
+            let bindings = [operands[0].binding, operands[1].binding, partial.binding];
+            self.tuner.gemm(
+                &self.stream,
+                &mut self.info,
+                &region,
+                &bindings,
+                self.kernels.last_mut().context("missing partial")?,
+                incumbent,
+            )?;
+        }
         let (_, output) = self.alloc(node, vec![m, n], DType::BF16)?;
         let len = m.checked_mul(n).context("split matmul output overflow")?;
         let mut ir = TileIRBuilder::new();
@@ -407,7 +420,7 @@ fn compile_partial(
     region: &MatMulRegion,
     replacement: Option<crate::tile::TileIR>,
     identity: Option<&str>,
-) -> Result<cudarc::driver::CudaFunction> {
+) -> Result<(cudarc::driver::CudaFunction, u128)> {
     let mut tiles = TileGraph::from_graph(&TensorGraph::<f32>::new());
     tiles.add_matmul_regions(std::slice::from_ref(region))?;
     if let Some(ir) = replacement {
@@ -455,6 +468,7 @@ fn compile_partial(
     } else {
         None
     };
+    let fingerprint = autotune::fingerprint(source.as_bytes());
     let module = stream.context().load_module(Ptx::from_src(source))?;
     let function = module.load_function(
         ptx.matmul_region_kernel_name(0)
@@ -468,5 +482,5 @@ fn compile_partial(
             serde_json::to_vec_pretty(&resources)?,
         )?;
     }
-    Ok(function)
+    Ok((function, fingerprint))
 }

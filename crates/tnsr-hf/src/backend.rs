@@ -200,6 +200,7 @@ mod tests {
                 layers: 28,
                 width: 3584,
                 hidden: 18944,
+                head_dim: None,
                 heads: 28,
                 layer_loop: None,
                 max_sequence: 131072,

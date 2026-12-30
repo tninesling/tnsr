@@ -53,7 +53,7 @@ pub(super) fn propose(
         "policy={} target={target:?} precision={precision:?} region={region:?} output=F32 reducer=left4-bf16rn-v1",
         String::from_utf8_lossy(crate::tile::SplitKBf16TilePolicy::Rectangle128x64.codegen_tag())
     );
-    let function = compile_partial(stream, target, &region, Some(ir), Some(&identity))?;
+    let (function, _) = compile_partial(stream, target, &region, Some(ir), Some(&identity))?;
     let resources = Resources {
         registers: function.num_regs()?,
         shared: function.shared_size_bytes()?,

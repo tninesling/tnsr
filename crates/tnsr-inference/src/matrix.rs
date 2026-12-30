@@ -222,7 +222,8 @@ impl Decoder {
         let AttentionPlan { kv_width, steps } = AttentionPlan::new(config, kv_heads, windows)?;
         let w = config.width;
         let hidden = config.hidden;
-        let qkv = w + 2 * kv_width;
+        let q = config.heads * config.head_width();
+        let qkv = q + 2 * kv_width;
         let embedding = matrices
             .remove("token.weight")
             .context("missing token.weight")?;
@@ -255,10 +256,11 @@ impl Decoder {
             layers.push(Layer {
                 attention_norm: vector(&format!("layer.{i}.attn_norm.weight"), w)?,
                 qkv: linear("qkv", [qkv, w])?,
+                latent: None,
                 qkv_bias: biases
                     .then(|| vector(&format!("layer.{i}.qkv.bias"), qkv))
                     .transpose()?,
-                out: linear("out", [w, w])?,
+                out: linear("out", [w, q])?,
                 ffn_norm: vector(&format!("layer.{i}.ffn_norm.weight"), w)?,
                 gate: linear("gate", [hidden, w])?,
                 up: linear("up", [hidden, w])?,
@@ -302,12 +304,18 @@ mod tests {
 
     #[test]
     fn tied_grouped_rows_match_dense_hybrid_loop_and_cache() -> Result<()> {
+        compare_grouped_rows(16)?;
+        compare_grouped_rows(32)
+    }
+
+    fn compare_grouped_rows(width: usize) -> Result<()> {
         use tnsr_nn::{LayerLoop, RotaryDecoder};
 
         let config = RotaryDecoderConfig {
             vocab: 37,
-            width: 16,
+            width,
             heads: 4,
+            head_dim: Some(4),
             hidden: 21,
             layers: 2,
             layer_loop: Some(LayerLoop {

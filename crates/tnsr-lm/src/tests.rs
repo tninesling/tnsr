@@ -32,6 +32,7 @@ fn legacy_archives_and_capacity() -> Result<()> {
             window: Some(512),
             global_every: Some(4),
             kv_heads: None,
+            ..Default::default()
         },
     };
     assert_eq!(hybrid.kv_elements(8192)? * 4, 114 << 20);
@@ -61,6 +62,7 @@ fn logical_depth_and_invalid_settings() -> Result<()> {
             window: Some(3),
             global_every: Some(2),
             kv_heads: Some(2),
+            ..Default::default()
         },
     };
     assert_eq!(cfg.windows()?, vec![Some(3), None, Some(3), None, Some(3)]);
@@ -128,6 +130,7 @@ fn band_includes_current_and_excludes_future() -> Result<()> {
             window: Some(3),
             global_every: Some(2),
             kv_heads: None,
+            ..Default::default()
         },
     };
     for (i, mask) in cfg.masks(6)?.into_iter().enumerate() {
@@ -162,6 +165,7 @@ fn checkpoint_gradients_match_for_grouped_looped_hybrid() -> Result<()> {
                 window: Some(3),
                 global_every: Some(2),
                 kv_heads: Some(2),
+                ..Default::default()
             },
         },
         17,
@@ -184,8 +188,13 @@ fn checkpoint_gradients_match_for_grouped_looped_hybrid() -> Result<()> {
         let gradients = original.get_gradients(&baseline);
         assert_eq!(gradients.len(), model.parameters().iter().count());
         assert!(gradients.values().flatten().all(|x| x.is_finite()));
-        let streaming = model.checkpoint_streaming_blocks(baseline.clone(), 2)?;
-        let full = model.checkpoint_blocks(baseline.clone(), 2)?;
+        let mut policy = ActivationPolicy {
+            checkpoint_blocks: std::num::NonZeroUsize::new(2),
+            ..Default::default()
+        };
+        let streaming = policy.apply(&model, baseline.clone(), true)?;
+        policy.replay_attention = true;
+        let full = policy.apply(&model, baseline.clone(), true)?;
         assert!(streaming.1.recomputed_nodes > stats.recomputed_nodes);
         assert!(full.1.recomputed_nodes > streaming.1.recomputed_nodes);
         // Every logical layer has a QK and a probability/value product.
@@ -218,6 +227,11 @@ fn checkpoint_gradients_match_for_grouped_looped_hybrid() -> Result<()> {
 
 #[test]
 fn block_boundaries_and_invalid_requests() -> Result<()> {
+    let bad_policy = ActivationPolicy {
+        replay_attention: true,
+        ..Default::default()
+    };
+    assert!(bad_policy.validate(3).is_err());
     let model = Decoder::new(tiny(), 17)?;
     let ids = IndexTensor::constant(vec![1, 2, 3], vec![1, 3])?;
     let mut graph = TensorGraph::new();
@@ -248,6 +262,7 @@ fn chunked_projection_preserves_tied_decoder_gradients() -> Result<()> {
                 window: Some(2),
                 global_every: None,
                 kv_heads: Some(2),
+                ..Default::default()
             },
         },
         42,
@@ -272,7 +287,11 @@ fn chunked_projection_preserves_tied_decoder_gradients() -> Result<()> {
             if chunked {
                 let (replayed, _) = model.checkpoint_blocks(graph.clone(), 1)?;
                 assert!(tnsr_nn::checkpoint_linear_logits(replayed).is_err());
-                graph = tnsr_nn::checkpoint_linear_logits(graph)?.0;
+                let policy = ActivationPolicy {
+                    checkpoint_blocks: std::num::NonZeroUsize::new(1),
+                    ..Default::default()
+                };
+                graph = policy.apply_with_logits(&model, graph, true)?.0;
                 assert!(model.checkpoint_ffn(graph.clone()).is_err());
             }
             let mut exec = SimpleExecutor::new();
@@ -304,4 +323,71 @@ fn chunked_projection_preserves_tied_decoder_gradients() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn combined_replay_releases_each_chunks_logits_before_the_next_projection() -> Result<()> {
+    let model = Decoder::new(tiny(), 42)?;
+    let chunks = [4, 4, 4, 3].map(|n| IndexTensor::constant(vec![1; n], vec![n]).unwrap());
+    let loss = model.chunked_weighted_loss(
+        IndexTensor::constant(vec![2; 15], vec![1, 15])?,
+        &chunks,
+        Tensor::constant(vec![1. / 15.; 15], vec![1, 15]),
+        ValueDType::BF16,
+    )?;
+    let mut graph = TensorGraph::new();
+    let out = graph.add_expr(&loss, false);
+    let graph = graph.with_gradients(out);
+    let mut reference = SimpleExecutor::new();
+    reference.execute(&graph, HashMap::new())?;
+    let block = ActivationPolicy {
+        checkpoint_blocks: std::num::NonZeroUsize::new(1),
+        ..Default::default()
+    };
+    for policy in [
+        ActivationPolicy::default(),
+        ActivationPolicy {
+            checkpoint_ffn: true,
+            ..Default::default()
+        },
+        block,
+        ActivationPolicy {
+            replay_attention: true,
+            ..block
+        },
+    ] {
+        let (g, stats) = policy.apply_with_logits(&model, graph.clone(), true)?;
+        let expected_logits = chunks.len() * 2; // matmul and cast
+        let (_, baseline) = policy.apply(&model, graph.clone(), true)?;
+        assert_eq!(
+            stats.recomputed_nodes,
+            baseline.recomputed_nodes + expected_logits
+        );
+        let order = g.toposort();
+        let live = tnsr_core::graph::liveness::analyze(&g, &order);
+        let mut previous_end = None;
+        let mut count = 0;
+        for (pos, &node) in order.iter().enumerate() {
+            if matches!(
+                g[node],
+                TensorGraphNode::IndexedCrossEntropy { .. }
+                    | TensorGraphNode::IndexedCrossEntropyBackward { .. }
+            ) {
+                let logits = g.inputs(node)[0];
+                let projection = g.inputs(logits)[0];
+                let start = order.iter().position(|&n| n == projection).unwrap();
+                assert!(previous_end.is_none_or(|end| end < start));
+                assert_eq!(live.last_use(logits), Some(pos));
+                previous_end = Some(pos);
+                count += 1;
+            }
+        }
+        assert_eq!(count, 2 * chunks.len());
+        let mut exec = SimpleExecutor::new();
+        exec.execute(&g, HashMap::new())?;
+        assert_eq!(reference.get_value(out), exec.get_value(out));
+        assert_eq!(reference.get_gradients(&graph), exec.get_gradients(&g));
+    }
+    Ok(())
+}
+
+mod latent;
 mod qat;

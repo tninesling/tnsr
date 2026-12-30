@@ -349,21 +349,25 @@ usage and latency for the full forward and backward pair.
 [MatMulSearch::discover](../crates/tnsr-compiler/src/matmul.rs) takes a planned
 matrix region, explicit target limits and a scoring function. Each result
 contains a standalone region-zero kernel and its features. Compile the
-candidates separately. Neither search nor its ranking runs during training
-or inference.
+candidates separately. The opt-in training tuner uses the same enumeration
+and selects by measurement. This offline ranking only orders the sweep.
 
 1. [Enumerate schedules](../crates/tnsr-tile/src/tile/matmul_search.rs) for
    the existing arithmetic plan. Ordinary full-tile accumulator exchange
    supports contiguous, padded and swizzled shared layouts. Each input must
    independently prove its physical copy groups for asynchronous staging.
    The search keeps existing split-K and broadcast maps.
-2. Try BF16 block tiles of 32×32×32, 32×32×64 and 64×64×32, including
-   eight computing warps where supported. Output tails are predicated.
-   Changing the K tile must preserve the number and order of 16-wide
-   instructions, including padding. Scalar F32 can also try register tiling.
-   Other arithmetic plans keep their original geometry.
+2. Try square BF16 output tiles of 32×32×32, 32×32×64 and 64×64×32
+   (M×N×K). Also try eight-warp rectangles of 32×64×64, 64×32×64,
+   64×128×32 and 128×64×32. The smaller rectangles use one accumulator
+   fragment per warp and the larger ones use four. Each stage needs 12 KiB
+   of operand storage before padding. The search preserves the original
+   shared-memory reuse policy and predicates output tails. Changing the K
+   tile must preserve the number and order of 16-wide instructions,
+   including padding. Scalar F32 can also try register tiling. Other
+   arithmetic plans keep their original geometry.
 3. Keep distinct schedules that fit the existing conservative two-block
-   budget. This leaves at most 30 candidates per region. Lower and validate
+   budget. This leaves at most 54 candidates per region. Lower and validate
    each one, then score once. Lower scores come first. Ties preserve
    enumeration order with the incumbent first when admitted.
 
@@ -383,17 +387,23 @@ cargo test --locked -p tnsr-cuda --features cuda,decoder-test-support --lib -- \
   gemm_discovery_sweep --nocapture --test-threads=1 | sed -n 's/^.*GEMM,//p' > gemm-search.csv
 ```
 
-The eight projection cases yielded 162 schedules, including 75 using
-asynchronous copies. All six tile, warp, padding and staging combinations
-selected in the [earlier sweep](benchmarks/training-parity/bf16-gemm-idle-acceptance.json)
-were present. That sweep stored F32 outputs and varied index sharing.
-The host sweep keeps BF16 outputs and the compiler's index policy.
+The eight projection cases now produce 300 schedules, including 117 using
+asynchronous copies. Host preflight retained all 162 schedules from the
+[first device sweeps](benchmarks/training-parity/schedule-qualification.md)
+and added 138 rectangular schedules. The new schedules still need device
+qualification. Compare schedules by their fields across plans as ranks change.
 
-Sorting by global bytes, shared traffic and then live words placed the
-previous weight-gradient choices 11th of 18 in all three cases. A top-five
-cut would miss them. For the first device pass, measure the full set with
-matched output precision, validate results and collect timing, register
-and spill data before deciding how to prune.
+For example, the lowest estimated global traffic for QKV forward drops
+from 54 MiB to 42 MiB with a rectangular tile. Larger tiles can reuse more
+of each loaded operand. The estimate excludes cache behavior and occupancy.
+Use measured times to judge throughput.
+
+The host sweep keeps BF16 outputs and the compiler's index policy. All six
+tile, warp, padding and staging combinations selected in the
+[earlier F32-output sweep](benchmarks/training-parity/bf16-gemm-idle-acceptance.json)
+are present. Sorting by global bytes, shared traffic and then live words
+places those weight-gradient choices 29th of 36 in all three cases. A
+top-five cut would miss them.
 
 ### Benchmarking the discovered GEMMs
 
@@ -429,7 +439,7 @@ time in the same round as its incumbent.
 raw per-launch microseconds, medians, percentiles, median paired speedups,
 static estimates, compiled register counts, local and shared bytes,
 occupancy limits and rejection reasons. Local bytes alone cannot establish
-spill counts. The worker returns an error unless all 162 pass. Inspect
+spill counts. The worker returns an error unless every trial passes. Inspect
 the individual PTX files and `results/summary.csv` before considering a
 dispatch change. To summarize a partial report, run the following command.
 
@@ -468,3 +478,83 @@ one device are a pilot for this procedure. Collect more shapes and
 hardware profiles before enabling a learned dispatch policy.
 
 See the [SM 8.9 qualification results](benchmarks/training-parity/schedule-qualification.md) for the first two device sweeps.
+
+## Measuring schedules during mixed executor construction
+
+`MixedOptions::autotune_matmuls` and `MixedOptions::autotune_softmax` are
+independent switches, both off by default. The transformer training benchmark
+accepts `--autotune-matmuls` and `--autotune-softmax`. Turn on the existing
+attention softmax forward and backward fusions for the latter. Construct
+the executor on an idle GPU. Other workloads can distort the rankings.
+
+The [selector](../crates/tnsr-cuda/src/ptx/mixed/autotune.rs) starts with the
+compiled kernel, its physical inputs and its output precision. For eligible
+single-kernel rank-two BF16 programs it enumerates schedules using the
+rebased operand maps and fused epilogue. For ordinary four-way split-K it
+keeps the chosen packing, the FP32 partials and the original final reduction.
+Explicit NT128 and NN128x64 replacements keep priority. A softmax trial
+preserves the original logical tree and storage types. LayerNorm stays on
+the existing schedule.
+
+Each candidate must compile, fit one resident block without local memory
+and match every output byte on two synthetic inputs. The trials use
+temporary buffers with the same storage extents as the original. A 128 MiB
+device scratch limit applies per search. Unsupported sizes and unavailable
+scratch leave the original kernel in place. CUDA execution errors propagate.
+
+The [timing helper](../crates/tnsr-cuda/src/ptx/timing.rs) measures paired
+CUDA graph replays with rotating and reversing order. The tuner warms each
+graph three times and measures ten rounds of eight launches. Selection
+requires a median speedup of at least 1.05× and wins in at least eight rounds.
+The original kernel wins by default. Only the function and launch geometry
+change. Input pointers, output allocations and replay lifetimes stay intact.
+
+### Reusing measured schedules
+
+Each executor build shares identical selections in memory. This cache holds
+CUDA functions only during construction. To reuse decisions between builds,
+set `TNSR_AUTOTUNE_CACHE_DIR` to a writable directory and enable a tuning
+option. The Rust agent accepts `--autotune-matmuls` for BF16. Its streaming
+attention has no standalone softmax. Native FP8 products have a separate
+implementation and do not enter this search.
+
+The [disk cache](../crates/tnsr-cuda/src/ptx/mixed/autotune/cache.rs) stores
+a 16-byte decision per workload, including the decision to retain the original.
+Its key covers the device UUID, CUDA driver API version, target, policy
+version, launch dimensions, buffer types and extents, original PTX, and
+the ordered alternatives with their PTX. Matrix keys also include the
+region, original schedule, operand layouts and epilogue. Row keys include
+the row count. The key excludes allocation addresses.
+
+A hit still generates PTX on the host. A winning alternative is compiled
+locally and rechecked for resource limits and exact output on both feeds.
+This skips timing and compilation of the other candidates. A decision to
+retain the original skips all trials. Invalid tokens and failed candidate
+checks lead back to normal selection. Atomic writes publish only completed
+measurements. Clear old entries by choosing a fresh directory. The cache
+has no automatic eviction.
+
+Inspect `MixedInfo.autotune_reports` for `disk=hit`, `disk=miss`, or
+`disk=unavailable`. An incomplete comparison can produce `write=skipped`
+and an unwritable path can produce `write=failed`. The separate
+`autotune_cache_hits` counter counts in-memory reuse within a build.
+`autotune_replacements` counts installed alternatives. Other policy counters
+describe the original plan. The [agent comparison](agent-schedule-study.md)
+repeats tuned execution in a new process when a cache directory is set.
+
+To compare both options against the normal executor with exclusive GPU access,
+run the [decoder replay checks](../crates/tnsr-cuda/src/ptx/mixed/autotune/tests.rs).
+
+```sh
+cargo test --release --locked -p tnsr-cuda --features cuda,decoder-test-support --lib -- \
+  --ignored --test-threads=1 --nocapture autotune_decoder_
+```
+
+The synthetic decoder uses two layers, width 256, four heads, hidden width
+683, a vocabulary of 4,096 and eight sequences of length 512. Every update
+uses a permutation of the token rows to avoid atomic embedding collisions.
+Each comparison alternates which executor runs first. It checks gradient
+norms, clipping scales and timesteps on every update and reads back loss,
+gradients, parameters and both Adam moments after the first and last
+updates. `STEP_MS` contains the baseline and tuned step times after four
+warmups, excluding executor setup and validation readbacks.

@@ -2225,14 +2225,17 @@ dependencies = [
  "petgraph",
  "serde",
  "serde_json",
+ "tempfile",
  "tnsr-compiler",
  "tnsr-core",
  "tnsr-cuda-kernels",
  "tnsr-io",
+ "tnsr-lm",
  "tnsr-nn",
  "tnsr-ptx",
  "tnsr-tile",
  "tnsr-training",
+ "xxhash-rust",
 ]
 
 [[package]]
@@ -2993,6 +2996,12 @@ name = "writeable"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9edde0db4769d2dc68579893f2306b26c6ecfbe0ef499b013d731b7b9247e0b9"
+
+[[package]]
+name = "xxhash-rust"
+version = "0.8.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "40de123dbb523ebcc00d61ec01840ad192578afc378d859f3429caa38308fad5"
 
 [[package]]
 name = "yoke"

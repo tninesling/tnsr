@@ -297,6 +297,33 @@ fn lower_mixed_pair_has_internal_bf16_rounds_and_no_cross_lane_barriers() {
     assert!(f.params.iter().all(|p| p.dtype == DType::BF16));
     assert!(b.params.iter().all(|p| p.dtype == DType::BF16));
     for ir in [f, b] {
+        // The allocator can hand a dying input to either output. Freeze the
+        // contract that makes this legal for the emitted pointwise program.
+        use crate::tile::ScalarMemory;
+        let mut lane = None;
+        let mut stores = 0;
+        for stmt in &ir.body.stmts {
+            match stmt {
+                Stmt::LoadScalar {
+                    source: ScalarMemory::Global(_),
+                    index,
+                    ..
+                } => {
+                    assert_eq!(stores, 0);
+                    assert_eq!(*lane.get_or_insert(index), index);
+                }
+                Stmt::StoreScalar {
+                    target: ScalarMemory::Global(_),
+                    index,
+                    ..
+                } => {
+                    assert_eq!(lane, Some(index));
+                    stores += 1;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(stores, ir.params.iter().filter(|p| !p.is_input).count());
         assert!(!ir.body.stmts.iter().any(|s| matches!(s, Stmt::Barrier)));
         let mut tiles = TileGraph::from_graph(&TensorGraph::<f32>::new());
         tiles.region_kernels = vec![crate::tile::graph::TileRegionKernel { region_id: 0, ir }];
@@ -688,6 +715,30 @@ fn swiglu_pair_gpu_raw_bf16_boundaries_nonfinites_and_tails() {
                     a.to_bits(),
                     b.to_bits()
                 );
+            }
+        }
+        // Exercise actual aliased launches even when the resident planner
+        // happens to prefer another free slot on this small shape. Compare
+        // each against the identical kernel with separate output storage.
+        let e = &executors[1];
+        for (phase, inputs, nodes) in [
+            ("backward", 3, &[r.gate_gradient, r.up_gradient][..]),
+            ("forward", 2, &[r.hidden][..]),
+        ] {
+            let mut kernel = e
+                .kernels
+                .iter()
+                .find(|k| k.label.starts_with(&format!("SwiGLU pair {phase} ")))
+                .unwrap()
+                .clone();
+            kernel.run(&e.stream).unwrap();
+            for j in 0..nodes.len() {
+                kernel.pointers[inputs + j] = kernel.pointers[(revision + j) % inputs];
+            }
+            kernel.run(&e.stream).unwrap();
+            for (j, &node) in nodes.iter().enumerate() {
+                let root = r.storage_roots[(revision + j) % inputs];
+                same_slice(&e.read(node).unwrap(), &e.read(root).unwrap());
             }
         }
     }

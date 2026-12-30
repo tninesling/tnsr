@@ -15,7 +15,7 @@ fn eval(expr: &Expr, block: i64) -> i64 {
 
 #[test]
 fn window_tile_pruning_is_complete_and_symmetric() -> Result<()> {
-    for s in [64, 128, 192, 320, 1024, 8192] {
+    for s in [64, 128, 192, 320, 1024, 8192, 12_288, 16_384] {
         for window in [1, 2, 31, 63, 64, 65, 66, 128, 192, 512, s - 1, s] {
             if window > s {
                 continue;

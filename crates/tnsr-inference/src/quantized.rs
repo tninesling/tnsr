@@ -25,6 +25,10 @@ fn bind<'a>(
 ) -> Result<Weights<'a>> {
     config.parameter_count_with_kv_heads(kv_heads)?;
     ensure!(
+        config.heads * config.head_width() == config.width,
+        "packed CUDA decoding requires full-width attention"
+    );
+    ensure!(
         config.layer_loop.is_none() && (1..=1024).contains(&config.layers),
         "packed CUDA does not support repeated layers or depth above 1024"
     );

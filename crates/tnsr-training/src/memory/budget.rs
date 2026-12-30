@@ -5,7 +5,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{collections::HashMap, sync::Arc};
 use tnsr_core::{
-    graph::{TensorGraph, TensorGraphNode, WithGrad, liveness},
+    graph::{NodeIndex, TensorGraph, TensorGraphNode, WithGrad, liveness},
     tensor::{Parameter, ValueDType},
 };
 
@@ -14,6 +14,23 @@ use tnsr_core::{
 /// materialized, including intermediates a streaming kernel may eliminate.
 /// This estimate excludes allocator slack and backend-specific workspaces.
 pub fn logical_peak_bytes<G>(graph: &TensorGraph<f32, G>) -> Result<usize> {
+    scheduled_peak_bytes(graph, |_, allocation| allocation)
+}
+
+/// One tensor's logical storage, inclusive of both topological positions.
+#[derive(Debug, Clone, Copy)]
+pub struct LiveTensor {
+    pub first: usize,
+    pub last: usize,
+    pub bytes: usize,
+}
+
+/// Apply a backend's proven lifetime changes before taking the high-water mark.
+/// Use zero bytes for elided nodes. The default lifetime pins all graph sinks.
+pub fn scheduled_peak_bytes<G>(
+    graph: &TensorGraph<f32, G>,
+    adjust: impl Fn(NodeIndex, LiveTensor) -> LiveTensor,
+) -> Result<usize> {
     let order = graph.toposort();
     let live = liveness::analyze(graph, &order);
     let dtypes = value_dtypes(graph);
@@ -29,17 +46,35 @@ pub fn logical_peak_bytes<G>(graph: &TensorGraph<f32, G>) -> Result<usize> {
             n.checked_mul(d).context("graph tensor size overflow")
         })
     };
+    let mut events = vec![(0usize, 0usize); order.len()];
+    for (first, &node) in order.iter().enumerate() {
+        let last = if live.is_pinned(node) {
+            order.len() - 1
+        } else {
+            live.last_use(node).context("missing graph lifetime")?
+        };
+        let a = adjust(
+            node,
+            LiveTensor {
+                first,
+                last,
+                bytes: bytes(node)?,
+            },
+        );
+        ensure!(
+            a.first <= a.last && a.last < events.len(),
+            "invalid scheduled lifetime"
+        );
+        events[a.first].0 = sum(&[events[a.first].0, a.bytes])?;
+        events[a.last].1 = sum(&[events[a.last].1, a.bytes])?;
+    }
     let (mut peak, mut current) = (0, 0usize);
-    for (position, &node) in order.iter().enumerate() {
-        current = current
-            .checked_add(bytes(node)?)
-            .context("graph peak overflow")?;
+    for (allocated, freed) in events {
+        current = sum(&[current, allocated])?;
         peak = peak.max(current);
-        for &dead in live.free_after(position) {
-            current = current
-                .checked_sub(bytes(dead)?)
-                .context("invalid graph liveness")?;
-        }
+        current = current
+            .checked_sub(freed)
+            .context("invalid graph liveness")?;
     }
     Ok(peak)
 }

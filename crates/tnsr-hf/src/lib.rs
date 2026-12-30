@@ -67,6 +67,7 @@ fn parse_config(value: &Value) -> Result<(ModelSpec, u32)> {
         layers: c.num_hidden_layers,
         layer_loop: None,
         width: c.hidden_size,
+        head_dim: None,
         heads: c.num_attention_heads,
         hidden: c.intermediate_size,
         max_sequence: c.max_position_embeddings,

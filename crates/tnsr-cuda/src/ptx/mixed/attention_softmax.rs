@@ -289,8 +289,9 @@ fn recognize_one<G>(
         return None;
     }
     let columns = shape[2];
-    if streaming && (!columns.is_multiple_of(64) || columns > 8192) {
-        return None;
+    if streaming {
+        // Share tile alignment and global index limits with the actual kernels.
+        tnsr_cuda_kernels::attention::Shape::tiled(shape[0], shape[1], columns).ok()?;
     }
     let sum = broadcast(g, denominator)?;
     if !matches!(
@@ -421,12 +422,19 @@ fn recognize_one<G>(
         }
         if n != output
             && n != narrowed
+            && !(streaming && mask_members.contains(&n))
             && g.graph
                 .neighbors_directed(n, Direction::Outgoing)
                 .any(|consumer| !members.contains(&consumer))
         {
             return None;
         }
+    }
+    // A verified mask broadcast can be shared by the original and its
+    // checkpoint copy. Streaming checks for surviving readers across all
+    // regions before suppressing the shared mask and its views.
+    if streaming {
+        members.retain(|n| !mask_members.contains(n));
     }
     let program = RowProgram::extract(
         g,
@@ -548,6 +556,24 @@ impl MixedExecutor {
             ],
             zero_before: None,
         });
+        if self.tuner.softmax {
+            with_kernel(&region.program, |k| {
+                self.tuner.row(
+                    &self.stream,
+                    &mut self.info,
+                    k,
+                    &[DType::F32, DType::BF16],
+                    &[
+                        qk.binding,
+                        mask.binding,
+                        probability.binding,
+                        narrowed.binding,
+                    ],
+                    self.kernels.last_mut().context("missing softmax")?,
+                    graph.to_ptx(),
+                )
+            })?;
+        }
         self.values.insert(region.output, probability);
         self.values.insert(region.narrowed, narrowed);
         self.info.attention_softmax_regions += 1;

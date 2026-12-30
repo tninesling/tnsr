@@ -56,10 +56,16 @@ fn window_plan_requires_exact_symbolic_band_and_suppresses_squares() -> Result<(
 #[test]
 fn window_kernels_produce_ptx_without_device() -> Result<()> {
     let layout = ReadLayout::HeadMajor;
-    for window in [1, 67, 512] {
+    for (s, window) in [
+        (1024, 1),
+        (1024, 67),
+        (1024, 512),
+        (12_288, 512),
+        (16_384, 16_384),
+    ] {
         let shape = Shape {
             window,
-            ..Shape::tiled(1, 8, 1024)?
+            ..Shape::tiled(1, 16, s)?
         };
         for ir in [
             forward::ir(shape, layout)?,

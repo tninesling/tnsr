@@ -1,6 +1,8 @@
 //! Pure physical-slot planning, shared by final and prefix compaction.
 mod budget;
-pub use budget::{MemoryBudget, TrainingFootprint, logical_peak_bytes};
+pub use budget::{
+    LiveTensor, MemoryBudget, TrainingFootprint, logical_peak_bytes, scheduled_peak_bytes,
+};
 mod profile;
 use anyhow::{Result, ensure};
 pub use profile::ReuseProfile;
@@ -74,7 +76,19 @@ pub fn plan_slots_profiled(
     for index in order {
         let a = &allocations[index];
         let (first, last) = ranges[index];
-        // Same-kernel inputs and outputs overlap. The physical lifetime is
+        // A future alias monopolizes its whole slot across prefix passes.
+        // Keep it in its power-of-two size class (group tiny values up to
+        // 256 B). This leaves large activation slots free for subsequent
+        // layers. Once both lifetimes are known, compact without a size cap.
+        let max_elements = if a.future_live {
+            a.elements
+                .checked_next_power_of_two()
+                .unwrap_or(usize::MAX)
+                .max(256 / a.dtype.size_bytes())
+        } else {
+            usize::MAX
+        };
+        // Same-step inputs and outputs overlap. The physical lifetime is
         // convex across prior aliases; this may forgo reuse but cannot shorten it.
         let available = if a.pinned {
             None
@@ -87,6 +101,7 @@ pub fn plan_slots_profiled(
                         && s.last < first
                         && s.allocation.dtype == a.dtype
                         && s.allocation.elements >= a.elements
+                        && s.allocation.elements <= max_elements
                 })
                 .min_by_key(|(_, s)| s.allocation.elements)
                 .map(|(i, _)| i)
@@ -110,6 +125,62 @@ pub fn plan_slots_profiled(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn future_reuse_obeys_size_class_edges() -> Result<()> {
+        for (requested, capacity, expected_slots) in [
+            (1, 64, 1), // Tiny allocations share the first 256 B.
+            (1, 65, 2),
+            (1_024, 1_024, 1),
+            (1_024, 1_025, 2),
+            (1_025, 2_048, 1),
+            (1_025, 2_049, 2),
+        ] {
+            let a = [
+                allocation(1, capacity, DType::F32, false, false),
+                allocation(2, requested, DType::F32, false, true),
+            ];
+            let (slots, _) = plan_slots(&a, [(0, 1), (1, 2)], 2)?;
+            assert_eq!(slots.len(), expected_slots);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn small_future_values_do_not_monopolize_large_activation_slots() -> Result<()> {
+        // Each layer leaves a cast weight alive for backward, but only needs
+        // the large scratch buffer for its own forward. Simulate repeated
+        // prefix compactions with the remapped uses from all prior layers.
+        let mut buffers = Vec::new();
+        let mut uses = Vec::new();
+        for layer in 0..18_usize {
+            let tmp = u64::try_from(2 * layer)?;
+            let weight = tmp + 1;
+            buffers.push(allocation(tmp, 16_384 * 3_072, DType::BF16, false, false));
+            buffers.push(allocation(weight, 1_024 * 3_072, DType::BF16, false, true));
+            uses.extend([(2 * layer, tmp), (2 * layer + 1, weight)]);
+            let (slots, remap) = plan_slots(&buffers, uses.iter().copied(), 2 * layer + 2)?;
+            for (_, pointer) in &mut uses {
+                *pointer = remap[pointer];
+            }
+            buffers = slots.iter().map(|s| buffers[s.original]).collect();
+            assert_eq!(remap[&tmp], 0);
+            assert_eq!(remap[&weight], weight);
+            assert_eq!(buffers.len(), layer + 2);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dead_values_can_still_use_oversized_buffers() -> Result<()> {
+        let a = [
+            allocation(1, 1 << 20, DType::F32, false, false),
+            allocation(2, 1, DType::F32, false, false),
+        ];
+        let (slots, map) = plan_slots(&a, [(0, 1), (1, 2)], 2)?;
+        assert_eq!(slots.len(), 1);
+        assert_eq!(map[&2], 1);
+        Ok(())
+    }
     fn allocation(
         pointer: u64,
         len: usize,

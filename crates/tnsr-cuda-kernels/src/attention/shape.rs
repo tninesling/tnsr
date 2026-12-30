@@ -32,6 +32,9 @@ impl Shape {
         shape.validate()?;
         Ok(shape)
     }
+    // The logical score count can reach 2^32 at B=1, H=16, S=16384.
+    // Only the BF16 [B,H,S,D] tensors and smaller per-row statistics
+    // are addressed in global memory. Score tiles stay in shared memory.
     pub fn validate(self) -> Result<()> {
         let bh = self
             .batch
@@ -39,12 +42,12 @@ impl Shape {
             .context("attention BH overflow")?;
         ensure!(
             (1..=65535).contains(&bh)
-                && (64..=8192).contains(&self.sequence)
+                && (64..=16_384).contains(&self.sequence)
                 && self.sequence.is_multiple_of(HEAD_WIDTH)
                 && (1..=self.sequence).contains(&self.window)
                 && bh
                     .checked_mul(self.sequence)
-                    .and_then(|rows| rows.checked_mul(HEAD_WIDTH * 2))
+                    .and_then(|rows| rows.checked_mul(HEAD_WIDTH * size_of::<u16>()))
                     .is_some_and(|bytes| i32::try_from(bytes).is_ok()),
             "unsupported tiled attention shape {self:?}"
         );
@@ -77,4 +80,19 @@ impl Transport {
             Self::Async16 => format!("{scalar_name}_Async16"),
         }
     }
+}
+
+#[test]
+fn tiled_attention_bounds_physical_offsets_at_16k() -> Result<()> {
+    for s in [12_288, 16_384] {
+        let shape = Shape::tiled(1, 16, s)?;
+        assert_eq!(shape.elements(), 16 * s * HEAD_WIDTH);
+    }
+    // At S=16K, 1024 batch-heads would require 2^31 bytes per BF16 operand.
+    Shape::tiled(1, 1023, 16_384)?;
+    assert!(Shape::tiled(1, 1024, 16_384).is_err());
+    assert!(Shape::tiled(usize::MAX, 2, 16_384).is_err());
+    assert!(Shape::tiled(1, 16, 16_383).is_err());
+    assert!(Shape::tiled(1, 16, 16_384 + 64).is_err());
+    Ok(())
 }

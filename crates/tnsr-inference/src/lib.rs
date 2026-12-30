@@ -20,6 +20,7 @@
 //! }
 //! ```
 mod cache;
+mod latent;
 mod linear;
 mod matrix;
 pub mod scheduler;
@@ -31,12 +32,13 @@ use matrix::{Embedding, Projection};
 pub use session::{GptSession, TokenSession};
 use std::sync::Arc;
 use tnsr_core::parameters::NamedParameters;
-use tnsr_nn::{RotaryDecoder, RotaryDecoderConfig};
+use tnsr_nn::{KvProjection, RotaryDecoder, RotaryDecoderConfig};
 
 struct Layer {
     attention_norm: Vec<f32>,
     qkv: Projection,
     qkv_bias: Option<Vec<f32>>,
+    latent: Option<latent::Latent>,
     out: Projection,
     ffn_norm: Vec<f32>,
     gate: Projection,
@@ -76,7 +78,7 @@ fn norm(x: &[f32], scale: &[f32], epsilon: f32) -> Vec<f32> {
 }
 
 fn rotation_table(config: RotaryDecoderConfig, capacity: usize) -> Result<Vec<(f32, f32)>> {
-    let half = config.width / config.heads / 2;
+    let half = config.head_width() / 2;
     let mut rotations = Vec::new();
     rotations.try_reserve_exact(capacity.checked_mul(half).context("RoPE size overflow")?)?;
     for pos in 0..capacity {
@@ -108,7 +110,16 @@ impl Layer {
                 }
             }
         }
-        let context = cache.attention(&mut qkv, c.width, c.heads, rotations, position);
+        let context = match &self.latent {
+            Some(mla) => mla.attention(cache, &mut qkv, c, rotations, position),
+            None => cache.attention(
+                &mut qkv,
+                c.heads * c.head_width(),
+                c.heads,
+                rotations,
+                position,
+            ),
+        };
         for (v, y) in x.iter_mut().zip(self.out.project(&context)?) {
             *v += y;
         }
@@ -145,19 +156,36 @@ impl AttentionPlan {
         kv_heads: usize,
         windows: &[Option<usize>],
     ) -> Result<Self> {
-        config.parameter_count_with_kv_heads(kv_heads)?;
+        Self::projected(config, KvProjection::Grouped(kv_heads), windows)
+    }
+
+    fn projected(
+        config: RotaryDecoderConfig,
+        projection: KvProjection,
+        windows: &[Option<usize>],
+    ) -> Result<Self> {
+        config.projection_parameter_count(projection)?;
         ensure!(
             windows.len() == config.effective_layers()? && !windows.contains(&Some(0)),
             "expected one nonzero window or None per logical layer"
         );
-        let kv_width = (config.width / config.heads) * kv_heads;
+        let (kv_width, value_width) = match projection {
+            KvProjection::Grouped(kv) => (config.head_width() * kv, config.head_width() * kv),
+            KvProjection::Latent(rank) => (config.head_width() / 2, rank),
+        };
         let mut steps = Vec::new();
         steps.try_reserve_exact(windows.len())?;
         for (index, &window) in config.layer_order()?.into_iter().zip(windows) {
             let limit = window
                 .unwrap_or(config.max_sequence)
                 .min(config.max_sequence);
-            steps.push((index, KvCache::new(kv_width, limit)));
+            steps.push((
+                index,
+                KvCache {
+                    value_width,
+                    ..KvCache::new(kv_width, limit)
+                },
+            ));
         }
         Ok(Self { kv_width, steps })
     }
@@ -173,13 +201,19 @@ impl Decoder {
     /// globally, Some(n) includes the current token and n-1 recent positions.
     /// A local window changes attention semantics, never the RoPE position.
     pub fn with_windows(model: &RotaryDecoder, windows: &[Option<usize>]) -> Result<Self> {
-        let config = model.config();
-        Self::from_grouped_parameters(config, model.parameters(), model.kv_heads(), windows)
+        Self::pack(
+            model.config(),
+            model.parameters(),
+            model.projection(),
+            windows,
+            None,
+            None,
+        )
     }
 
     /// Pack a grouped-query decoder without expanding K/V weights or states.
     /// Q has config.heads heads; K and V each have kv_heads heads. Each packed
-    /// projection has shape [width + 2 * kv_heads * head_dim, width] with
+    /// projection has shape [(heads + 2 * kv_heads) * head_dim, width] with
     /// Q, K and V in that order. Contiguous query groups share a KV head.
     pub fn from_grouped_parameters(
         config: RotaryDecoderConfig,
@@ -200,18 +234,42 @@ impl Decoder {
         output: Option<&[f32]>,
         biases: Option<&[Vec<f32>]>,
     ) -> Result<Self> {
-        let AttentionPlan { kv_width, steps } = AttentionPlan::new(config, kv_heads, windows)?;
+        Self::pack(
+            config,
+            params,
+            KvProjection::Grouped(kv_heads),
+            windows,
+            output,
+            biases,
+        )
+    }
+
+    fn pack(
+        config: RotaryDecoderConfig,
+        params: &NamedParameters,
+        projection: KvProjection,
+        windows: &[Option<usize>],
+        output: Option<&[f32]>,
+        biases: Option<&[Vec<f32>]>,
+    ) -> Result<Self> {
+        let AttentionPlan { kv_width, steps } =
+            AttentionPlan::projected(config, projection, windows)?;
+        let per_layer = match projection {
+            KvProjection::Latent(_) => 9,
+            KvProjection::Grouped(_) => 7,
+        };
         ensure!(
-            params.iter().count() == 2 + 7 * config.layers,
+            params.iter().count() == 2 + per_layer * config.layers,
             "unexpected decoder parameters"
         );
         let w = config.width;
+        let q = config.heads * config.head_width();
         if let Some(biases) = biases {
             ensure!(
                 biases.len() == config.layers
                     && biases
                         .iter()
-                        .all(|b| b.len() == w + 2 * kv_width && b.iter().all(|x| x.is_finite())),
+                        .all(|b| b.len() == q + 2 * kv_width && b.iter().all(|x| x.is_finite())),
                 "invalid QKV projection biases"
             );
         }
@@ -235,18 +293,33 @@ impl Decoder {
             let linear = |part: &str, rows: usize, cols: usize| -> Result<Projection> {
                 Ok(Projection::new(&get(part, &[rows, cols])?, cols))
             };
+            let (qkv, latent) = match projection {
+                KvProjection::Grouped(_) => (linear("qkv", q + 2 * kv_width, w)?, None),
+                KvProjection::Latent(rank) => (
+                    linear("mla_down", q + kv_width + rank, w)?,
+                    Some(latent::Latent {
+                        norm: get("mla_norm", &[rank])?,
+                        up: get("mla_up", &[q + q / 2, rank])?,
+                    }),
+                ),
+            };
             layers.push(Layer {
                 attention_norm: get("attn_norm", &[w])?,
-                qkv: linear("qkv", w + 2 * kv_width, w)?,
+                qkv,
+                latent,
                 qkv_bias: biases.map(|b| b[i].clone()),
-                out: linear("out", w, w)?,
+                out: linear("out", w, q)?,
                 ffn_norm: get("ffn_norm", &[w])?,
                 gate: linear("gate", hidden, w)?,
                 up: linear("up", hidden, w)?,
                 down: linear("down", w, hidden)?,
             });
         }
-        let rotations = rotation_table(config, config.max_sequence)?;
+        let mut rotary = config;
+        if matches!(projection, KvProjection::Latent(_)) {
+            rotary.head_dim = Some(config.head_width() / 2);
+        }
+        let rotations = rotation_table(rotary, config.max_sequence)?;
         let weights = PackedModel {
             embeddings: Embedding::Dense(embeddings),
             output,
@@ -279,7 +352,15 @@ impl Decoder {
         let steps = self
             .steps
             .iter()
-            .map(|(i, c)| (*i, KvCache::new(c.width, c.limit)))
+            .map(|(i, c)| {
+                (
+                    *i,
+                    KvCache {
+                        value_width: c.value_width,
+                        ..KvCache::new(c.width, c.limit)
+                    },
+                )
+            })
             .collect();
         Self::empty(self.config, Arc::clone(&self.weights), steps)
     }
@@ -347,7 +428,9 @@ impl Decoder {
         for (_, cache) in &mut self.steps {
             let len = shared.min(cache.limit) * cache.width;
             cache.keys.truncate(len);
-            cache.values.truncate(len);
+            cache
+                .values
+                .truncate(shared.min(cache.limit) * cache.value_width);
         }
         if shared == tokens.len() {
             return Ok(self.prompt_logits.clone());

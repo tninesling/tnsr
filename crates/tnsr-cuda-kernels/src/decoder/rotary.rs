@@ -43,7 +43,9 @@ fn kernel(name: &str, inputs: &[&str], outputs: &[&str], b: ScalarBuilder) -> Ti
     }
 }
 
+/// Shape of the projected queries and their KV cache.
 pub struct RotaryStep {
+    /// Query heads times features per head.
     pub width: usize,
     pub heads: usize,
     pub kv_heads: usize,
@@ -66,9 +68,35 @@ impl RotaryStep {
         Ok(())
     }
 
+    /// Embedding and normalization operate on the residual stream. Only
+    /// the projected queries must split evenly into rotary heads.
+    pub fn residual(&self, width: usize) -> Result<ResidualRows> {
+        self.validate()?;
+        ensure!(
+            width >= self.width,
+            "attention projection exceeds residual width"
+        );
+        crate::extent(&[self.batch, width])?;
+        Ok(ResidualRows { width })
+    }
+
+    pub fn norm(&self, epsilon: f32) -> Result<TileIR> {
+        self.residual(self.width)?.norm(epsilon)
+    }
+
+    pub fn embedding(&self) -> Result<TileIR> {
+        self.residual(self.width)?.embedding()
+    }
+}
+
+/// Row kernels shared by full-width and projected attention.
+pub struct ResidualRows {
+    width: usize,
+}
+
+impl ResidualRows {
     /// One warp per row. All lanes participate even for partial final tiles.
     pub fn norm(&self, epsilon: f32) -> Result<TileIR> {
-        self.validate()?;
         let mut b = ScalarBuilder::default();
         let mut pairs = Vec::new();
         let mut sum = b.value(S::Constant(0.));
@@ -118,7 +146,6 @@ impl RotaryStep {
     }
 
     pub fn embedding(&self) -> Result<TileIR> {
-        self.validate()?;
         let mut b = ScalarBuilder::default();
         let token = b.load_index("token", "meta", index(1) + row() * 2usize);
         for j in (0..self.width).step_by(128) {
@@ -142,7 +169,9 @@ impl RotaryStep {
             b,
         ))
     }
+}
 
+impl RotaryStep {
     /// One block per query head. The first kv_heads blocks also publish K/V.
     pub fn rotate(&self) -> Result<TileIR> {
         self.rotation(false)
@@ -401,6 +430,37 @@ impl NormalizedScan for Scan<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn residual_rows_are_independent_of_rotary_head_partitioning() -> Result<()> {
+        let step = RotaryStep {
+            width: 256,
+            heads: 4,
+            kv_heads: 2,
+            batch: 2,
+            capacity: 16_384,
+        };
+        // 1024 / 4 exceeds the kernel's head limit, and 513 / 4 is
+        // fractional. Both use valid 64-feature projected heads.
+        for width in [1024, 513] {
+            let rows = step.residual(width)?;
+            assert_eq!(rows.width, width);
+            for mut ir in [
+                rows.embedding()?,
+                rows.norm(1e-5)?,
+                step.rotate()?,
+                step.attention(0)?,
+            ] {
+                ir.validate_layouts()?;
+                ir.optimize_indices()?;
+                ir.validate_layouts()?;
+            }
+        }
+        assert!(step.residual(255).is_err());
+        assert!(step.residual(usize::MAX).is_err());
+        assert!(RotaryStep { width: 257, ..step }.residual(1024).is_err());
+        Ok(())
+    }
 
     #[test]
     fn partitioned_attention_requires_one_query_and_bounded_parts() -> Result<()> {

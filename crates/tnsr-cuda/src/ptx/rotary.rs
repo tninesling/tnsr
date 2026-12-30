@@ -126,25 +126,22 @@ impl RotaryDevice {
         Self::with_query_width(c, params, angles, width)
     }
 
+    /// Decode a projection of `query_width` features into the residual
+    /// stream of `c.width` features. Each KV head has the same size as a query head.
     pub fn with_query_width(
         c: Config,
         params: &NamedParameters,
         angles: &[f32],
         query_width: usize,
     ) -> Result<Self> {
-        let shape = RotaryStep {
-            width: c.width,
+        let attention_shape = RotaryStep {
+            width: query_width,
             heads: c.heads,
             kv_heads: c.kv_heads,
             batch: c.batch,
             capacity: c.capacity,
         };
-        shape.validate()?;
-        let attention_shape = RotaryStep {
-            width: query_width,
-            ..shape
-        };
-        attention_shape.validate()?;
+        let residual = attention_shape.residual(c.width)?;
         let (b, w, h) = (c.batch, c.width, c.hidden);
         let d = query_width / c.heads;
         let kv = d * c.kv_heads;
@@ -187,8 +184,8 @@ impl RotaryDevice {
             });
         }
         let kernels = Kernels {
-            embed: compile(&stream, shape.embedding()?)?,
-            norm: compile(&stream, shape.norm(c.epsilon)?)?,
+            embed: compile(&stream, residual.embedding()?)?,
+            norm: compile(&stream, residual.norm(c.epsilon)?)?,
             rotate: compile(&stream, attention_shape.rotate()?)?,
             scan: (0..windows.len())
                 .map(|i| compile(&stream, attention_shape.attention(i)?))

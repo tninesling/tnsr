@@ -26,7 +26,7 @@ fn bind<'a>(
     config.parameter_count_with_kv_heads(kv_heads)?;
     ensure!(
         config.heads * config.head_width() == config.width,
-        "CUDA decoding requires full-width attention"
+        "packed CUDA decoding requires full-width attention"
     );
     ensure!(
         config.layer_loop.is_none() && (1..=1024).contains(&config.layers),

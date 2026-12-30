@@ -51,6 +51,15 @@ above in place of each packed QKV matrix. Loading validates every name and
 shape. Existing dense and grouped configs omit the new field. Batched
 CUDA decoding, Hugging Face export and GGUF export still reject MLA.
 
+## Narrow grouped attention
+
+The native CPU decoder and the FP32 CUDA decoder support narrow grouped
+attention. They use `heads * head_width()` for the query and attention
+buffers and `kv_heads * head_width()` for each key and value. Embedding,
+normalization and the residual connection retain the model width. For the
+eight-head example, the output projection maps 512 features back to 1024.
+Packed CUDA inference and Llama export still require full-width attention.
+
 ## CPU inference
 
 Use `tnsr_inference::Decoder::with_windows(model.rotary(), &model.config().windows()?)`

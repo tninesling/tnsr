@@ -97,18 +97,18 @@ impl TileGraph {
 
     /// Validate layouts and optimize indices in physical and diagnostic tile kernels.
     pub fn optimize_indices(&mut self) -> Result<()> {
-        for ir in self.graph.node_weights_mut() {
-            ir.validate_layouts()?;
-            ir.optimize_indices()?;
-        }
-        for kernel in self
+        // Normalization depends only on the wrapping address expression. Reuse
+        // it across kernels, but keep validation and lexical bindings local.
+        let mut cache = HashMap::new();
+        let regions = self
             .region_kernels
             .iter_mut()
             .chain(&mut self.reduction_region_kernels)
             .chain(&mut self.matmul_region_kernels)
-        {
-            kernel.ir.validate_layouts()?;
-            kernel.ir.optimize_indices()?;
+            .map(|kernel| &mut kernel.ir);
+        for ir in self.graph.node_weights_mut().chain(regions) {
+            ir.validate_layouts()?;
+            ir.optimize_indices_cached(&mut cache)?;
         }
         Ok(())
     }

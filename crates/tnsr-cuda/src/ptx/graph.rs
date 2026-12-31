@@ -21,14 +21,17 @@ pub(crate) mod scoped_parameters;
 mod vector_scalar_test;
 use std::collections::{HashMap, HashSet};
 
+use super::Function;
+#[cfg(test)]
+use super::Module;
 use super::instructions::{AndInst, Inst, Operand};
 use super::target::PtxTarget;
 use super::types::{B32, F32, U64};
-use super::{Function, Module};
 use crate::tile::{
     DType, Dim, Expr, MemorySpace, SharedLayout, Stmt, TileGraph, TileIR, TileLayout, TileVar,
 };
-use petgraph::{Graph, graph::NodeIndex};
+use petgraph::graph::NodeIndex;
+use std::sync::Arc;
 
 #[cfg(test)]
 thread_local! {static FORCE_ORDERED_CE_REJECTION:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};}
@@ -47,22 +50,17 @@ pub(crate) fn with_forced_ordered_ce_resource_rejection<T>(run: impl FnOnce() ->
 }
 
 pub struct PtxGraph {
-    // SAFETY INVARIANT: Functions contain references into `arena` whose lifetimes are
-    // forged to 'static. `graph` is private, is declared before `arena` so it drops
-    // first, and no API may return an owned Function or a borrow not tied to `&self`.
-    graph: Graph<Option<Function<'static>>, usize>,
-    region_functions: Vec<(usize, Function<'static>)>,
-    reduction_region_functions: Vec<(usize, Function<'static>)>,
-    matmul_region_functions: Vec<(usize, Function<'static>)>,
+    // Canonical entry names outlive the scratch arena used for each kernel.
+    kernels: tnsr_ptx::KernelTable,
+    nodes: Vec<Option<Arc<str>>>,
+    region_functions: Vec<(usize, Arc<str>)>,
+    reduction_region_functions: Vec<(usize, Arc<str>)>,
+    matmul_region_functions: Vec<(usize, Arc<str>)>,
     target: PtxTarget,
     conv_weight_threads: HashMap<NodeIndex, u32>,
     indexed_loss_rows: HashMap<NodeIndex, indexed_loss::RowSchedule>,
-    // Only entry names differ between these otherwise identical PTX functions.
-    kernel_aliases: tnsr_ptx::KernelAliases,
     plain_bf16_output_regions: HashSet<usize>,
     plain_bf16_output_fallbacks: usize,
-    #[allow(dead_code)]
-    arena: Box<bumpalo::Bump>,
 }
 
 impl PtxGraph {
@@ -84,44 +82,16 @@ impl PtxGraph {
         )
     }
     pub(crate) fn module_source(&self) -> String {
-        let mut module = Module::new_with_target(self.target.compute_capability);
-        for function in self.emitted_functions() {
-            if !self.kernel_aliases.is_alias(function.name) {
-                module.add_function(function.clone());
-            }
-        }
-        module.to_string()
+        self.kernels.module_source(self.target.compute_capability)
     }
 
-    fn emitted_functions(&self) -> impl Iterator<Item = &Function<'static>> {
-        self.graph
-            .node_weights()
-            .flatten()
-            .chain(self.region_functions.iter().map(|(_, function)| function))
-            .chain(
-                self.reduction_region_functions
-                    .iter()
-                    .map(|(_, function)| function),
-            )
-            .chain(
-                self.matmul_region_functions
-                    .iter()
-                    .map(|(_, function)| function),
-            )
-    }
-
-    fn intern_kernels(&mut self) {
-        self.kernel_aliases = tnsr_ptx::KernelAliases::collect(self.emitted_functions());
-    }
-
-    fn canonical_name<'a>(&'a self, name: &'a str) -> &'a str {
-        self.kernel_aliases.canonical(name)
+    pub(crate) fn module_source_len(&self) -> usize {
+        self.kernels
+            .module_source_len(self.target.compute_capability)
     }
 
     pub(crate) fn unique_kernel_count(&self) -> usize {
-        self.emitted_functions()
-            .filter(|function| !self.kernel_aliases.is_alias(function.name))
-            .count()
+        self.kernels.unique_kernel_count()
     }
 
     /// Render this graph as a complete PTX module.
@@ -130,10 +100,7 @@ impl PtxGraph {
     }
 
     pub(crate) fn kernel_name(&self, node: NodeIndex) -> Option<&str> {
-        self.graph
-            .node_weight(node)
-            .and_then(Option::as_ref)
-            .map(|function| self.canonical_name(function.name))
+        self.nodes.get(node.index())?.as_deref()
     }
 
     pub(crate) fn conv_weight_threads(&self, node: NodeIndex) -> u32 {
@@ -242,21 +209,21 @@ impl PtxGraph {
         self.region_functions
             .iter()
             .find(|(id, _)| *id == region_id)
-            .map(|(_, function)| self.canonical_name(function.name))
+            .map(|(_, name)| name.as_ref())
     }
 
     pub(crate) fn reduction_region_kernel_name(&self, region_id: usize) -> Option<&str> {
         self.reduction_region_functions
             .iter()
             .find(|(id, _)| *id == region_id)
-            .map(|(_, function)| self.canonical_name(function.name))
+            .map(|(_, name)| name.as_ref())
     }
 
     pub(crate) fn matmul_region_kernel_name(&self, region_id: usize) -> Option<&str> {
         self.matmul_region_functions
             .iter()
             .find(|(id, _)| *id == region_id)
-            .map(|(_, function)| self.canonical_name(function.name))
+            .map(|(_, name)| name.as_ref())
     }
 
     pub(crate) fn with_target(mut self, target: PtxTarget) -> Self {
@@ -267,12 +234,6 @@ impl PtxGraph {
 
 impl From<TileGraph> for PtxGraph {
     fn from(tile_graph: TileGraph) -> Self {
-        // Create a single arena for all functions in the graph
-        // Keep the arena at a stable address. Bump-backed vectors retain a
-        // pointer to the allocator, so moving a stack-allocated Bump here
-        // would invalidate cloned functions.
-        let arena = Box::new(bumpalo::Bump::new());
-
         let crate::tile::TileGraph {
             graph: tile_nodes,
             region_kernels,
@@ -303,82 +264,44 @@ impl From<TileGraph> for PtxGraph {
             .filter(physical)
             .filter_map(|node| indexed_loss::schedule_for_ir(&tile_nodes[node]).map(|s| (node, s)))
             .collect();
-        let graph = tile_nodes.map_owned(
-            |node_idx, tile_ir| {
-                // SAFETY: `arena` is boxed at a stable address and is owned by the
-                // resulting PtxGraph. Its private graph is dropped before the arena,
-                // and the impl above never lets an owned Function escape.
-                let arena_ref: &'static bumpalo::Bump =
-                    unsafe { &*(arena.as_ref() as *const bumpalo::Bump) };
-
-                physical(&node_idx)
-                    .then(|| tile_ir_to_function(tile_ir, arena_ref, node_idx.index()))
-            },
-            |_, weight| weight,
-        );
-        let region_offset = graph.node_count();
-        let region_functions: Vec<(usize, Function<'static>)> = region_kernels
+        let mut kernels = tnsr_ptx::KernelTable::default();
+        let mut arena = bumpalo::Bump::new();
+        let mut emit = |ir, index| {
+            arena.reset();
+            kernels.intern(&tile_ir_to_function(ir, &arena, index))
+        };
+        let region_offset = tile_nodes.node_count();
+        let nodes = tile_nodes
+            .into_nodes_edges()
+            .0
             .into_iter()
-            .map(|kernel| {
-                // SAFETY: Same arena ownership and drop-order invariant as graph functions.
-                let arena_ref: &'static bumpalo::Bump =
-                    unsafe { &*(arena.as_ref() as *const bumpalo::Bump) };
-                (
-                    kernel.region_id,
-                    tile_ir_to_function(kernel.ir, arena_ref, region_offset + kernel.region_id),
-                )
-            })
+            .enumerate()
+            .map(|(index, node)| physical(&NodeIndex::new(index)).then(|| emit(node.weight, index)))
             .collect();
+        // Keep the same region suffixes and first-use order as the launch plan.
+        let mut regions = |kernels: Vec<crate::tile::graph::TileRegionKernel>, offset: usize| {
+            kernels
+                .into_iter()
+                .map(|k| (k.region_id, emit(k.ir, offset + k.region_id)))
+                .collect::<Vec<_>>()
+        };
+        let region_functions = regions(region_kernels, region_offset);
         let reduction_region_offset = region_offset + region_functions.len();
-        let reduction_region_functions = reduction_region_kernels
-            .into_iter()
-            .map(|kernel| {
-                // SAFETY: Same arena ownership and drop-order invariant as graph functions.
-                let arena_ref: &'static bumpalo::Bump =
-                    unsafe { &*(arena.as_ref() as *const bumpalo::Bump) };
-                (
-                    kernel.region_id,
-                    tile_ir_to_function(
-                        kernel.ir,
-                        arena_ref,
-                        reduction_region_offset + kernel.region_id,
-                    ),
-                )
-            })
-            .collect::<Vec<_>>();
+        let reduction_region_functions = regions(reduction_region_kernels, reduction_region_offset);
         let matmul_region_offset = reduction_region_offset + reduction_region_functions.len();
-        let matmul_region_functions = matmul_region_kernels
-            .into_iter()
-            .map(|kernel| {
-                // SAFETY: Same arena ownership and drop-order invariant as graph functions.
-                let arena_ref: &'static bumpalo::Bump =
-                    unsafe { &*(arena.as_ref() as *const bumpalo::Bump) };
-                (
-                    kernel.region_id,
-                    tile_ir_to_function(
-                        kernel.ir,
-                        arena_ref,
-                        matmul_region_offset + kernel.region_id,
-                    ),
-                )
-            })
-            .collect();
-
-        let mut result = Self {
-            graph,
+        let matmul_region_functions = regions(matmul_region_kernels, matmul_region_offset);
+        Self {
+            kernels,
+            nodes,
             region_functions,
             reduction_region_functions,
             matmul_region_functions,
             target: PtxTarget::sm80(),
             conv_weight_threads,
             indexed_loss_rows,
-            kernel_aliases: tnsr_ptx::KernelAliases::default(),
             plain_bf16_output_regions: HashSet::new(),
             plain_bf16_output_fallbacks: 0,
-            arena,
-        };
-        result.intern_kernels();
-        result
+        }
     }
 }
 

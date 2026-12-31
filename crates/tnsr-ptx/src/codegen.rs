@@ -206,46 +206,56 @@ impl<'a> Function<'a> {
 
 impl<'a> fmt::Display for Function<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.params.is_empty() {
-            writeln!(f, ".visible .entry {}() {{", self.name)?;
+        write!(f, ".visible .entry {}", self.name)?;
+        EntryBody(self).fmt(f)
+    }
+}
+
+/// Everything except the entry symbol participates in kernel identity.
+pub(crate) struct EntryBody<'a, 'b>(pub &'a Function<'b>);
+
+impl fmt::Display for EntryBody<'_, '_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let func = self.0;
+        if func.params.is_empty() {
+            writeln!(f, "() {{")?;
         } else {
-            writeln!(
-                f,
-                ".visible .entry {}(\n{}\n)\n{{",
-                self.name,
-                self.params
-                    .iter()
-                    .map(|(name, ty)| format!("    .param .{ty} {name}"))
-                    .join(",\n")
-            )?;
+            writeln!(f, "(")?;
+            for (i, (name, ty)) in func.params.iter().enumerate() {
+                if i > 0 {
+                    writeln!(f, ",")?;
+                }
+                write!(f, "    .param .{ty} {name}")?;
+            }
+            writeln!(f, "\n)\n{{")?;
         }
-        for (name, size) in &self.shared_memory {
+        for (name, size) in &func.shared_memory {
             writeln!(f, "    .shared .align 32 .b8 {name}[{size}];")?;
         }
-        if !self.predicate_registers.is_empty() {
-            writeln!(f, "    .reg .pred %p<{}>;", self.predicate_registers.len())?;
+        if !func.predicate_registers.is_empty() {
+            writeln!(f, "    .reg .pred %p<{}>;", func.predicate_registers.len())?;
         }
-        if !self.f32_registers.is_empty() {
-            writeln!(f, "    .reg .f32 %f<{}>;", self.f32_registers.len())?;
+        if !func.f32_registers.is_empty() {
+            writeln!(f, "    .reg .f32 %f<{}>;", func.f32_registers.len())?;
         }
-        if !self.f16_registers.is_empty() {
-            writeln!(f, "    .reg .b16 %h<{}>;", self.f16_registers.len())?;
+        if !func.f16_registers.is_empty() {
+            writeln!(f, "    .reg .b16 %h<{}>;", func.f16_registers.len())?;
         }
-        if !self.bf16_registers.is_empty() {
-            writeln!(f, "    .reg .b16 %b<{}>;", self.bf16_registers.len())?;
+        if !func.bf16_registers.is_empty() {
+            writeln!(f, "    .reg .b16 %b<{}>;", func.bf16_registers.len())?;
         }
-        if !self.i32_registers.is_empty() {
-            writeln!(f, "    .reg .b32 %r<{}>;", self.i32_registers.len())?;
+        if !func.i32_registers.is_empty() {
+            writeln!(f, "    .reg .b32 %r<{}>;", func.i32_registers.len())?;
         }
-        if !self.i64_registers.is_empty() {
-            writeln!(f, "    .reg .b64 %rd<{}>;", self.i64_registers.len())?;
+        if !func.i64_registers.is_empty() {
+            writeln!(f, "    .reg .b64 %rd<{}>;", func.i64_registers.len())?;
         }
         writeln!(f, "\n")?;
 
         // Track whether we're inside a loop (after the first label)
         let mut in_loop = false;
 
-        for inst in &self.body {
+        for inst in &func.body {
             match inst {
                 Inst::Label(name) => {
                     // Add newline before labels for better readability
@@ -261,7 +271,7 @@ impl<'a> fmt::Display for Function<'a> {
                 }
             }
         }
-        for label in &self.labels {
+        for label in &func.labels {
             writeln!(f, "\n{}:", label.name)?;
             for inst in &label.body {
                 writeln!(f, "    {inst}")?;
@@ -303,37 +313,54 @@ impl<'a> Module<'a> {
     }
 }
 
-impl<'a> fmt::Display for Module<'a> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // Conversion on Ada first appeared in PTX 8.1. FP8 MMA needs
-        // 8.4. Keep unrelated modules on their original driver contract.
+impl Function<'_> {
+    pub(crate) fn ptx_minor(&self) -> u8 {
+        // FP8 conversion requires 8.1 and FP8 MMA requires 8.4.
         let mut minor = 0;
-        for function in &self.functions {
-            for inst in function
-                .body
-                .iter()
-                .chain(function.labels.iter().flat_map(|l| &l.body))
-            {
-                match inst {
-                    Inst::Fp8Pack { .. } | Inst::Fp8Unpack { .. } => minor = minor.max(1),
-                    Inst::MmaFp8 { .. } => minor = 4,
-                    _ => {}
-                }
+        for inst in self
+            .body
+            .iter()
+            .chain(self.labels.iter().flat_map(|l| &l.body))
+        {
+            match inst {
+                Inst::Fp8Pack { .. } | Inst::Fp8Unpack { .. } => minor = 1,
+                Inst::MmaFp8 { .. } => return 4,
+                _ => {}
             }
         }
+        minor
+    }
+}
+
+pub(crate) struct ModuleHeader(pub (u32, u32), pub u8);
+
+impl fmt::Display for ModuleHeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(target, minor) = *self;
         // Blackwell targets impose a newer floor even for simple calibration
         // kernels that do not themselves issue an FP8 instruction.
-        let minor = match self.target {
+        let minor = match target {
             (10, 0 | 1) => 6,
             (12, 0) => 7,
             (10, 3) | (12, 1) => 8,
             _ => minor,
         };
         writeln!(f, ".version 8.{minor}")?;
-        writeln!(f, ".target sm_{}{}", self.target.0, self.target.1)?;
+        writeln!(f, ".target sm_{}{}", target.0, target.1)?;
         writeln!(f, ".address_size 64")?;
-        writeln!(f)?;
+        writeln!(f)
+    }
+}
 
+impl fmt::Display for Module<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let minor = self
+            .functions
+            .iter()
+            .map(Function::ptx_minor)
+            .max()
+            .unwrap_or(0);
+        ModuleHeader(self.target, minor).fmt(f)?;
         for func in &self.functions {
             writeln!(f, "{func}\n")?;
         }

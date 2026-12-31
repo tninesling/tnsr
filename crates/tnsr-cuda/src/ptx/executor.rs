@@ -1117,7 +1117,7 @@ impl<D: CudaDType> PtxExecutor<D> {
                 )
             })
             .count();
-        let ptx_source_bytes = ptx_graph.module_source().len();
+        let ptx_source_bytes = ptx_graph.module_source_len();
         execution_plan.retain_column_reductions(|id, region| {
             let name = ptx_graph
                 .reduction_region_kernel_name(id)

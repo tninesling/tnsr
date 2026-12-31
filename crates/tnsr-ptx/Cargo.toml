@@ -10,3 +10,4 @@ test-support = []
 tnsr-tile = { path = "../tnsr-tile", default-features = false }
 bumpalo = { version = "3.14", features = ["collections", "boxed"] }
 itertools = "0.14.0"
+indexmap = "2"

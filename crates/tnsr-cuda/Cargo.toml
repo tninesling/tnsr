@@ -39,3 +39,7 @@ tnsr-tile = { path = "../tnsr-tile", default-features = false, features = ["test
 [[example]]
 name = "bench_fp8"
 required-features = ["cuda"]
+
+[[example]]
+name = "bench_compile"
+required-features = ["cuda"]

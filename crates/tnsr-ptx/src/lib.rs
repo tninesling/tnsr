@@ -10,4 +10,4 @@ pub use instructions::*;
 pub use types::*;
 
 mod aliases;
-pub use aliases::KernelAliases;
+pub use aliases::{KernelAliases, KernelTable};

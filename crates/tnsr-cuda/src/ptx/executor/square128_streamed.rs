@@ -54,7 +54,7 @@ impl<D: CudaDType> PtxExecutor<D> {
         let compile_tiles = |tiles: TileGraph| -> Result<_> {
             let graph = PtxGraph::from(tiles).with_target(self.target);
             let source = graph.module_source();
-            let module = self.device.load_module(Ptx::from_src(&source))?;
+            let module = self.device.load_module(Ptx::from_src(source))?;
             Ok((graph, module))
         };
         let candidate = compile_tiles(tile_graph);

@@ -95,9 +95,21 @@ fn children(expr: &Expr) -> Vec<&Expr> {
     }
 }
 
+// Primitive reads are already normalized. Hoisting them would extend
+// register lifetimes without sharing any arithmetic.
+fn is_leaf(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Const(_) | Expr::Var(_) | Expr::BlockIdx(_) | Expr::ThreadIdx(_) | Expr::BlockDim(_)
+    )
+}
+
 fn normalize(block: &mut Block, cache: &mut HashMap<Expr, Expr>) -> Result<()> {
     for stmt in &mut block.stmts {
         for root in roots(stmt) {
+            if is_leaf(root) {
+                continue;
+            }
             let value = if let Some(value) = cache.get(root) {
                 value.clone()
             } else {
@@ -129,6 +141,9 @@ fn census(
 ) {
     if let Expr::Var(name) = expr {
         names.insert(name.clone());
+    }
+    if is_leaf(expr) {
+        return;
     }
     let entry = usage.entry(expr.clone()).or_default();
     entry.scopes.push(scope.clone());
@@ -269,6 +284,13 @@ impl TileIR {
 
     /// Normalize and share integer index expressions before backend lowering.
     pub fn optimize_indices(&mut self) -> Result<()> {
+        self.optimize_indices_cached(&mut HashMap::new())
+    }
+
+    pub(super) fn optimize_indices_cached(
+        &mut self,
+        cache: &mut HashMap<Expr, Expr>,
+    ) -> Result<()> {
         // Explicitly hoisting every staging address increases register pressure
         // in large synchronous BF16 register tiles. Keep normalized expressions
         // local there, allowing the backend to rematerialize cheap arithmetic.
@@ -283,11 +305,19 @@ impl TileIR {
                 _ => false,
             })
         }
-        self.optimize_indices_with_sharing(!rematerialize(&self.body))
+        self.optimize_indices_impl(cache, !rematerialize(&self.body))
     }
 
     pub fn optimize_indices_with_sharing(&mut self, share: bool) -> Result<()> {
-        self.normalize_indices()?;
+        self.optimize_indices_impl(&mut HashMap::new(), share)
+    }
+
+    fn optimize_indices_impl(
+        &mut self,
+        cache: &mut HashMap<Expr, Expr>,
+        share: bool,
+    ) -> Result<()> {
+        normalize(&mut self.body, cache)?;
         if !share {
             return Ok(());
         }
@@ -303,19 +333,6 @@ impl TileIR {
         let mut bindings = BTreeMap::new();
         let mut serial = 0;
         for (expr, usage) in usage {
-            // Primitive index reads are cheap and may be rematerialized by the
-            // backend. Binding them can extend register lifetimes without sharing
-            // any arithmetic; share composite expressions instead.
-            if matches!(
-                expr,
-                Expr::Const(_)
-                    | Expr::Var(_)
-                    | Expr::BlockIdx(_)
-                    | Expr::ThreadIdx(_)
-                    | Expr::BlockDim(_)
-            ) {
-                continue;
-            }
             let Some(scope) = dependency_scope(&expr, &variables) else {
                 continue;
             };
@@ -422,6 +439,37 @@ mod tests {
         }
         *env = outer;
     }
+    #[test]
+    fn cached_addresses_keep_kernel_local_bindings_and_validation() -> Result<()> {
+        let mut cache = HashMap::new();
+        let address = Expr::Mul(Box::new(Expr::BlockIdx(Dim::X)), Box::new(Expr::Const(16)));
+        for (reserved, expected) in [
+            ("unused", "__tnsr_index_0"),
+            ("__tnsr_index_0", "__tnsr_index_1"),
+        ] {
+            let mut kernel = ir(vec![
+                load(address.clone()),
+                load(address.clone()),
+                load(Expr::Var(reserved.into())),
+            ]);
+            kernel.optimize_indices_cached(&mut cache)?;
+            assert_eq!(cache.len(), 1);
+            assert!(
+                matches!(&kernel.body.stmts[0], Stmt::LetIndex { name, .. } if name == expected)
+            );
+            let mut offsets = Vec::new();
+            execute(
+                &kernel.body,
+                &mut HashMap::from([(reserved.into(), 3)]),
+                &mut offsets,
+            );
+            assert_eq!(offsets, [112, 112, 3]);
+        }
+        let mut invalid = ir(vec![load(Expr::ShiftRight(Box::new(address), 64))]);
+        assert!(invalid.optimize_indices_cached(&mut cache).is_err());
+        Ok(())
+    }
+
     #[test]
     fn standalone_layout_offsets_match_row_major_addressing() {
         use crate::{TileGraph, graph::TensorGraph, tensor::TensorExpr};

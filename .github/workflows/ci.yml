@@ -22,7 +22,7 @@ jobs:
             os: ubuntu-latest
             rustflags: -C target-cpu=x86-64-v2
           - arch: aarch64
-            os: macos-latest
+            os: macos-26
             rustflags: ""
     env:
       RUSTFLAGS: ${{ matrix.rustflags }}
@@ -33,6 +33,12 @@ jobs:
         uses: dtolnay/rust-toolchain@1.90.0
         with:
           components: rustfmt, clippy
+
+      - name: Verify native Apple Silicon toolchain
+        if: matrix.arch == 'aarch64'
+        run: |
+          test "$(uname -m)" = arm64
+          rustc -vV | grep -Fx 'host: aarch64-apple-darwin'
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2

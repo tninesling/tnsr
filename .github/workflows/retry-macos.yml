@@ -1,0 +1,30 @@
+name: Retry unassigned macOS runner
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+jobs:
+  retry:
+    # Runner acquisition timeouts fail the run but cancel the unassigned job.
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt == 1
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      # Never check out the triggering branch or consume its artifacts here.
+      - name: Retry only an Apple Silicon job that never started
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          job_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/jobs" --jq '
+            .jobs[] | select(
+              .run_attempt == 1 and .name == "Test on aarch64" and
+              .labels == ["macos-26"] and .conclusion == "cancelled" and
+              .runner_id == 0 and (.steps | length) == 0
+            ) | .id')
+          if [[ -n "$job_id" ]]; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/actions/jobs/$job_id/rerun"
+          fi

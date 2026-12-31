@@ -80,6 +80,15 @@ pub struct FusionDecision {
     pub alternatives: Vec<FusionAlternative>,
 }
 
+// Scoped to one selection pass. The current features are valid until a
+// different partition or launch geometry wins. Always invoke the scorer,
+// including for unchanged plans, since custom scorers can be stateful.
+#[derive(Default)]
+struct FeatureCache {
+    pool: HashMap<FusionFeatures, Arc<FusionFeatures>>,
+    current: Option<(Vec<FusionFeatures>, Vec<Arc<FusionFeatures>>)>,
+}
+
 impl ExecutionPlan {
     pub fn fusion_decisions(&self) -> &[FusionDecision] {
         &self.fusion_decisions
@@ -174,7 +183,7 @@ impl ExecutionPlan {
         // A large backward plan has thousands of mostly unchanged kernels in
         // hundreds of alternatives. Retain every feature without duplicating
         // its shape/allocation for every local decision.
-        let mut feature_pool = HashMap::new();
+        let mut cache = FeatureCache::default();
         // Legacy standalone strict reductions are also candidates for the
         // serial region schedule. Keep the original kernel available, and
         // exclude empty axes because legacy and region empty-mean contracts
@@ -236,7 +245,7 @@ impl ExecutionPlan {
                 anchor,
                 candidates,
                 serial_threads.is_none(),
-                &mut feature_pool,
+                &mut cache,
             ));
         }
         // Anchors survive partitioning, so region indices can change safely.
@@ -345,7 +354,7 @@ impl ExecutionPlan {
                 anchor,
                 candidates,
                 serial_threads.is_none(),
-                &mut feature_pool,
+                &mut cache,
             ));
         }
         let anchors: Vec<_> = self
@@ -382,7 +391,7 @@ impl ExecutionPlan {
                 anchor,
                 candidates,
                 serial_threads.is_none(),
-                &mut feature_pool,
+                &mut cache,
             ));
         }
         // Same-shape pointwise SSA shares producers already. Compare one balanced
@@ -431,14 +440,7 @@ impl ExecutionPlan {
                 }
                 Err(error) => return Err(error),
             };
-            decisions.push(self.choose(
-                graph,
-                scorer,
-                members[0],
-                candidates,
-                false,
-                &mut feature_pool,
-            ));
+            decisions.push(self.choose(graph, scorer, members[0], candidates, false, &mut cache));
         }
         self.fusion_decisions = decisions;
         Ok(())
@@ -508,7 +510,7 @@ impl ExecutionPlan {
         node: NodeIndex,
         mut candidates: Vec<(FusionAlternativeKind, Self)>,
         serial_geometry: bool,
-        feature_pool: &mut HashMap<FusionFeatures, Arc<FusionFeatures>>,
+        cache: &mut FeatureCache,
     ) -> FusionDecision {
         let mut alternatives = Vec::new();
         let mut best = usize::MAX;
@@ -525,8 +527,15 @@ impl ExecutionPlan {
                     .map(|(index, (kind, plan))| (Some(index), *kind, plan)),
             )
         {
-            let mut features = plan.fusion_features(graph);
-            let shared = share_features(features.clone(), feature_pool);
+            let (mut features, shared) = if candidate.is_none()
+                && let Some(current) = cache.current.take()
+            {
+                current
+            } else {
+                let features = plan.fusion_features(graph);
+                let shared = share_features(features.clone(), &mut cache.pool);
+                (features, shared)
+            };
             // The original keep-fusion entry precedes all geometry alternatives;
             // each partition's geometry alternatives precede its unmodified plan.
             if candidate.is_none() {
@@ -584,7 +593,7 @@ impl ExecutionPlan {
                             }
                             let mut variant_shared = shared.clone();
                             variant_shared[feature_index] =
-                                share_feature(features[feature_index].clone(), feature_pool);
+                                share_feature(features[feature_index].clone(), &mut cache.pool);
                             alternatives.push(FusionAlternative {
                                 kind,
                                 features: variant_shared,
@@ -609,10 +618,13 @@ impl ExecutionPlan {
                     cost,
                     selected: false,
                 });
+            } else {
+                cache.current = Some((features, shared));
             }
         }
         alternatives[selected].selected = true;
         if let Some((candidate, geometry)) = winner {
+            cache.current = None;
             if let Some(index) = candidate {
                 *self = candidates.swap_remove(index).1;
             }
@@ -943,7 +955,14 @@ mod tests {
             expanded.extend(expand(&candidate, node, kind));
             expanded.push((kind, candidate));
         }
-        plan.choose(graph, scorer, node, expanded, false, &mut HashMap::new())
+        plan.choose(
+            graph,
+            scorer,
+            node,
+            expanded,
+            false,
+            &mut FeatureCache::default(),
+        )
     }
 
     fn producer_cut(
@@ -1002,6 +1021,44 @@ mod tests {
         )
     }
 
+    #[test]
+    fn unchanged_features_are_rescored_and_a_winner_invalidates_the_cache() {
+        // A stateful scorer makes the last alternative win every time.
+        #[derive(Default)]
+        struct PreferLast(std::cell::Cell<usize>);
+        impl FusionScorer for PreferLast {
+            fn score(&self, _: &[FusionFeatures]) -> FusionCost {
+                self.0.set(self.0.get() + 1);
+                FusionCost {
+                    compute_ns: usize::MAX - self.0.get(),
+                    ..FusionCost::default()
+                }
+            }
+        }
+
+        let graph = normalization(1024, 32, true);
+        let baseline = ExecutionPlan::build(&graph).unwrap();
+        let (anchor, candidates) = producer_cut(&baseline, &graph, 0);
+        for (variants, geometry) in [(candidates, false), (Vec::new(), true)] {
+            let mut plan = baseline.clone();
+            let scorer = PreferLast::default();
+            let mut cache = FeatureCache::default();
+            let first = plan.choose(&graph, &scorer, anchor, vec![], false, &mut cache);
+            let changed = plan.choose(&graph, &scorer, anchor, variants, geometry, &mut cache);
+            assert_eq!(
+                first.alternatives[0].features,
+                changed.alternatives[0].features
+            );
+            assert_ne!(first.alternatives[0].cost, changed.alternatives[0].cost);
+            assert!(changed.alternatives.len() > 1);
+            let next = plan.choose(&graph, &scorer, anchor, vec![], false, &mut cache);
+            let current = &next.alternatives[0].features;
+            assert_ne!(current, &first.alternatives[0].features);
+            assert_eq!(current, &changed.alternatives.last().unwrap().features);
+            assert_eq!(scorer.0.get(), 2 + changed.alternatives.len());
+        }
+    }
+
     fn many_normalizations(count: usize) -> TensorGraph<f32> {
         (0..count)
             .map(|_| {
@@ -1057,7 +1114,7 @@ mod tests {
                     anchor,
                     candidates.clone(),
                     true,
-                    &mut HashMap::new(),
+                    &mut FeatureCache::default(),
                 );
                 let reference = choose_full_plan_reference(
                     &mut expected,
@@ -1122,7 +1179,7 @@ mod tests {
             anchor,
             candidates.clone(),
             true,
-            &mut HashMap::new(),
+            &mut FeatureCache::default(),
         );
         let reference =
             choose_full_plan_reference(&mut expected, &graph, &scorer, anchor, candidates);
@@ -1166,7 +1223,7 @@ mod tests {
                         anchor,
                         candidates.clone(),
                         true,
-                        &mut HashMap::new(),
+                        &mut FeatureCache::default(),
                     )
                 };
                 std::hint::black_box(decision);

@@ -10,8 +10,22 @@ use super::{Block, Expr, Stmt, TileIR};
 
 type Scope = Vec<usize>;
 
-fn roots(stmt: &mut Stmt) -> Vec<&mut Expr> {
-    match stmt {
+fn roots_and_body(stmt: &mut Stmt) -> (Vec<&mut Expr>, Option<&mut Block>) {
+    let roots = match stmt {
+        Stmt::ForLoop {
+            start,
+            end,
+            carries,
+            body,
+            ..
+        } => {
+            let mut roots = vec![start, end];
+            for carry in carries {
+                roots.extend(carry.initial.index_roots());
+            }
+            return (roots, Some(body));
+        }
+        Stmt::If { condition, body } => return (condition.index_roots(), Some(body)),
         Stmt::LoadGlobalF32x4 { group_index, .. } | Stmt::StoreGlobalF32x4 { group_index, .. } => {
             vec![group_index]
         }
@@ -59,18 +73,6 @@ fn roots(stmt: &mut Stmt) -> Vec<&mut Expr> {
             coordinates: Some((row, col)),
             ..
         } => vec![row, col],
-        Stmt::ForLoop {
-            start,
-            end,
-            carries,
-            ..
-        } => {
-            let mut roots = vec![start, end];
-            for carry in carries {
-                roots.extend(carry.initial.index_roots());
-            }
-            roots
-        }
         Stmt::LoadPacked32 { index, .. }
         | Stmt::StoreFp8x4 { index, .. }
         | Stmt::LoadByte { index, .. }
@@ -79,20 +81,21 @@ fn roots(stmt: &mut Stmt) -> Vec<&mut Expr> {
         | Stmt::LoadScalar { index, .. }
         | Stmt::StoreScalar { index, .. } => vec![index],
         Stmt::SetScalar { value, .. } => value.index_roots(),
-        Stmt::If { condition, .. } => condition.index_roots(),
         Stmt::SelectSharedStage { stage, .. } => vec![stage],
         _ => Vec::new(),
-    }
+    };
+    (roots, None)
 }
 
-fn children(expr: &Expr) -> Vec<&Expr> {
-    match expr {
-        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => vec![a, b],
+fn children(expr: &Expr) -> impl Iterator<Item = &Expr> {
+    let pair = match expr {
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) => [Some(a.as_ref()), Some(b.as_ref())],
         Expr::FloorDiv(a, _) | Expr::Mod(a, _) | Expr::ShiftRight(a, _) | Expr::BitAnd(a, _) => {
-            vec![a]
+            [Some(a.as_ref()), None]
         }
-        _ => Vec::new(),
-    }
+        _ => [None, None],
+    };
+    pair.into_iter().flatten()
 }
 
 // Primitive reads are already normalized. Hoisting them would extend
@@ -106,7 +109,8 @@ fn is_leaf(expr: &Expr) -> bool {
 
 fn normalize(block: &mut Block, cache: &mut HashMap<Expr, Expr>) -> Result<()> {
     for stmt in &mut block.stmts {
-        for root in roots(stmt) {
+        let (roots, body) = roots_and_body(stmt);
+        for root in roots {
             if is_leaf(root) {
                 continue;
             }
@@ -119,24 +123,22 @@ fn normalize(block: &mut Block, cache: &mut HashMap<Expr, Expr>) -> Result<()> {
             };
             *root = value;
         }
-        if let Stmt::ForLoop { body, .. } | Stmt::If { body, .. } = stmt {
+        if let Some(body) = body {
             normalize(body, cache)?;
         }
     }
     Ok(())
 }
 
-#[derive(Default)]
-struct Usage {
-    scopes: Vec<Scope>,
-    locations: Vec<Scope>,
-}
+// A location is the enclosing scope followed by the statement position.
+// Borrow the immutable expressions until we have chosen what to hoist.
+type Uses<'a> = BTreeMap<&'a Expr, Vec<Scope>>;
 
-fn census(
-    expr: &Expr,
+fn census<'a>(
+    expr: &'a Expr,
     scope: &Scope,
     position: usize,
-    usage: &mut BTreeMap<Expr, Usage>,
+    usage: &mut Uses<'a>,
     names: &mut BTreeSet<String>,
 ) {
     if let Expr::Var(name) = expr {
@@ -145,45 +147,47 @@ fn census(
     if is_leaf(expr) {
         return;
     }
-    let entry = usage.entry(expr.clone()).or_default();
-    entry.scopes.push(scope.clone());
-    let mut location = scope.clone();
+    let mut location = Vec::with_capacity(scope.len() + 1);
+    location.extend_from_slice(scope);
     location.push(position);
-    entry.locations.push(location);
+    usage.entry(expr).or_default().push(location);
     for child in children(expr) {
         census(child, scope, position, usage, names);
     }
 }
 
-fn collect(
-    block: &mut Block,
+fn collect<'a>(
+    block: &'a mut Block,
     scope: &Scope,
-    usage: &mut BTreeMap<Expr, Usage>,
+    usage: &mut Uses<'a>,
     variables: &mut HashMap<String, Option<Scope>>,
     names: &mut BTreeSet<String>,
 ) {
     for (index, stmt) in block.stmts.iter_mut().enumerate() {
-        for root in roots(stmt) {
-            census(root, scope, index, usage, names);
-        }
         // Loaded indices reserve their names but remain opaque to hoisting;
         // dependent expressions stay after the load in their original scope.
         if let Stmt::LetIndex { name, .. } | Stmt::LoadIndex { name, .. } = stmt {
             names.insert(name.clone());
         }
-        if let Stmt::ForLoop { loop_var, body, .. } = stmt {
-            names.insert(loop_var.clone());
+        let loop_var = match stmt {
+            Stmt::ForLoop { loop_var, .. } => Some(loop_var.clone()),
+            _ => None,
+        };
+        let (roots, body) = roots_and_body(stmt);
+        for root in roots {
+            census(root, scope, index, usage, names);
+        }
+        if let Some(body) = body {
             let mut inner = scope.clone();
             inner.push(index);
-            // Repeated/shadowed names are conservatively excluded from hoisting.
-            variables
-                .entry(loop_var.clone())
-                .and_modify(|value| *value = None)
-                .or_insert(Some(inner.clone()));
-            collect(body, &inner, usage, variables, names);
-        } else if let Stmt::If { body, .. } = stmt {
-            let mut inner = scope.clone();
-            inner.push(index);
+            if let Some(name) = loop_var {
+                names.insert(name.clone());
+                // Repeated/shadowed names are conservatively excluded from hoisting.
+                variables
+                    .entry(name)
+                    .and_modify(|value| *value = None)
+                    .or_insert(Some(inner.clone()));
+            }
             collect(body, &inner, usage, variables, names);
         }
     }
@@ -207,7 +211,7 @@ fn dependency_scope(expr: &Expr, variables: &HashMap<String, Option<Scope>>) -> 
 }
 
 fn height(expr: &Expr) -> usize {
-    1 + children(expr).into_iter().map(height).max().unwrap_or(0)
+    1 + children(expr).map(height).max().unwrap_or(0)
 }
 
 struct Binding {
@@ -240,11 +244,12 @@ fn place(block: &mut Block, scope: &Scope, bindings: &BTreeMap<Expr, Binding>) {
     let mut definitions: Vec<_> = bindings
         .iter()
         .filter(|(_, binding)| binding.scope == *scope)
+        .map(|(expr, binding)| (expr, binding, height(expr)))
         .collect();
     // Same-scope children are defined first; parent-scope bindings already dominate.
-    definitions.sort_by_key(|(expr, binding)| (binding.position, height(expr), *expr));
+    definitions.sort_by_key(|(expr, binding, height)| (binding.position, *height, *expr));
+    let mut result = Vec::with_capacity(block.stmts.len() + definitions.len());
     let mut definitions = definitions.into_iter().peekable();
-    let mut result = Vec::new();
     for (index, mut stmt) in std::mem::take(&mut block.stmts).into_iter().enumerate() {
         // Define shared expressions immediately before their first consumer,
         // rather than making epilogue and later staging addresses live across
@@ -252,9 +257,9 @@ fn place(block: &mut Block, scope: &Scope, bindings: &BTreeMap<Expr, Binding>) {
         // so height order also dominates same-position dependent bindings.
         while definitions
             .peek()
-            .is_some_and(|(_, binding)| binding.position == index)
+            .is_some_and(|(_, binding, _)| binding.position == index)
         {
-            let Some((expr, binding)) = definitions.next() else {
+            let Some((expr, binding, _)) = definitions.next() else {
                 break;
             };
             let mut value = expr.clone();
@@ -264,10 +269,11 @@ fn place(block: &mut Block, scope: &Scope, bindings: &BTreeMap<Expr, Binding>) {
                 value,
             });
         }
-        for root in roots(&mut stmt) {
+        let (roots, body) = roots_and_body(&mut stmt);
+        for root in roots {
             substitute(root, bindings);
         }
-        if let Stmt::ForLoop { body, .. } | Stmt::If { body, .. } = &mut stmt {
+        if let Some(body) = body {
             let mut inner = scope.clone();
             inner.push(index);
             place(body, &inner, bindings);
@@ -332,23 +338,18 @@ impl TileIR {
         );
         let mut bindings = BTreeMap::new();
         let mut serial = 0;
-        for (expr, usage) in usage {
-            let Some(scope) = dependency_scope(&expr, &variables) else {
+        for (expr, locations) in usage {
+            let Some(scope) = dependency_scope(expr, &variables) else {
                 continue;
             };
-            if !usage
-                .scopes
+            if !locations
                 .iter()
-                .all(|use_scope| use_scope.starts_with(&scope))
+                .all(|loc| loc.len() > scope.len() && loc.starts_with(&scope))
             {
                 continue;
             }
-            if usage.scopes.len() < 2
-                && !usage
-                    .scopes
-                    .iter()
-                    .any(|use_scope| use_scope.len() > scope.len())
-            {
+            // A single use is worth hoisting only across a scope boundary.
+            if locations.len() == 1 && locations[0].len() == scope.len() + 1 {
                 continue;
             }
             let name = loop {
@@ -358,14 +359,13 @@ impl TileIR {
                     break name;
                 }
             };
-            let position = usage
-                .locations
+            let position = locations
                 .iter()
                 .map(|location| location[scope.len()])
                 .min()
                 .ok_or_else(|| anyhow::anyhow!("index binding has no consumer"))?;
             bindings.insert(
-                expr,
+                expr.clone(),
                 Binding {
                     name,
                     scope,
@@ -373,7 +373,9 @@ impl TileIR {
                 },
             );
         }
-        place(&mut self.body, &Vec::new(), &bindings);
+        if !bindings.is_empty() {
+            place(&mut self.body, &Vec::new(), &bindings);
+        }
         Ok(())
     }
 }

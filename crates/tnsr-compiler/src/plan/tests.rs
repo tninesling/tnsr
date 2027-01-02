@@ -428,3 +428,65 @@ fn cooperative_reduction_schedule_depends_only_on_axis_extent() {
         }
     }
 }
+
+#[test]
+fn contract_slices_read_strided_physical_sources_in_both_operands() -> Result<()> {
+    let lhs = TensorExpr::input("lhs", vec![2, 64, 768])
+        .narrow(2, 256, 256)
+        .reshape(vec![2, 64, 8, 32])
+        .permute(vec![0, 2, 1, 3]);
+    let rhs = TensorExpr::input("rhs", vec![2, 64, 512])
+        .narrow(2, 0, 256)
+        .reshape(vec![2, 64, 8, 32])
+        .permute(vec![0, 2, 3, 1]);
+    let graph: TensorGraph<half::bf16> = lhs.matmul(rhs).into();
+    let plan = ExecutionPlan::build(&graph)?;
+    assert_eq!(
+        plan.steps()
+            .iter()
+            .filter(|s| s.materialize && !matches!(s.action, PlanAction::Upload))
+            .count(),
+        1
+    );
+    let region = &plan.matmul_regions()[0];
+    let [a, b] = region.inputs.as_slice() else {
+        panic!("expected two operands")
+    };
+    assert_eq!(a.source_shape, [2, 64, 768]);
+    assert_eq!(b.source_shape, [2, 64, 512]);
+    for batch in 0..2 {
+        for h in 0..8 {
+            for row in [0, 1, 37, 63] {
+                for col in [0, 1, 17, 31] {
+                    assert_eq!(
+                        a.tensor.source_index(&[batch, h, row, col])?,
+                        [batch, row, 256 + h * 32 + col]
+                    );
+                    assert_eq!(
+                        b.tensor.source_index(&[batch, h, col, row])?,
+                        [batch, row, h * 32 + col]
+                    );
+                }
+            }
+        }
+    }
+    let mut tiles = plan.lower(&graph)?;
+    tiles.optimize_indices()?;
+    Ok(())
+}
+
+#[test]
+fn contraction_slice_with_materialized_consumer_stays_physical() -> Result<()> {
+    let x = TensorExpr::input("x", vec![32, 64]).narrow(1, 7, 32);
+    let y = TensorExpr::input("y", vec![32, 32]);
+    let graph: TensorGraph<f32> = TensorExpr::concat(&[x.clone(), x.matmul(y)], 1).into();
+    let plan = ExecutionPlan::build(&graph)?;
+    let slice = plan
+        .steps()
+        .iter()
+        .find(|s| matches!(graph[s.node], TensorGraphNode::Narrow { .. }))
+        .unwrap();
+    assert_eq!(slice.action, PlanAction::Kernel);
+    assert_eq!(plan.matmul_regions()[0].inputs[0].source_shape, [32, 32]);
+    Ok(())
+}

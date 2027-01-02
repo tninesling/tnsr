@@ -72,6 +72,7 @@ pub use region::{FusionRegion, RegionInput, RegionOp, RegionOpKind, RegionOutput
 
 pub mod normalized_schedule;
 
+pub mod indexed_fusion;
 pub mod indexed_sum;
 pub use indexed_sum::{IndexedOperand, IndexedSource, IndexedSum};
 

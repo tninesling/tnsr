@@ -1,4 +1,5 @@
 //! Rank legal schedules for a planned GEMM. This path does not select runtime kernels.
+pub mod producers;
 use crate::{
     registers::{self, RegisterPressure},
     tile::{MatMulRegion, MatMulResources, MatMulSchedule, TileGraph, TileIR},

@@ -10,6 +10,7 @@ mod plan;
 pub use plan::*;
 pub mod fp8;
 pub mod fusion_cost;
+pub mod indexed;
 mod lowering;
 pub mod matmul;
 mod pointwise;

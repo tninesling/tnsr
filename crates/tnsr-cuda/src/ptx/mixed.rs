@@ -30,6 +30,10 @@ pub(crate) use borrowed_gradient::CompletedRunStamp;
 pub(crate) use shadows::{
     RetiredShadowBindings, ShadowBinding, ShadowDeclaration, shadow_declarations,
 };
+mod contraction;
+mod indexed;
+#[cfg(test)]
+mod indexed_tests;
 mod layer_norm_pair;
 mod memory;
 mod nn128x64_ldmatrix;
@@ -703,6 +707,68 @@ impl MixedExecutor {
             options.streaming_attention_layers,
             &mut last_consumer,
         )?;
+        // Keep alternate checkpoint and replay schedules independent. Ordinary
+        // mixed execution can safely combine disjoint, closed single-sink regions.
+        let allow_producers = fuse_f32_regions
+            && !fused_f32
+            && result.validation.is_none()
+            && options.streaming_attention_layers == 0
+            && !options.native_fp8
+            && !options.layer_norm_pair_fusion
+            && !options.attention_training_forward_fusion
+            && !options.online_attention_pair_numerical_screen;
+        let (indexed_at, products) = if allow_producers
+            && (options.indexed_fusion || options.contraction_fusion)
+        {
+            let mut reserved = attention_skipped.clone();
+            reserved.extend(swiglu_forward_at.keys().copied());
+            reserved.extend(swiglu_backward_at.keys().copied());
+            reserved.extend(attention_at.keys().copied());
+            reserved.extend(attention_backward_at.keys().copied());
+            reserved.extend(qkv_pack_at.keys().copied());
+            reserved.extend(shadow_bindings.keys().copied());
+            let mut regions = HashMap::new();
+            if options.indexed_fusion {
+                regions = tnsr_compiler::indexed::plan(graph, &topo, &dtypes, &reserved);
+                // A bounded lowering can decline a graph with excessive branching.
+                // Prove this before suppressing any of its original operations.
+                regions
+                    .retain(|_, r| crate::tile::indexed_fusion::lower(&r.program, r.dtype).is_ok());
+                reserved.extend(regions.values().flat_map(|r| r.members.iter().copied()));
+            }
+            let products = if options.contraction_fusion {
+                contraction::plan(
+                    graph,
+                    &topo,
+                    &dtypes,
+                    &reserved,
+                    PtxTarget::from_context(result.stream.context())?,
+                    precision,
+                )
+            } else {
+                HashMap::new()
+            };
+            for (ordinal, root) in topo.iter().enumerate() {
+                let producer = regions
+                    .get(root)
+                    .map(|r| (&r.members, &r.inputs))
+                    .or_else(|| products.get(root).map(|p| (&p.members, &p.inputs)));
+                if let Some((members, inputs)) = producer {
+                    attention_skipped.extend(members.iter().copied().filter(|n| n != root));
+                    if options.incremental_allocation_reuse {
+                        for &input in inputs {
+                            last_consumer
+                                .entry(input)
+                                .and_modify(|last| *last = (*last).max(ordinal))
+                                .or_insert(ordinal);
+                        }
+                    }
+                }
+            }
+            (regions, products)
+        } else {
+            (HashMap::new(), HashMap::new())
+        };
         let mut previously_retained_bytes = 0;
         let mut direct_master_addresses = std::collections::HashSet::new();
         for (ordinal, node) in topo.into_iter().enumerate() {
@@ -728,6 +794,18 @@ impl MixedExecutor {
                 continue;
             }
             if attention_skipped.contains(&node) {
+                continue;
+            }
+            if let Some(product) = products.get(&node) {
+                result.f32_region(graph, &f32_region, precision)?;
+                f32_region.clear();
+                contraction::emit(&mut result, graph, node, product, precision)?;
+                continue;
+            }
+            if let Some(region) = indexed_at.get(&node) {
+                result.f32_region(graph, &f32_region, precision)?;
+                f32_region.clear();
+                result.indexed(node, graph[node].shape(), region)?;
                 continue;
             }
             if let Some(&(region, original)) = swiglu_forward_at.get(&node) {
@@ -958,6 +1036,19 @@ impl MixedExecutor {
                             .push(materialize(&result.stream, &source, target.binding)?);
                         result.values.insert(node, target);
                     }
+                }
+                TensorGraphNode::Narrow { .. }
+                    if allow_producers
+                        && options.contraction_fusion
+                        && dtype == DType::BF16
+                        && contraction::eligible(graph, node, &dtypes) =>
+                {
+                    let source = result
+                        .values
+                        .get(&inputs[0])
+                        .context("contraction slice source missing")?;
+                    let value = contraction::narrow(source, &graph[node])?;
+                    result.values.insert(node, value);
                 }
                 n if is_view(n) => {
                     let mut value = result

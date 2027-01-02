@@ -1,3 +1,4 @@
+mod producers;
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};

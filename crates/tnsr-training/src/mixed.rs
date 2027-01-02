@@ -17,6 +17,10 @@ pub struct TrainingPatterns {
 /// Opt-in mixed execution experiments. Existing constructors retain defaults.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MixedOptions {
+    /// Fuse closed indexed pointwise DAGs across layout and precision changes.
+    pub indexed_fusion: bool,
+    /// Fold legal input producers into matrix multiplication operand loads.
+    pub contraction_fusion: bool,
     /// Benchmark legal BF16 matrix schedules at construction on private scratch buffers.
     pub autotune_matmuls: bool,
     /// Search order-preserving warp schedules for enabled fused attention softmax passes.

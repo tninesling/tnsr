@@ -132,7 +132,8 @@ impl MixedExecutor {
                 let mut cursor = node;
                 while cursor != view.source {
                     ensure!(
-                        is_view(&plain[cursor]),
+                        is_view(&plain[cursor])
+                            || matches!(plain[cursor], TensorGraphNode::Narrow { .. }),
                         "f32 region virtual path crosses arithmetic"
                     );
                     chain.push(plain[cursor].clone());

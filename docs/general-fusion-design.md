@@ -9,7 +9,8 @@ cost-based fusion selection, including joint serial-reduction block geometry
 and partition search. Opt-in online normalization composes with indexed
 contractions and lowers through scalar loops with carried state.
 
-Remaining compiler work includes broader scheduling search, operand-producer
+See [indexed fusion](indexed-fusion.md) for mixed-precision regions and
+contraction operand loading. Remaining compiler work includes broader scheduling search, operand-producer
 and convolution anchor fusion, tensor-core attention, and additional targets.
 Static CUDA has been removed; tiled PTX is the production GPU path.
 

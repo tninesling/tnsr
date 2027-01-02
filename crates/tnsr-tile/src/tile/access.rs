@@ -426,6 +426,24 @@ impl VirtualTensor {
         self.view(shape.clone(), IndexMap::reshape(&self.shape, &shape)?, None)
     }
 
+    /// Select a contiguous interval along one logical axis, while retaining
+    /// the source storage strides of all the outer axes.
+    pub fn narrow(&self, axis: usize, start: usize, length: usize) -> Result<Self> {
+        let mut shape = self.shape.clone();
+        let extent = shape.get_mut(axis).context("slice axis out of bounds")?;
+        anyhow::ensure!(
+            start <= *extent && length <= *extent - start,
+            "slice interval exceeds source extent"
+        );
+        *extent = length;
+        let mut access = IndexMap::identity(shape.len());
+        access.results[axis] = IndexExpr::Add(
+            Box::new(IndexExpr::IterDim(axis)),
+            Box::new(IndexExpr::Const(usize_to_i64(start, "slice origin")?)),
+        );
+        self.view(shape, access, None)
+    }
+
     pub fn permute(&self, axes: &[usize]) -> Result<Self> {
         anyhow::ensure!(axes.len() == self.shape.len(), "permutation rank mismatch");
         let access = IndexMap::permute(axes)?;

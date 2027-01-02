@@ -140,6 +140,13 @@ pub struct ScalarBuilder {
     pub stmts: Vec<super::Stmt>,
 }
 impl ScalarBuilder {
+    /// Reserve IDs owned by allocations already present in a scheduled kernel.
+    pub(super) fn starting_at(next_var: usize) -> Self {
+        Self {
+            next_var,
+            ..Self::default()
+        }
+    }
     pub fn var(&mut self) -> TileVar {
         let var = TileVar(self.next_var);
         self.next_var += 1;

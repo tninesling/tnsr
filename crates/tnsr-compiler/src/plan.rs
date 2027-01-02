@@ -552,6 +552,11 @@ impl ExecutionPlan {
                             axes.swap(rank - 2, rank - 1);
                             input_view()?.permute(&axes)?
                         }
+                        TensorGraphNode::Narrow { axis, start, shape } => input_view()?.narrow(
+                            *axis,
+                            *start,
+                            *shape.get(*axis).context("slice axis out of bounds")?,
+                        )?,
                         TensorGraphNode::Permute { axes, .. } => input_view()?.permute(axes)?,
                         TensorGraphNode::BroadcastAxis { axis, shape } => {
                             input_view()?.broadcast_axis(*axis, shape[*axis])?
@@ -611,7 +616,8 @@ impl ExecutionPlan {
                     }
                     let is_view = matches!(
                         node,
-                        TensorGraphNode::Reshape { .. }
+                        TensorGraphNode::Narrow { .. }
+                            | TensorGraphNode::Reshape { .. }
                             | TensorGraphNode::Flatten { .. }
                             | TensorGraphNode::Transpose { .. }
                             | TensorGraphNode::Permute { .. }
@@ -777,6 +783,9 @@ fn virtual_view_paths<D: crate::tile::TileDType, G>(
     matmul_regions: &[MatMulRegion],
 ) -> HashMap<NodeIndex, bool> {
     let mut trailing = HashMap::new();
+    // Slices can have a different element count from their bound storage.
+    // Keep them virtual only along paths ending at indexed contraction loads.
+    let mut operands = HashSet::new();
     for &node_index in order.iter().rev() {
         let is_view = matches!(
             graph[node_index],
@@ -786,6 +795,27 @@ fn virtual_view_paths<D: crate::tile::TileDType, G>(
                 | TensorGraphNode::Permute { .. }
                 | TensorGraphNode::BroadcastAxis { .. }
         );
+        let slice = matches!(graph[node_index], TensorGraphNode::Narrow { .. });
+        if is_view || slice {
+            let mut consumers = graph
+                .graph
+                .neighbors_directed(node_index, Direction::Outgoing)
+                .peekable();
+            if consumers.peek().is_some()
+                && consumers.all(|n| {
+                    operands.contains(&n)
+                        || node_to_matmul_region.get(&n).is_some_and(|id| {
+                            let r = &matmul_regions[*id];
+                            r.inputs.iter().any(|i| {
+                                i.node == node_index
+                                    && (i.value == r.lhs_value || i.value == r.rhs_value)
+                            })
+                        })
+                })
+            {
+                operands.insert(node_index);
+            }
+        }
         let consumers_accept_virtual = graph
             .graph
             .neighbors_directed(node_index, Direction::Outgoing)
@@ -800,7 +830,10 @@ fn virtual_view_paths<D: crate::tile::TileDType, G>(
                         })
                     || trailing.get(&consumer) == Some(&true)
             });
-        trailing.insert(node_index, is_view && consumers_accept_virtual);
+        trailing.insert(
+            node_index,
+            (is_view && consumers_accept_virtual) || (slice && operands.contains(&node_index)),
+        );
     }
     trailing
 }
@@ -821,6 +854,7 @@ fn node_action<D: crate::tile::TileDType>(
         TensorGraphNode::Transpose { .. }
         | TensorGraphNode::Permute { .. }
         | TensorGraphNode::BroadcastAxis { .. }
+        | TensorGraphNode::Narrow { .. }
             if virtual_view_path[&node_index] =>
         {
             PlanAction::VirtualView
